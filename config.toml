@@ -67,6 +67,7 @@ args = ["${OMP_TELEGRAM_ARGS}"]
 # Picker labels are visible in Telegram; use non-secret names, one per args preset.
 args_labels = ["Default"]
 # Load the bundled migration Extension for /migrate on every OMP startup.
+# OMP rejects --no-tools with either bundled Extension; do not use it in args presets.
 migration_extension = false
 # Opt in to native session auto-naming via /rename; may incur extra model calls/cost.
 # Disabled by default; no other default behavior changes.

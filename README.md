@@ -128,6 +128,8 @@ If `/name` cannot confirm that a preceding automatic rename has passed native in
 
 Each `omp.args` item is a complete argument preset, with shell-style quoting but no shell execution. OMP configuration changes only through explicit arguments or user commands, apart from the saved-model recovery fallback described below.
 
+Do not include `--no-tools` in any `omp.args` preset when `omp.migration_extension` or `sub2api.extension` is enabled. The bridge adds an explicit Extension to every preset, and OMP rejects that combination. The bridge does not remove the flag; change the preset or disable the Extension.
+
 `/args` selects a global preset that survives service restarts. Switching requires an idle conversation with no queued work. It restarts the current open session with the new preset and its native `default` model role; other conversations use it on their next process start. Closed sessions stay closed. A failed restart preserves the selected preset and saved session. Changing preset values resets selection to preset 1; changing labels alone does not.
 
 To explicitly restrict OMP children, replace the existing `[omp.environment]` table with the following. Do not configure `allow` and `deny` together, even if one list is empty.
@@ -213,7 +215,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/model` | Choose a configured OMP model role with buttons. |
 | `/model provider/model` | Switch to a specific model while idle. |
 | `/thinking` | Choose the thinking level while idle. |
-| `/fast [on\|ultra\|off\|status]` | Forward OMP's native fast control, including while a task is running. Bare `/fast` toggles the setting without a picker. |
+| `/fast [on\|ultra\|off]` | Forward OMP's native fast control, including while a task is running. Bare `/fast` toggles the setting without a picker. Use `/status` to check whether fast is enabled; use `/session info` while idle to distinguish Fast from Ultrafast. |
 | `/compact` | Compact the current context immediately while idle, without confirmation. The status message updates with the result and context usage. |
 | `/handoff [instructions]` | Run OMP's native handoff while idle with an empty queue, with a 180-second deadline. |
 | `/migrate` | Move handoff context to a fresh session in the same workspace. Enable `omp.migration_extension` first. |

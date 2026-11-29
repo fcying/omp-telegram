@@ -186,8 +186,9 @@ func TestFastNativeUnconfirmedAcknowledgmentNeverReplays(t *testing.T) {
 			if researchTraceCount(trace, "prompt", "/fast") != 1 || queueState(t, w, 100) == "done" {
 				t.Fatal("unconfirmed control was retried or falsely completed the active root")
 			}
-			if !strings.Contains(strings.ToLower(nativeOutputs(t, w)), "could not be confirmed") {
-				t.Fatal("unconfirmed fast acknowledgment was reported as successful")
+			output := nativeOutputs(t, w)
+			if !strings.Contains(strings.ToLower(output), "could not be confirmed") || !strings.Contains(output, "/status") || !strings.Contains(output, "/session info") {
+				t.Fatal("unconfirmed fast acknowledgment did not explain how to check the result")
 			}
 			t.Setenv("OMP_TELEGRAM_FIXTURE_FAST_MODE", "")
 			command("/close")
