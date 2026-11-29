@@ -101,7 +101,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	}
 	rootID, turn, owner := w.rootRequestID, w.turn, w.owner
 	input(101, "/followup smoke followup")
-	for i, command := range []string{"/fast", "/fast status", "/fast off", "/fast on"} {
+	for i, command := range []string{"/fast", "/fast off", "/fast on"} {
 		id := int64(110 + i)
 		input(id, command)
 		until(func() bool { return queueState(t, w, id) == "done" && !w.controlInProgress() })

@@ -84,7 +84,7 @@ func (c *Client) SessionInfo(ctx context.Context) (SessionInfo, error) {
 		return info, errors.New("omp: session metadata output missing")
 	}
 	lines := strings.Split(text, "\n")
-	if len(lines) != 3 || lines[0] != "Session: "+state.ID || !strings.HasPrefix(lines[1], "Title: ") || !strings.HasPrefix(lines[2], "CWD: ") || strings.ContainsAny(text, "\r\x00") {
+	if len(lines) < 3 || lines[0] != "Session: "+state.ID || !strings.HasPrefix(lines[1], "Title: ") || !strings.HasPrefix(lines[2], "CWD: ") || strings.ContainsAny(text, "\r\x00") {
 		return info, errors.New("omp: invalid session metadata output")
 	}
 	cwd := strings.TrimPrefix(lines[2], "CWD: ")

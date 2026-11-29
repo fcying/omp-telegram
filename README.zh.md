@@ -128,6 +128,8 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 
 `omp.args` 每项都是一套完整参数预设, 支持 shell-style 引号分组, 但不经过 shell 执行. 除下述保存模型恢复回退外, 只有显式参数或用户命令才会改变 OMP 配置.
 
+启用 `omp.migration_extension` 或 `sub2api.extension` 时, 不要在任何 `omp.args` 预设中使用 `--no-tools`. Bridge 会向每个预设追加显式 Extension, OMP 会拒绝此组合. Bridge 不会移除该参数; 请修改预设或关闭 Extension.
+
 `/args` 选择全局预设, 并跨服务重启保存. 切换要求当前对话空闲且没有排队任务. 当前开启的 session 会以新预设及其原生 `default` 模型角色重启; 其他对话在下次启动进程时使用新预设. 已关闭的 session 不会打开. 重启失败仍保留已选预设和原 session. 修改预设值会重置为预设 1, 仅修改标签不会重置.
 
 要显式限制 OMP 子进程, 用下面的内容替换已有 `[omp.environment]` table. 不要同时配置 `allow` 和 `deny`, 即使其中一个列表为空.
@@ -213,7 +215,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/model` | 用按钮选择 OMP 配置的 model role. |
 | `/model provider/model` | 空闲时切换到指定 model. |
 | `/thinking` | 空闲时选择 thinking level. |
-| `/fast [on\|ultra\|off\|status]` | 转发 OMP 原生 fast 控制, 任务运行中也可执行. 裸 `/fast` 直接切换开关, 不弹选择器. |
+| `/fast [on\|ultra\|off]` | 转发 OMP 原生 fast 控制, 任务运行中也可执行. 裸 `/fast` 直接切换开关, 不弹选择器; 用 `/status` 查看 fast 是否启用, 空闲时用 `/session info` 区分 Fast 和 Ultrafast. |
 | `/compact` | 空闲时直接压缩当前 context, 无需确认. 状态消息原位更新结果和 context 使用量. |
 | `/handoff [补充要求]` | 空闲且队列为空时运行 OMP 原生 handoff, deadline 为 180 秒. |
 | `/migrate` | 在同一 workspace 中将 handoff 上下文迁入新 session. 先启用 `omp.migration_extension`. |

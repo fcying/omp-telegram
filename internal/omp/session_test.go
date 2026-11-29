@@ -44,6 +44,9 @@ func fixtureSessionCommand(command map[string]any) bool {
 	emit(map[string]any{"type": "agent_start"})
 	emit(map[string]any{"type": "command_output", "text": "unrelated command"})
 	text := "Session: native-id\nTitle: fixture\nCWD: " + filepath.Dir(file)
+	if mode == "extended" {
+		text += "\nFast: on\nUltrafast: off"
+	}
 	if mode == "malformed" {
 		text = "Session: native-id\nTitle: sensitive\nextra line\nCWD: " + filepath.Dir(file)
 	}
@@ -97,6 +100,14 @@ func TestSessionInfoPreservesUnrelatedEvents(t *testing.T) {
 	}
 	if _, err := client.SessionInfo(context.Background()); err != nil {
 		t.Fatalf("completed query prevented another query: %v", err)
+	}
+}
+
+func TestSessionInfoAcceptsAdditionalNativeStatus(t *testing.T) {
+	client, file := sessionFixture(t, "extended")
+	info, err := client.SessionInfo(context.Background())
+	if err != nil || info.ID != "native-id" || info.File != file || info.CWD != filepath.Dir(file) {
+		t.Fatalf("session metadata unavailable with native status: %#v, %v", info, err)
 	}
 }
 
