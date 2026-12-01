@@ -265,7 +265,7 @@ func TestReplyUsageSampleAssociatesResetWithActiveAccountAndWindow(t *testing.T)
 				replyUsageRow(provider.short, "other@example.com", "99% used", false) + "\n  resets in 9h\n" +
 				replyUsageRow(provider.week, "private@example.com", "60% used", true) + "\n  resets in 5d\n" +
 				replyUsageRow(provider.short, "private@example.com", "20% used", true) + "\n  resets in 2h\n" +
-				"  other@example.com: 99% used\n  [████] 99%\n  resets in 9h")
+				"  resets@example.com: 99% used\n  [████] 99%\n  resets in 9h")
 			sample := replyUsageSample(text, provider.id, replyUsageObservedAt)
 			want := quotaSample{windows: [2]quotaWindow{
 				{present: true, used: 20, resetAt: replyUsageObservedAt.Add(2 * time.Hour), approximate: true, resetPrecision: time.Hour},
@@ -299,6 +299,8 @@ func TestReplyUsageSampleMissingOrInvalidResetPreservesPercentage(t *testing.T) 
 		"  resets in 2h\n  resets in 2h",
 		"  resets in invalid\n  resets in 2h",
 		"  resets in 2h\n  resets in invalid",
+		"  resets in 2h\n  resets in",
+		"  resets in 2h\n  resets",
 	} {
 		t.Run(reset, func(t *testing.T) {
 			text := replyUsageReport("Anthropic\n" + replyUsageRow("Claude 5 Hour", "private@example.com", "20% used", true) + "\n" + reset)

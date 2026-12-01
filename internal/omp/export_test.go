@@ -128,6 +128,31 @@ func TestResolveSessionPathVerifiesHeaderIdentity(t *testing.T) {
 	}
 }
 
+func TestOpenRenderedSessionRejectsPrefixInExactMode(t *testing.T) {
+	cwd := t.TempDir()
+	file := filepath.Join(cwd, "session.jsonl")
+	writeSessionHeader(t, file, "native-id-more", cwd)
+	binary := filepath.Join(cwd, "omp-render")
+	writeRenderScript(t, binary)
+	cfg := Config{Binary: binary, CWD: cwd}
+	if got, err := ResolveSessionPath(context.Background(), cfg, "native-id"); err != nil || got != file {
+		t.Fatalf("direct prefix resolved to %q, error = %v", got, err)
+	}
+	if source, err := OpenRenderedSession(context.Background(), cfg, "native-id", true); err == nil {
+		source.File.Close()
+		t.Fatal("listed ID resolved through a prefix match")
+	}
+	writeSessionHeader(t, file, "native-id", cwd)
+	source, err := OpenRenderedSession(context.Background(), cfg, "native-id", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.File.Close()
+	if source.File.Name() != file {
+		t.Fatalf("exact ID resolved to %q, want %q", source.File.Name(), file)
+	}
+}
+
 func TestResolveSessionPathRejectsCLIOptionSessionID(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, "workspace"), 0700); err != nil {

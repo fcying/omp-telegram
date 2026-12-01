@@ -229,7 +229,7 @@ func (w *worker) prepareResearchControlRuntime() (*omp.Client, error) {
 		return nil, newMessageError(i18n.Msg.AutoresearchSessionDeletedUsedElsewhere)
 	}
 	w.beginRuntimeStart()
-	launchArgs := w.b.selectedArgsSnapshot()
+	launchArgs := w.b.selectedArgsSnapshot(w.key)
 	client, err := omp.Start(w.ctx, omp.Config{Binary: w.b.cfg.OMP, CWD: w.binding.Workspace,
 		Resume: w.binding.Session, ResumeModelFallback: true, Args: launchArgs, Environment: w.b.cfg.OMPEnvironment}, w.b.rpcLog)
 	if err != nil {
@@ -322,7 +322,7 @@ func (w *worker) researchControlFinished(result operationResult) {
 		// A live native session can have an identity before its file is persisted.
 		sameFile := info.File == w.binding.Session || sameSessionFile(info.File, w.binding.Session)
 		if !strings.EqualFold(info.ID, w.binding.SessionID) || !sameFile ||
-			!sameWorkspace(info.CWD, w.binding.Workspace) || !w.claimSession(info.File, info.ID) {
+			!sameWorkspace(info.CWD, w.binding.Workspace) || !w.claimSessionAt(w.binding.Session, info.File, info.ID) {
 			w.researchControlFailed(c)
 			return
 		}

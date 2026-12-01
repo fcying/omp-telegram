@@ -17,8 +17,27 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func snapshotSessionPath(ctx context.Context, spool, path string) (media.File, error) {
+	source, err := omp.OpenSessionSource(ctx, path)
+	if err != nil {
+		return media.File{}, err
+	}
+	defer source.File.Close()
+	return snapshotSession(ctx, spool, source)
+}
+
+func snapshotHTMLPath(ctx context.Context, binary, path, spool, name string, maxBytes int64, environment omp.Environment) (media.File, error) {
+	source, err := omp.OpenSessionSource(ctx, path)
+	if err != nil {
+		return media.File{}, err
+	}
+	defer source.File.Close()
+	return snapshotHTML(ctx, binary, source, spool, name, maxBytes, environment)
+}
 
 func finishExport(t *testing.T, w *worker) exportResult {
 	t.Helper()
@@ -107,7 +126,7 @@ func TestSnapshotSessionBoundsAndProtectsSource(t *testing.T) {
 	if err := os.WriteFile(source, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := SnapshotSession(context.Background(), spool, source)
+	snapshot, err := snapshotSessionPath(context.Background(), spool, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +162,7 @@ func TestSnapshotSessionBoundsAndProtectsSource(t *testing.T) {
 	if err = file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = SnapshotSession(context.Background(), spool, large); !errors.Is(err, errSessionExportTooLarge) {
+	if _, err = snapshotSessionPath(context.Background(), spool, large); !errors.Is(err, errSessionExportTooLarge) {
 		t.Fatalf("oversized snapshot error = %v", err)
 	}
 }
@@ -165,7 +184,7 @@ func TestSnapshotSessionRequiresSpoolDirectorySync(t *testing.T) {
 		}
 		return syncErr
 	}
-	if _, err := SnapshotSession(context.Background(), spool, source); !errors.Is(err, syncErr) {
+	if _, err := snapshotSessionPath(context.Background(), spool, source); !errors.Is(err, syncErr) {
 		t.Fatalf("snapshot sync failure = %v, want %v", err, syncErr)
 	}
 	if calls != 1 {
@@ -195,7 +214,7 @@ func TestSnapshotSessionRejectsNonRegularFiles(t *testing.T) {
 		paths = append(paths, "/dev/null")
 	}
 	for _, path := range paths {
-		if _, err := SnapshotSession(context.Background(), spool, path); err == nil {
+		if _, err := snapshotSessionPath(context.Background(), spool, path); err == nil {
 			t.Fatalf("snapshot accepted non-regular file %q", path)
 		}
 	}
@@ -211,7 +230,7 @@ func TestSnapshotSessionRejectsSymlinkedSource(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SnapshotSession(context.Background(), spool, link); err == nil {
+	if _, err := snapshotSessionPath(context.Background(), spool, link); err == nil {
 		t.Fatal("snapshot accepted a symlinked session source")
 	}
 }
@@ -598,7 +617,7 @@ func TestHTMLSnapshotTimeoutRemovesTarget(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	if _, err := snapshotHTML(ctx, binary, input, spool, "omp-session-test.html", omp.Environment{}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := snapshotHTMLPath(ctx, binary, input, spool, "omp-session-test.html", media.MaxDocumentBytes, omp.Environment{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed out HTML snapshot error = %v", err)
 	}
 	entries, err := os.ReadDir(spool)
@@ -634,7 +653,7 @@ func TestHTMLSnapshotRequiresFinalSpoolDirectorySync(t *testing.T) {
 		}
 		return syncErr
 	}
-	if _, err := snapshotHTML(context.Background(), binary, source, spool, "omp-session-test.html", omp.Environment{}); !errors.Is(err, syncErr) {
+	if _, err := snapshotHTMLPath(context.Background(), binary, source, spool, "omp-session-test.html", media.MaxDocumentBytes, omp.Environment{}); !errors.Is(err, syncErr) {
 		t.Fatalf("HTML snapshot sync failure = %v, want %v", err, syncErr)
 	}
 	if calls != 2 {
@@ -662,7 +681,7 @@ func TestHTMLSnapshotUsesStableSourceSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HTML_SOURCE", source)
-	file, err := snapshotHTML(context.Background(), binary, source, spool, "omp-session-test.html", omp.Environment{})
+	file, err := snapshotHTMLPath(context.Background(), binary, source, spool, "omp-session-test.html", media.MaxDocumentBytes, omp.Environment{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +713,7 @@ func TestHTMLSnapshotRestrictsEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := snapshotHTML(context.Background(), binary, source, spool, "omp-session-test.html", environment)
+	file, err := snapshotHTMLPath(context.Background(), binary, source, spool, "omp-session-test.html", media.MaxDocumentBytes, environment)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +740,7 @@ func TestHTMLSnapshotRejectsSymlinkedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HTML_EXPORT_MARKER", marker)
-	if _, err := snapshotHTML(context.Background(), binary, link, spool, "omp-session-test.html", omp.Environment{}); err == nil {
+	if _, err := snapshotHTMLPath(context.Background(), binary, link, spool, "omp-session-test.html", media.MaxDocumentBytes, omp.Environment{}); err == nil {
 		t.Fatal("HTML snapshot accepted a symlinked source")
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -758,7 +777,7 @@ func TestHTMLSnapshotStopsExporterWhenOutputGrowsTooLarge(t *testing.T) {
 	t.Setenv("HTML_EXPORT_COMPLETED", marker)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, err := snapshotHTMLWithLimit(ctx, binary, source, spool, "omp-session-test.html", 32, omp.Environment{}); !errors.Is(err, errSessionExportTooLarge) {
+	if _, err := snapshotHTMLPath(ctx, binary, source, spool, "omp-session-test.html", 32, omp.Environment{}); !errors.Is(err, errSessionExportTooLarge) {
 		t.Fatalf("growing HTML export error = %v, want %v", err, errSessionExportTooLarge)
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
@@ -920,10 +939,14 @@ func TestDirectCurrentPrefixUsesNativeRenderWhenIdle(t *testing.T) {
 
 func TestInactiveExportRejectsCustomSessionDirectory(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
-	w.b.argsPresets = [][]string{{"--session-dir", filepath.Join(t.TempDir(), "native-store")}}
+	root := filepath.Join(t.TempDir(), "native-store")
+	w.b.argsPresets = [][]string{{"--session-dir", root}}
 	w.b.argsFingerprint = strings.Repeat("8", 64)
 	w.b.argsIndex = 1
 	command("/new test")
+	if w.client == nil || filepath.Dir(w.binding.Session) != root {
+		t.Fatalf("fixture did not start a session in the custom directory: %q", w.binding.Session)
+	}
 	command("/export deadbeef-0000-4000-8000-000000000000")
 	var text string
 	if err := w.b.db.DB.QueryRow("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").Scan(&text); err != nil || text != "Cannot export an inactive session when omp uses a custom session directory." {
@@ -931,6 +954,218 @@ func TestInactiveExportRejectsCustomSessionDirectory(t *testing.T) {
 	}
 	if w.exportCancel != nil {
 		t.Fatal("custom session-directory export started an export")
+	}
+}
+
+func TestExportPickerRejectsSameIDDifferentFile(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		customDir bool
+		html      bool
+		wantError string
+	}{
+		{name: "custom-session-dir", customDir: true},
+		{name: "custom-session-dir-html", customDir: true, html: true},
+		{name: "native-render-path-mismatch", wantError: "Session export failed."},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rootA, rootB := t.TempDir(), t.TempDir()
+			t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", rootA)
+			w, f, command := setupWorkspaceWorker(t)
+			alternate := []string{"--profile", "alternate"}
+			if test.customDir {
+				alternate = append(alternate, "--session-dir", rootB)
+			}
+			configureTestArgPresets(w.b, [][]string{{"--profile", "bound"}, alternate}, strings.Repeat("8", 64), 1)
+			command("/new test")
+			command("/close")
+			bound := w.binding
+			if filepath.Dir(bound.Session) != rootA || bound.SessionID == "" {
+				t.Fatalf("fixture did not establish a session in the bound directory: %+v", bound)
+			}
+			header, err := json.Marshal(map[string]string{"type": "session", "id": bound.SessionID, "cwd": bound.Workspace})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawA := string(header) + "\n{\"type\":\"fixture\",\"body\":\"bound sample\"}\n"
+			rawB := string(header) + "\n{\"type\":\"fixture\",\"body\":\"alternate sample\"}\n"
+			if err := os.WriteFile(bound.Session, []byte(rawA), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(rootB, bound.SessionID+".jsonl"), []byte(rawB), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.b.selectArgsPreset(w.key, 2); err != nil {
+				t.Fatal(err)
+			}
+			// The renderer fixture models the alternate preset's store with this root.
+			t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", rootB)
+			writeProfileSessionFixtures(t, map[string][]resumeFixtureSession{
+				"bound":     {{ID: bound.SessionID, CWD: bound.Workspace, Title: "Bound fixture"}},
+				"alternate": {{ID: bound.SessionID, CWD: bound.Workspace, Title: "Alternate fixture"}},
+			})
+			started := filepath.Join(t.TempDir(), "rpc-started")
+			t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_START_MARKER", started)
+			commandName := "/export"
+			if test.html {
+				commandName += " html"
+			}
+			command(commandName)
+			w.resumeListed(finishResumeList(t, w))
+			text, rows := pickerView(t, f)
+			if !containsAll(text, "Alternate fixture", "ID: "+bound.SessionID) || strings.Contains(text, "Bound fixture") {
+				t.Fatalf("picker did not show the alternate file: %q", text)
+			}
+			message := update(0, 11, "").Message
+			message.MessageID = int64(f.messageCount())
+			w.callback(&telegram.CallbackQuery{ID: "alternate-export", From: telegram.User{ID: 7}, Message: message, Data: rows[0][0]["callback_data"].(string)})
+			if w.exportCancel != nil {
+				w.exportFinished(finishExport(t, w))
+			}
+			wantError := test.wantError
+			if test.customDir {
+				wantError = "The picker cannot verify this file when omp uses a custom session directory.\nUse this command only if you intend to export the bound file, not the picker entry:\n" + commandName + " " + bound.SessionID
+			}
+			err = w.b.db.DB.QueryRow("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").Scan(&text)
+			if err != nil || text != wantError {
+				t.Errorf("same-ID picker reply = %q, error = %v; want %q", text, err, wantError)
+			}
+			var documents int
+			if err := w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE kind='document'").Scan(&documents); err != nil || documents != 0 {
+				t.Errorf("ambiguous picker export enqueued %d documents, error = %v", documents, err)
+			}
+			wantBody := rawA
+			if test.html {
+				wantBody = "<html>bound sample</html>"
+				exporter := filepath.Join(t.TempDir(), "omp-export")
+				script := "#!/bin/sh\n" +
+					"[ \"$#\" -eq 3 ] && [ \"$1\" = --export ] || exit 1\n" +
+					"{ IFS= read -r header; IFS= read -r body; } < \"$2\"\n" +
+					"case \"$body\" in *'bound sample'*) ;; *) exit 2;; esac\n" +
+					"printf '%s' '<html>bound sample</html>' > \"$3\"\n"
+				err := os.WriteFile(exporter, []byte(script), 0700)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.b.cfg.OMP = exporter
+			}
+			command(commandName + " " + bound.SessionID)
+			w.exportFinished(finishExport(t, w))
+			var path string
+			if err := w.b.db.DB.QueryRow("SELECT path FROM outbox WHERE kind='document' ORDER BY id DESC LIMIT 1").Scan(&path); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != wantBody {
+				t.Fatalf("direct full-ID export = %q, error = %v; want the bound sample", data, err)
+			}
+			if _, err := os.Stat(started); !errors.Is(err, os.ErrNotExist) || w.client != nil || !sameBindingIdentity(w.binding, bound) {
+				t.Fatalf("export started a runtime or changed the binding: marker stat error = %v", err)
+			}
+		})
+	}
+}
+
+func TestExportPickerExportsVerifiedBoundSession(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new test")
+	command("/close")
+	bound := w.binding
+	listing, err := json.Marshal([]resumeFixtureSession{{ID: bound.SessionID, CWD: bound.Workspace, Title: "Bound fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSIONS", string(listing))
+	want, err := os.ReadFile(bound.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command("/export")
+	w.resumeListed(finishResumeList(t, w))
+	message := update(0, 11, "").Message
+	message.MessageID = int64(f.messageCount())
+	w.callback(&telegram.CallbackQuery{ID: "verified-export", From: telegram.User{ID: 7}, Message: message, Data: resumeButtons(t, f)[0]["callback_data"].(string)})
+	w.exportFinished(finishExport(t, w))
+	var path string
+	if err := w.b.db.DB.QueryRow("SELECT path FROM outbox WHERE kind='document'").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(want) || w.client != nil || !sameBindingIdentity(w.binding, bound) {
+		t.Fatalf("verified bound picker export = %q, error = %v; want %q and no runtime or binding change", got, err, want)
+	}
+}
+
+func TestExportUsesVerifiedFileAfterPathReplacement(t *testing.T) {
+	for _, format := range []string{"session", "html"} {
+		t.Run(format, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+				w, _, command := setupWorkspaceWorker(t)
+				command("/new test")
+				command("/close")
+				bound := w.binding
+				header, err := json.Marshal(map[string]string{"type": "session", "id": bound.SessionID, "cwd": bound.Workspace})
+				if err != nil {
+					t.Fatal(err)
+				}
+				original := string(header) + "\n{\"sample\":\"original\"}\n"
+				replaced := string(header) + "\n{\"sample\":\"replacement\"}\n"
+				if err := os.WriteFile(bound.Session, []byte(original), 0600); err != nil {
+					t.Fatal(err)
+				}
+				rendered := filepath.Join(bound.Workspace, "rendered.jsonl")
+				if err := os.Link(bound.Session, rendered); err != nil {
+					t.Fatal(err)
+				}
+				replacement := filepath.Join(bound.Workspace, "replacement.jsonl")
+				if err := os.WriteFile(replacement, []byte(replaced), 0600); err != nil {
+					t.Fatal(err)
+				}
+				binary := filepath.Join(t.TempDir(), "omp-fixture")
+				script := `#!/bin/sh
+case "$1" in
+  render) printf 'session  %s\n' "$PWD/rendered.jsonl" >&2 ;;
+  --export) { printf '<html><pre>'; cat "$2"; printf '</pre></html>'; } > "$3" ;;
+  *) exit 11 ;;
+esac
+`
+				if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				w.b.cfg.OMP = binary
+
+				w.b.mediaSlots = make(chan struct{}, 1)
+				w.b.mediaSlots <- struct{}{}
+				w.beginExportWithArgs(bound.SessionID, format, bound.Workspace, bound.Generation, w.b.bindingsEpoch.Load(), nil, true)
+				defer w.cancelExport()
+				// Native render and the bound-file check finish before the job blocks here.
+				synctest.Wait()
+				if len(w.b.resumeSlots) == 0 {
+					t.Fatal("export did not reach the media-slot wait")
+				}
+				if err := os.Rename(replacement, rendered); err != nil {
+					t.Fatal(err)
+				}
+				<-w.b.mediaSlots
+				w.exportFinished(finishExport(t, w))
+
+				var path, name string
+				if err := w.b.db.DB.QueryRow("SELECT path,name FROM outbox WHERE kind='document'").Scan(&path, &name); err != nil {
+					t.Fatal(err)
+				}
+				want, wantName := original, "rendered.jsonl"
+				if format == "html" {
+					want = "<html><pre>" + original + "</pre></html>"
+					wantName = "omp-session-" + shortSessionID(bound.SessionID) + ".html"
+				}
+				if data, err := os.ReadFile(path); err != nil || string(data) != want || name != wantName {
+					t.Fatalf("export after path replacement = %q, name=%q, error=%v; want %q, name=%q", data, name, err, want, wantName)
+				}
+				if entries, err := os.ReadDir(filepath.Dir(path)); err != nil || len(entries) != 1 {
+					t.Fatalf("expected only the queued snapshot in the spool, entries=%v, error=%v", entries, err)
+				}
+			})
+		})
 	}
 }
 
@@ -1135,7 +1370,7 @@ func TestExportSnapshotDeliveryRemovesSnapshotAfterSuccess(t *testing.T) {
 	if err := os.WriteFile(source, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := SnapshotSession(context.Background(), filepath.Join(root, "attachments", "outbox"), source)
+	snapshot, err := snapshotSessionPath(context.Background(), filepath.Join(root, "attachments", "outbox"), source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1178,7 +1413,7 @@ func TestExportSnapshotDeliveryFailureRemovesSnapshotAndPreservesSource(t *testi
 	if err := os.WriteFile(source, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := SnapshotSession(context.Background(), filepath.Join(root, "attachments", "outbox"), source)
+	snapshot, err := snapshotSessionPath(context.Background(), filepath.Join(root, "attachments", "outbox"), source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1251,7 +1486,7 @@ func TestHTMLSnapshotRejectsInvalidOutputAndCleansTarget(t *testing.T) {
 			if err := os.WriteFile(binary, []byte(tc.script), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := snapshotHTML(context.Background(), binary, input, spool, "omp-session-test.html", omp.Environment{}); err == nil || tc.large && !errors.Is(err, errSessionExportTooLarge) {
+			if _, err := snapshotHTMLPath(context.Background(), binary, input, spool, "omp-session-test.html", media.MaxDocumentBytes, omp.Environment{}); err == nil || tc.large && !errors.Is(err, errSessionExportTooLarge) {
 				t.Fatalf("invalid HTML output error = %v", err)
 			}
 			entries, err := os.ReadDir(spool)

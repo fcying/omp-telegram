@@ -7,15 +7,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
 )
 
 func TestBindingSessionDeleteClosed(t *testing.T) {
-	for _, scenario := range []string{"success", "fail", "deleted_bad_ack", "missing-workspace", "new-workspace-file", "wrong-user", "stale-generation", "stale-epoch"} {
+	for _, scenario := range []string{"success", "topic-preset", "fail", "deleted_bad_ack", "missing-workspace", "new-workspace-file", "wrong-user", "stale-generation", "stale-epoch"} {
 		t.Run(scenario, func(t *testing.T) {
 			mode := "success"
 			if scenario == "fail" || scenario == "deleted_bad_ack" {
@@ -35,14 +37,43 @@ func TestBindingSessionDeleteClosed(t *testing.T) {
 			header, err := json.Marshal(map[string]string{"type": "session", "id": binding.SessionID, "cwd": workspace})
 			requireStoreOK(t, err)
 			requireStoreOK(t, os.WriteFile(binding.Session, header, 0600))
+			var duplicate string
+			if scenario == "topic-preset" {
+				originRoot := t.TempDir()
+				duplicate = filepath.Join(originRoot, filepath.Base(binding.Session))
+				requireStoreOK(t, os.WriteFile(duplicate, header, 0600))
+				t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", originRoot)
+				w.b.cfg.OMPArgsPerTopic = true
+				configureTestArgPresets(w.b, [][]string{{"--session-dir", originRoot}, {"--session-dir", root}}, "delete-presets", 1)
+				w.b.topicArgsIndices = make(map[target]int)
+				requireStoreOK(t, w.b.selectArgsPreset(target{chat: binding.Chat, thread: binding.Thread}, 2))
+				requireStoreOK(t, w.b.selectArgsPreset(w.key, 1))
+				requireStoreOK(t, w.b.db.SetPinnedSession(99, w.key.chat, w.key.thread, workspace, binding.SessionID, true))
+			}
 			requireStoreOK(t, w.b.db.Save(binding))
 			requireStoreOK(t, w.b.db.SetPinnedSession(99, -10, 22, workspace, binding.SessionID, true))
-			w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{{Binding: &binding}}, user: 7}, 0, 0)
+			entry := store.BindingListEntry{Binding: &binding}
+			owner := target{chat: binding.Chat, thread: binding.Thread}
+			if scenario == "topic-preset" {
+				// The list can have a title from a same-ID copy in the previous preset.
+				requireStoreOK(t, w.b.selectArgsPreset(owner, 1))
+				entry.SessionName = "Title from same-ID copy"
+			}
+			w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{entry}, user: 7}, 0, 0)
+			if scenario == "topic-preset" {
+				requireStoreOK(t, w.b.selectArgsPreset(owner, 2))
+			}
 			clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, 22))
 			c := onlyBindingConfirmation(t, w)
+			if scenario == "topic-preset" && (strings.Contains(c.uiTitle, entry.SessionName) || !strings.Contains(c.uiTitle, binding.Session)) {
+				t.Fatalf("deletion confirmation did not show the persisted identity instead of the ACP title: %q", c.uiTitle)
+			}
 			data := bindingButton(t, fake, "Binding+Session")
 			query := &telegram.CallbackQuery{ID: "combined", From: telegram.User{ID: 7}, Message: &telegram.Message{MessageID: c.messageID}, Data: data}
 			switch scenario {
+			case "topic-preset":
+				// Confirmation must use the target's preset as it was when the prompt opened.
+				requireStoreOK(t, w.b.selectArgsPreset(owner, 1))
 			case "wrong-user":
 				query.From.ID = 8
 			case "stale-generation":
@@ -95,10 +126,20 @@ func TestBindingSessionDeleteClosed(t *testing.T) {
 			if os.IsNotExist(fileErr) != gone || fileErr != nil && !os.IsNotExist(fileErr) {
 				t.Fatalf("native file outcome = %v, want gone %t", fileErr, gone)
 			}
+			if duplicate != "" {
+				if data, err := os.ReadFile(duplicate); err != nil || string(data) != string(header) {
+					t.Fatalf("combined deletion changed the requesting topic's copy: %q, %v", data, err)
+				}
+				pins, err := w.b.db.PinnedSessions(99, w.key.chat, w.key.thread, workspace)
+				requireStoreOK(t, err)
+				if _, ok := pins[binding.SessionID]; !ok {
+					t.Fatal("combined deletion cleared the pin for a separate copy without a binding")
+				}
+			}
 			pins, err := w.b.db.PinnedSessions(99, -10, 22, workspace)
 			requireStoreOK(t, err)
-			if (len(pins) == 0) != (!rejected && mode == "success" && scenario != "new-workspace-file") {
-				t.Fatalf("pin cleanup did not follow confirmed native success: %+v", pins)
+			if _, ok := pins[binding.SessionID]; !ok {
+				t.Fatal("combined deletion cleared an ID-only pin")
 			}
 			if scenario == "missing-workspace" {
 				if _, err := os.Stat(filepath.Dir(workspace)); !os.IsNotExist(err) {
@@ -166,6 +207,108 @@ func TestBindingSessionDeleteOpen(t *testing.T) {
 			}
 			if data, err := os.ReadFile(marker); err != nil || string(data) != "user data" {
 				t.Fatalf("combined deletion changed workspace: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestBindingSessionDeleteRejectsConflictingPaths(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		name := "closed"
+		if open {
+			name = "open"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", root)
+			t.Setenv("OMP_TELEGRAM_FIXTURE_DELETE", "success")
+			w, fake, _ := setupWorkspaceWorker(t)
+			w.b.forgetRequests = make(chan bindingForgetRequest, 1)
+			w.forgetResults = make(chan bindingForgetResult, 1)
+			peer := newArgsTestPeer(t, w, 22)
+			workspace := t.TempDir()
+			first := store.Binding{Bot: 99, Chat: -10, Thread: 22, Workspace: workspace, Generation: 1, SessionID: "abcd0000-0000-4000-8000-000000000000"}
+			if open {
+				failure := peer.start(false, workspace, "", false)
+				if failure != "" {
+					t.Fatal(failure)
+				}
+				first = peer.binding
+			} else {
+				first.Session = filepath.Join(root, first.SessionID+".jsonl")
+				header, err := json.Marshal(map[string]string{"type": "session", "id": first.SessionID, "cwd": workspace})
+				requireStoreOK(t, err)
+				requireStoreOK(t, os.WriteFile(first.Session, header, 0600))
+				requireStoreOK(t, w.b.db.Save(first))
+			}
+			firstFile, err := os.ReadFile(first.Session)
+			requireStoreOK(t, err)
+			second := first
+			second.Chat = -20
+			second.Running = false
+			second.Session = filepath.Join(t.TempDir(), filepath.Base(first.Session))
+			requireStoreOK(t, os.WriteFile(second.Session, firstFile, 0600))
+			requireStoreOK(t, w.b.db.Save(second))
+			for _, binding := range []store.Binding{first, second} {
+				requireStoreOK(t, w.b.db.SetPinnedSession(binding.Bot, binding.Chat, binding.Thread, binding.Workspace, binding.SessionID, true))
+				_, err := w.b.db.DB.Exec("INSERT INTO history(bot,chat,thread,workspace,session,generation) VALUES(?,?,?,?,?,?)", binding.Bot, binding.Chat, binding.Thread, binding.Workspace, binding.Session, binding.Generation)
+				requireStoreOK(t, err)
+			}
+			w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{{Binding: &first}}, user: 7, epoch: w.b.bindingsEpoch.Load()}, 0, 0)
+			clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, first.Thread))
+			before := fake.messageCount()
+			clickSessionButton(w, fake, 7, bindingButton(t, fake, "Binding+Session"))
+			if open {
+				client := peer.client
+				select {
+				case request := <-w.b.forgetRequests:
+					peer.forgetBinding(request)
+					w.forgetFinished(<-w.forgetResults)
+				default:
+					t.Fatal("missing open binding request")
+				}
+				if peer.client != client || client.Stopping() {
+					t.Fatal("conflict closed the target runtime")
+				}
+			}
+			if w.deleteCancel != nil || w.b.deleteMatchesLocked(first.SessionID) {
+				t.Fatal("conflicting paths left a native delete active or reserved")
+			}
+			wantNotice := w.tr(i18n.Msg.BindingSessionDeletePathConflict)
+			requireSessionDeleteNotice(t, w, wantNotice)
+			deliverReplies(t, w)
+			fake.mu.Lock()
+			found := false
+			for _, msg := range fake.messages[before:] {
+				text, _ := msg["text"].(string)
+				if msg["message_id"] == nil && msg["message_thread_id"] == float64(w.key.thread) && strings.Contains(text, "Another binding with the same Session ID") {
+					found = true
+					break
+				}
+			}
+			fake.mu.Unlock()
+			if !found {
+				t.Fatal("path conflict reply was not delivered after confirmation")
+			}
+			for _, expected := range []store.Binding{first, second} {
+				saved, err := w.b.db.Binding(expected.Bot, expected.Chat, expected.Thread)
+				if err != nil || !sameBindingIdentity(saved, expected) {
+					t.Fatalf("conflicting path changed binding: %+v, %v", saved, err)
+				}
+				pins, err := w.b.db.PinnedSessions(expected.Bot, expected.Chat, expected.Thread, expected.Workspace)
+				requireStoreOK(t, err)
+				if _, ok := pins[expected.SessionID]; !ok {
+					t.Fatal("conflicting path removed a pin")
+				}
+				data, err := os.ReadFile(expected.Session)
+				if err != nil || string(data) != string(firstFile) {
+					t.Fatalf("conflicting path changed native history: %q, %v", data, err)
+				}
+			}
+			var history int
+			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM history WHERE session IN (?,?)", first.Session, second.Session).Scan(&history))
+			if history != 2 {
+				t.Fatalf("conflicting path changed binding history: %d rows", history)
 			}
 		})
 	}
@@ -240,6 +383,7 @@ func TestBindingSessionDeleteMissingFileReturnsToList(t *testing.T) {
 	unrelated.SessionID = "ffff0000-0000-4000-8000-000000000000"
 	unrelated.Session = filepath.Join(root, "unrelated.jsonl")
 	requireStoreOK(t, w.b.db.Save(unrelated))
+	requireStoreOK(t, w.b.db.SetPinnedSession(99, -10, 44, binding.Workspace, binding.SessionID, true))
 	w.showBindings(7, true, 0)
 	clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, binding.Thread))
 	clickSessionButton(w, fake, 7, bindingButton(t, fake, "Binding+Session"))
@@ -259,11 +403,11 @@ func TestBindingSessionDeleteMissingFileReturnsToList(t *testing.T) {
 			t.Fatalf("missing session retained a binding: %v", err)
 		}
 	}
-	for _, thread := range []int64{22, 33} {
+	for _, thread := range []int64{22, 33, 44} {
 		pins, err := w.b.db.PinnedSessions(99, -10, thread, binding.Workspace)
 		requireStoreOK(t, err)
-		if _, ok := pins[binding.SessionID]; ok {
-			t.Fatal("missing session retained a pin")
+		if _, ok := pins[binding.SessionID]; !ok {
+			t.Fatal("missing-file cleanup cleared an ID-only pin")
 		}
 	}
 	if _, err := os.Stat(binding.Workspace); !os.IsNotExist(err) {
@@ -274,13 +418,22 @@ func TestBindingSessionDeleteMissingFileReturnsToList(t *testing.T) {
 	}
 }
 
-func TestBindingSessionDeleteMissingFilePreservesConflictingReferences(t *testing.T) {
-	for _, pathState := range []string{"existing", "missing", "empty"} {
+func TestBindingSessionDeleteSettlementPreservesConflictingReferences(t *testing.T) {
+	for _, pathState := range []string{"existing", "missing", "empty", "native-success"} {
 		t.Run(pathState, func(t *testing.T) {
 			w, fake, _ := setupWorkspaceWorker(t)
 			root := t.TempDir()
-			w.b.cfg.OMP = filepath.Join(root, "must-not-start")
-			first := store.Binding{Bot: 99, Chat: -10, Thread: 22, Generation: 1, Workspace: root, Session: filepath.Join(root, "missing.jsonl"), SessionID: "abcd0000-0000-4000-8000-000000000000"}
+			first := store.Binding{Bot: 99, Chat: -10, Thread: 22, Generation: 1, Workspace: root, SessionID: "abcd0000-0000-4000-8000-000000000000"}
+			first.Session = filepath.Join(root, first.SessionID+".jsonl")
+			if pathState == "native-success" {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_DELETE", "success")
+				t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", root)
+				header, err := json.Marshal(map[string]string{"type": "session", "id": first.SessionID, "cwd": root})
+				requireStoreOK(t, err)
+				requireStoreOK(t, os.WriteFile(first.Session, header, 0600))
+			} else {
+				w.b.cfg.OMP = filepath.Join(root, "must-not-start")
+			}
 			second := first
 			second.Chat = -20
 			second.Thread = 33
@@ -295,12 +448,21 @@ func TestBindingSessionDeleteMissingFilePreservesConflictingReferences(t *testin
 			clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, first.Thread))
 			clickSessionButton(w, fake, 7, bindingButton(t, fake, "Binding+Session"))
 			result := awaitSessionDelete(t, w)
-			// A conflicting path published after the filesystem check must still block cleanup.
+			if pathState == "native-success" {
+				requireStoreOK(t, result.err)
+				_, err := os.Stat(first.Session)
+				if !os.IsNotExist(err) {
+					t.Fatalf("expected target file to be deleted: %v", err)
+				}
+			} else if !errors.Is(result.err, omp.ErrBoundSessionMissing) {
+				t.Fatalf("expected missing target file: %v", result.err)
+			}
+			// A conflicting path published before settlement must still block cleanup.
 			second.Session = ""
 			if pathState != "empty" {
 				second.Session = filepath.Join(root, "other.jsonl")
 			}
-			if pathState == "existing" {
+			if pathState == "existing" || pathState == "native-success" {
 				requireStoreOK(t, os.WriteFile(second.Session, []byte("valid native history"), 0600))
 			}
 			requireStoreOK(t, w.b.db.Save(second))
@@ -323,7 +485,7 @@ func TestBindingSessionDeleteMissingFilePreservesConflictingReferences(t *testin
 			if historyAfter != historyBefore {
 				t.Fatal("conflicting path changed binding history")
 			}
-			if pathState == "existing" {
+			if pathState == "existing" || pathState == "native-success" {
 				if data, err := os.ReadFile(second.Session); err != nil || string(data) != "valid native history" {
 					t.Fatalf("conflicting path changed native history: %q, %v", data, err)
 				}
@@ -392,6 +554,57 @@ func TestBindingSessionDeleteMissingFilePreservesReferencesOnRecheckOrCleanupFai
 				t.Fatal("failed missing-file cleanup retained delete reservation")
 			}
 		})
+	}
+}
+
+func TestBindingSessionDeleteRechecksFileAfterNativeSuccess(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DELETE", "success")
+	root := t.TempDir()
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", root)
+	w, fake, _ := setupWorkspaceWorker(t)
+	binding := store.Binding{Bot: w.b.bot.ID, Chat: w.key.chat, Thread: 22, Generation: 1, Workspace: t.TempDir(), SessionID: "abcd0000-0000-4000-8000-000000000000"}
+	binding.Session = filepath.Join(root, binding.SessionID+".jsonl")
+	header, err := json.Marshal(map[string]string{"type": "session", "id": binding.SessionID, "cwd": binding.Workspace})
+	requireStoreOK(t, err)
+	requireStoreOK(t, os.WriteFile(binding.Session, header, 0600))
+	requireStoreOK(t, w.b.db.Save(binding))
+	_, err = w.b.db.DB.Exec("INSERT INTO history(bot,chat,thread,workspace,session,generation) VALUES(?,?,?,?,?,?)", binding.Bot, binding.Chat, binding.Thread, binding.Workspace, binding.Session, binding.Generation)
+	requireStoreOK(t, err)
+	released := &worker{b: w.b, binding: binding}
+	if !released.claimPersistedSession() {
+		t.Fatal("could not claim the saved binding")
+	}
+	w.showBindings(7, true, 0)
+	clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, binding.Thread))
+	clickSessionButton(w, fake, 7, bindingButton(t, fake, "Binding+Session"))
+	result := awaitSessionDelete(t, w)
+	requireStoreOK(t, result.err)
+	if _, err := os.Lstat(binding.Session); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("native delete did not remove the bound path: %v", err)
+	}
+	const replacement = "restored after native success"
+	requireStoreOK(t, os.WriteFile(binding.Session, []byte(replacement), 0600))
+	epoch := w.b.bindingsEpoch.Load()
+	w.sessionDeleteFinished(result)
+	requireSessionDeleteNotice(t, w, w.tr(i18n.Msg.SessionDeletedButFailedClearReferences))
+	saved, err := w.b.db.Binding(binding.Bot, binding.Chat, binding.Thread)
+	if err != nil || !sameBindingIdentity(saved, binding) {
+		t.Fatalf("reappeared file lost its binding: %+v, %v", saved, err)
+	}
+	var history int
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", binding.Bot, binding.Session).Scan(&history))
+	if history != 1 {
+		t.Fatal("reappeared file lost its binding history")
+	}
+	if data, err := os.ReadFile(binding.Session); err != nil || string(data) != replacement {
+		t.Fatalf("cleanup changed the replacement file: %q, %v", data, err)
+	}
+	competitor := &worker{b: w.b}
+	if competitor.claimSession(binding.Session, "deadbeef") {
+		t.Fatal("reappeared file lost its claim")
+	}
+	if busy, _ := w.b.sessionDeleteStatus(w, binding.SessionID); busy || w.deleteCancel != nil || w.b.bindingsEpoch.Load() != epoch+1 {
+		t.Fatal("settlement retained a delete reservation or old picker epoch")
 	}
 }
 
@@ -502,7 +715,7 @@ func TestBindingSessionDeleteClosePreservesMissingReferencesButSettlesNativeSucc
 			_, pinned := pins[bound.SessionID]
 			var history int
 			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND chat=? AND thread=? AND session=?", bound.Bot, bound.Chat, bound.Thread, bound.Session).Scan(&history))
-			if pinned != (outcome == "missing") || (history == 1) != (outcome == "missing") {
+			if !pinned || (history == 1) != (outcome == "missing") {
 				t.Fatalf("incorrect settlement for %s: pinned=%t history=%d", outcome, pinned, history)
 			}
 			if w.deleteCancel != nil || w.deleteContext != nil || w.b.sessionInUse(bound.SessionID) {
@@ -640,7 +853,7 @@ func TestBindingSessionDeleteShutdownSettlesOnlyConfirmedSuccess(t *testing.T) {
 			var history, replies int
 			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", bound.Bot, bound.Session).Scan(&history))
 			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox").Scan(&replies))
-			if pinned != preserved || history != wantHistory {
+			if !pinned || history != wantHistory {
 				t.Fatalf("incorrect shutdown settlement: pinned=%t history=%d", pinned, history)
 			}
 			if replies != repliesBefore || fake.messageCount() != messages {

@@ -1,6 +1,8 @@
 package bridge
 
 import (
+	"context"
+	"slices"
 	"strings"
 )
 
@@ -8,6 +10,7 @@ type sessionClaim struct {
 	owner     *worker
 	id        string
 	migration bool
+	savedPath string // Set on the additional native path of an aliased claim.
 }
 
 func validSessionID(id string) bool {
@@ -174,25 +177,20 @@ func (w *worker) beginSessionRestore(id string) bool {
 	if b.sessionClaims == nil {
 		b.sessionClaims = make(map[string]sessionClaim)
 	}
-	claimPath := ""
-	for path, claim := range b.sessionClaims {
-		if claim.owner != w {
-			continue
-		}
-		if !strings.EqualFold(claim.id, id) {
-			return false
-		}
-		claimPath = path
-		break
-	}
+	claimPath := w.binding.Session
 	if claimPath == "" {
-		claimPath = w.binding.Session
-		if claimPath == "" {
+		return false
+	}
+	for _, claim := range b.sessionClaims {
+		if claim.owner == w && !strings.EqualFold(claim.id, id) {
 			return false
 		}
-		if claim, exists := b.sessionClaims[claimPath]; exists && claim.owner != w {
-			return false
-		}
+	}
+	claim, exists := b.sessionClaims[claimPath]
+	if exists && claim.owner != w {
+		return false
+	}
+	if !exists {
 		b.sessionClaims[claimPath] = sessionClaim{owner: w, id: id}
 	}
 	w.claimedSession = claimPath
@@ -202,6 +200,11 @@ func (w *worker) beginSessionRestore(id string) bool {
 }
 
 func (w *worker) claimSession(file, id string) bool {
+	return w.claimSessionAt(file, file, id)
+}
+
+// claimSessionAt reserves both paths of a verified restore until the claim is released.
+func (w *worker) claimSessionAt(file, nativeFile, id string) bool {
 	w.b.sessionMu.Lock()
 	defer w.b.sessionMu.Unlock()
 	if w.b.sessionClaims == nil {
@@ -211,6 +214,9 @@ func (w *worker) claimSession(file, id string) bool {
 		return false
 	}
 	if claim, exists := w.b.sessionClaims[file]; exists && claim.owner != w {
+		return false
+	}
+	if claim, exists := w.b.sessionClaims[nativeFile]; exists && claim.owner != w {
 		return false
 	}
 	for _, claim := range w.b.sessionClaims {
@@ -224,9 +230,73 @@ func (w *worker) claimSession(file, id string) bool {
 		}
 	}
 	w.b.sessionClaims[file] = sessionClaim{owner: w, id: id}
+	if nativeFile != file {
+		w.b.sessionClaims[nativeFile] = sessionClaim{owner: w, id: id, savedPath: file}
+	}
 	w.claimedSession = file
 	w.sessionID = id
 	return true
+}
+
+func (claim sessionClaim) canSettleDeletion(id string) bool {
+	return !claim.migration && strings.EqualFold(claim.id, id) &&
+		(claim.owner == nil || !claim.owner.sessionRuntimeStarting.Load() && !claim.owner.sessionRuntimeActive.Load())
+}
+
+// snapshotSessionDeleteAuxClaims finds runtime-only paths linked to a path
+// eligible for reference cleanup. Reference aliases use their own exact-path
+// probes. This is optional: never wait on sessionMu to take the snapshot.
+func (b *Bridge) snapshotSessionDeleteAuxClaims(ctx context.Context, id string, paths, aliases []string) map[string]sessionClaim {
+	if ctx.Err() != nil || !b.sessionMu.TryLock() {
+		return nil
+	}
+	defer b.sessionMu.Unlock()
+	var candidates map[string]sessionClaim
+	for path, claim := range b.sessionClaims {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if claim.savedPath == "" || !claim.canSettleDeletion(id) || !slices.Contains(paths, claim.savedPath) ||
+			slices.Contains(paths, path) || slices.Contains(aliases, path) {
+			continue
+		}
+		if candidates == nil {
+			candidates = make(map[string]sessionClaim)
+		}
+		candidates[path] = claim
+	}
+	return candidates
+}
+
+// releaseDeletedSessionClaimsLocked drops inactive claims only for confirmed
+// absent paths. A retained auxiliary path no longer follows a settled path.
+func (b *Bridge) releaseDeletedSessionClaimsLocked(id string, paths []string) {
+	for path, claim := range b.sessionClaims {
+		if !claim.canSettleDeletion(id) {
+			continue
+		}
+		if slices.Contains(paths, path) {
+			delete(b.sessionClaims, path)
+			continue
+		}
+		if claim.savedPath != "" && slices.Contains(paths, claim.savedPath) {
+			claim.savedPath = ""
+			b.sessionClaims[path] = claim
+		}
+	}
+}
+
+// tryReleaseSessionDeleteAuxClaim consumes an absence proof without waiting on
+// sessionMu. The saved-path link was detached after successful reference cleanup.
+func (b *Bridge) tryReleaseSessionDeleteAuxClaim(id, path string, snapshot sessionClaim) {
+	if !b.sessionMu.TryLock() {
+		return
+	}
+	defer b.sessionMu.Unlock()
+	snapshot.savedPath = ""
+	if claim, ok := b.sessionClaims[path]; ok && snapshot == claim && claim.canSettleDeletion(id) {
+		delete(b.sessionClaims, path)
+	}
 }
 
 func (w *worker) releaseSession() {

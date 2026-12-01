@@ -66,19 +66,41 @@ type sub2apiUsageState struct {
 	inbox             int64
 	target            int64
 	provider          string // Actual body provider, bound when its header is committed.
-	requests          map[string]int64
+	requests          map[string]sub2apiAttribution
+	lastInterruptedAt time.Time
 	accounts          []int64
 	invalid           bool
 	lastGoodProvider  string
 	lastGoodSessionID string
 	lastGoodSnapshot  sub2apiQuotaSnapshot
 	sub2apiQuotaSnapshot
-	next           time.Time
-	retryNext      time.Time
-	retryUntil     time.Time
-	retryExhausted bool
-	pending        *sub2apiUsageRequest
-	results        chan sub2apiUsageResult
+	next    time.Time
+	pending *sub2apiUsageRequest
+	results chan sub2apiUsageResult
+}
+
+type sub2apiAttribution struct {
+	account       int64
+	retryNext     time.Time
+	retryUntil    time.Time // Set only while waiting for a ledger row.
+	interruptedAt time.Time // Scheduling only; does not change eligibility.
+}
+
+func (a sub2apiAttribution) due(now time.Time) bool {
+	return a.account == 0 && !now.Before(a.retryNext) && (a.retryUntil.IsZero() || now.Before(a.retryUntil))
+}
+
+func (a sub2apiAttribution) dueSince() time.Time {
+	if a.interruptedAt.After(a.retryNext) {
+		return a.interruptedAt
+	}
+	return a.retryNext
+}
+
+type sub2apiLedgerLookup struct {
+	id      string
+	readyAt time.Time // Zero for a lookup already due at the scheduling tick.
+	cutoff  time.Time // Absolute retry deadline; zero for a lookup outside the short retry window.
 }
 
 type sub2apiUsageRequest struct {
@@ -90,15 +112,47 @@ type sub2apiUsageRequest struct {
 	turn       uint64
 	provider   string
 	cancel     context.CancelFunc
-	unresolved []string
+	retryOnly  bool // Result-driven batch: only short-window ledger retries and newly discovered quotas.
+	unresolved []sub2apiLedgerLookup
 	accounts   []int64
+
+	dispatchMu  sync.Mutex // Orders ledger dispatch and completion against actor cancellation.
+	inFlight    string
+	interrupted string // Completed truncated lookup, retained until the actor settles or detaches the batch.
+}
+
+func (r *sub2apiUsageRequest) beginLookup(ctx context.Context, id string) error {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.inFlight = id
+	return nil
+}
+
+func (r *sub2apiUsageRequest) cancelLookup() string {
+	r.dispatchMu.Lock()
+	defer r.dispatchMu.Unlock()
+	r.cancel()
+	if r.inFlight != "" {
+		return r.inFlight
+	}
+	return r.interrupted
 }
 
 type sub2apiUsageResult struct {
-	request  *sub2apiUsageRequest
-	resolved map[string]int64
-	next     time.Time
-	err      error
+	request     *sub2apiUsageRequest
+	resolved    map[string]int64
+	failed      map[string]sub2apiLookupFailure
+	interrupted string // A dispatched ledger lookup truncated by the batch context.
+	next        time.Time
+	err         error
+}
+
+type sub2apiLookupFailure struct {
+	err         error
+	completedAt time.Time
 }
 
 func (w *worker) resetSub2apiUsage() {
@@ -110,7 +164,9 @@ func (w *worker) resetSub2apiUsage() {
 		lastGoodProvider, lastGoodSessionID = s.provider, s.sessionID
 		lastGoodSnapshot = sub2apiQuotaSnapshot{samples: slices.Clone(current.samples)}
 	}
-	w.cancelSub2apiUsage()
+	if s.pending != nil {
+		s.pending.cancel()
+	}
 	w.sub2api = sub2apiUsageState{
 		epoch: s.epoch + 1, results: s.results,
 		lastGoodProvider: lastGoodProvider, lastGoodSessionID: lastGoodSessionID, lastGoodSnapshot: lastGoodSnapshot,
@@ -119,10 +175,25 @@ func (w *worker) resetSub2apiUsage() {
 
 func (w *worker) cancelSub2apiUsage() {
 	s := &w.sub2api
-	if s.pending != nil {
-		s.pending.cancel()
+	if r := s.pending; r != nil {
+		// Keep only scheduling progress; the detached batch cannot apply results.
+		if id := r.cancelLookup(); id != "" {
+			s.rotateSub2apiLookup(id, time.Now())
+		}
 		s.pending = nil
 	}
+}
+
+func (s *sub2apiUsageState) rotateSub2apiLookup(id string, now time.Time) {
+	// Move behind peers already due, even across multiple interruptions in
+	// the same tick. Keep the eligibility clock independent of this ordering.
+	if now.Before(s.lastInterruptedAt) {
+		now = s.lastInterruptedAt
+	}
+	s.lastInterruptedAt = now.Add(time.Nanosecond)
+	state := s.requests[id]
+	state.interruptedAt = s.lastInterruptedAt
+	s.requests[id] = state
 }
 
 func (w *worker) restoreResearchSub2apiUsage() {
@@ -146,7 +217,7 @@ func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
 	if !recognized {
 		return false
 	}
-	if !w.providerUsageEnabled() || !w.b.cfg.Sub2API.Enabled() || w.migrationLocked() {
+	if !w.providerUsageEnabled() || !w.b.cfg.Sub2API.Enabled() || w.migrationLocked() || !w.taskActive() {
 		return true
 	}
 	s := &w.sub2api
@@ -154,7 +225,7 @@ func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
 		s.invalid, s.samples = true, nil
 		return true
 	}
-	if !w.b.cfg.Sub2API.HasProvider(trace.Provider) || !w.taskActive() || w.client == nil ||
+	if !w.b.cfg.Sub2API.HasProvider(trace.Provider) || w.client == nil ||
 		trace.SessionID != w.binding.SessionID || w.client.CommandCatalog().SessionID != trace.SessionID {
 		return true
 	}
@@ -162,7 +233,7 @@ func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
 		s.client, s.generation = w.client, w.binding.Generation
 		s.catalog, s.sessionID = w.client.CommandCatalog().Epoch, trace.SessionID
 		s.turn, s.inbox = w.turn, w.active
-		s.requests = make(map[string]int64)
+		s.requests = make(map[string]sub2apiAttribution)
 	}
 	if !w.sub2apiUsageMatches(s.client, s.generation, s.catalog, s.sessionID, s.turn) {
 		return true
@@ -174,10 +245,8 @@ func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
 		s.invalid, s.samples = true, nil
 		return true
 	}
-	s.requests[trace.ClientRequestID] = 0
+	s.requests[trace.ClientRequestID] = sub2apiAttribution{}
 	s.next = time.Time{}
-	s.retryExhausted = false
-	s.retryNext, s.retryUntil = time.Time{}, time.Time{}
 	return true
 }
 
@@ -200,44 +269,91 @@ func (w *worker) sub2apiUsageText(provider string) string {
 }
 
 func (w *worker) refreshSub2apiUsage(now time.Time) {
+	w.scheduleSub2apiUsage(now, false)
+}
+
+func (w *worker) scheduleSub2apiUsage(now time.Time, retryOnly bool) {
 	s := &w.sub2api
 	if !w.providerUsageEnabled() || s.invalid || s.provider == "" ||
 		!w.b.cfg.Sub2API.HasProvider(s.provider) || !w.sub2apiUsageMatches(s.client, s.generation, s.catalog, s.sessionID, s.turn) {
 		return
 	}
-	if w.syncSub2apiQuota() {
+	if !retryOnly && w.syncSub2apiQuota() {
 		w.publishSub2apiQuota(now)
 	}
 	if s.pending != nil || !w.providerUsageRefreshReady() {
 		return
 	}
-	unresolved := false
-	for _, account := range s.requests {
-		unresolved = unresolved || account == 0
-	}
-	resolve := unresolved && !s.retryExhausted
-	if resolve {
-		if !s.retryUntil.IsZero() && !now.Before(s.retryUntil) {
-			s.retryExhausted = true
-			resolve = false
-		} else if now.Before(s.retryNext) {
-			resolve = false
-		}
-	}
-	if !resolve && (len(s.accounts) == 0 || now.Before(s.next)) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(w.ctx, sub2apiUsageTimeout)
-	r := &sub2apiUsageRequest{epoch: s.epoch, client: s.client, generation: s.generation,
-		catalog: s.catalog, sessionID: s.sessionID, turn: s.turn, provider: s.provider, cancel: cancel,
-		accounts: slices.Clone(s.accounts)}
-	if resolve {
-		for id, account := range s.requests {
-			if account == 0 {
-				r.unresolved = append(r.unresolved, id)
+	if retryOnly || len(s.accounts) == 0 || now.Before(s.next) {
+		due := false
+		for _, request := range s.requests {
+			if (!retryOnly || !request.retryUntil.IsZero()) && request.due(now) {
+				due = true
+				break
 			}
 		}
+		if !due {
+			return
+		}
 	}
+	// Once a batch is needed, reserve time for short-window retries that
+	// will become due during it. A slow quota or no-cutoff lookup could
+	// otherwise keep the next batch from starting before their cutoff.
+	deadline := time.Now().Add(sub2apiUsageTimeout)
+	if parentDeadline, ok := w.ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	var unresolved []sub2apiLedgerLookup
+	for id, request := range s.requests {
+		if retryOnly && request.retryUntil.IsZero() {
+			continue
+		}
+		lookup := sub2apiLedgerLookup{id: id, cutoff: request.retryUntil}
+		if !request.due(now) {
+			if request.account != 0 || request.retryUntil.IsZero() || !now.Before(request.retryNext) ||
+				!request.retryNext.Before(request.retryUntil) || !request.retryNext.Before(deadline) {
+				continue
+			}
+			lookup.readyAt = request.retryNext
+		}
+		unresolved = append(unresolved, lookup)
+	}
+	// Visit retries before their windows close, ahead of IDs with no cutoff.
+	// Among no-cutoff lookups, visit untried IDs first, then the oldest due.
+	slices.SortFunc(unresolved, func(a, b sub2apiLedgerLookup) int {
+		if a.cutoff.IsZero() != b.cutoff.IsZero() {
+			if a.cutoff.IsZero() {
+				return 1
+			}
+			return -1
+		}
+		whenA, whenB := a.cutoff, b.cutoff
+		if whenA.IsZero() {
+			whenA, whenB = s.requests[a.id].dueSince(), s.requests[b.id].dueSince()
+		}
+		if order := whenA.Compare(whenB); order != 0 {
+			return order
+		}
+		if !a.cutoff.IsZero() {
+			// Do not wait for a later eligibility time ahead of a due peer
+			// with the same deadline, even if that peer has been rotated.
+			if a.readyAt.IsZero() != b.readyAt.IsZero() {
+				if a.readyAt.IsZero() {
+					return -1
+				}
+				return 1
+			}
+			// Rotation only breaks deadline ties; it cannot extend a retry window.
+			if order := s.requests[a.id].interruptedAt.Compare(s.requests[b.id].interruptedAt); order != 0 {
+				return order
+			}
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	ctx, cancel := context.WithDeadline(w.ctx, deadline)
+	r := &sub2apiUsageRequest{epoch: s.epoch, client: s.client, generation: s.generation,
+		catalog: s.catalog, sessionID: s.sessionID, turn: s.turn, provider: s.provider, cancel: cancel,
+		retryOnly: retryOnly, accounts: slices.Clone(s.accounts), unresolved: unresolved}
 	if s.results == nil {
 		s.results = make(chan sub2apiUsageResult, 1)
 	}
@@ -258,57 +374,144 @@ func (w *worker) refreshSub2apiUsage(now time.Time) {
 
 func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, scope [32]byte, r *sub2apiUsageRequest) sub2apiUsageResult {
 	result := sub2apiUsageResult{request: r, resolved: make(map[string]int64)}
-	accounts := r.accounts
-	for _, id := range r.unresolved {
-		account, err := client.Resolve(ctx, id)
-		if err != nil {
-			if result.err == nil || errors.Is(err, sub2api.ErrNotReady) {
-				result.err = err
+	// Each lane starts with access to the same wall deadline; neither can
+	// consume the other's opportunity to dispatch. Merge only after both end.
+	var quota sync.WaitGroup
+	var knownNext time.Time
+	var knownErr error
+	refreshKnown := func() {
+		knownNext, knownErr = b.querySub2apiAccountQuotas(ctx, client, scope, r.accounts, !r.retryOnly)
+	}
+	if !r.retryOnly && len(r.accounts) > 0 && len(r.unresolved) > 0 {
+		quota.Go(refreshKnown)
+	} else {
+		refreshKnown()
+	}
+	var newAccounts []int64
+	batchDeadline, _ := ctx.Deadline()
+	// Waiting for eligibility spends ledger budget just like a prior lookup.
+	usedLedgerBudget := false
+	for _, lookup := range r.unresolved {
+		if !lookup.readyAt.IsZero() {
+			if delay := time.Until(lookup.readyAt); delay > 0 {
+				usedLedgerBudget = true
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
 			}
-			if ctx.Err() != nil {
+		}
+		if err := ctx.Err(); err != nil {
+			result.err = err
+			break
+		}
+		if !lookup.cutoff.IsZero() && !time.Now().Before(lookup.cutoff) {
+			continue
+		}
+		attempt := ctx
+		var cancel context.CancelFunc
+		retryBound := !lookup.cutoff.IsZero() && (batchDeadline.IsZero() || !batchDeadline.Before(lookup.cutoff))
+		if retryBound {
+			attempt, cancel = context.WithDeadline(ctx, lookup.cutoff)
+		}
+		if err := r.beginLookup(attempt, lookup.id); err != nil {
+			if cancel != nil {
+				cancel()
+			}
+			if batchErr := ctx.Err(); batchErr != nil {
+				result.err = batchErr
 				break
 			}
 			continue
 		}
-		result.resolved[id] = account
-		found := false
-		for _, existing := range accounts {
-			if existing == account {
-				found = true
+		fullBudget := !usedLedgerBudget
+		usedLedgerBudget = true
+		account, err := client.Resolve(attempt, lookup.id)
+		completedAt := time.Now()
+		// A completed response keeps its meaning even if the context has
+		// since expired. When the batch does truncate a lookup, publish its
+		// ID before retiring inFlight so actor cancellation cannot lose it.
+		r.dispatchMu.Lock()
+		attemptErr := attempt.Err()
+		aborted := attemptErr != nil && errors.Is(err, attemptErr)
+		var batchErr error
+		if aborted {
+			batchErr = ctx.Err()
+			// An ordinary first lookup that spends the full budget still
+			// gets its own failure backoff, not an interruption rotation.
+			if batchErr != nil && (batchErr != context.DeadlineExceeded || retryBound || !fullBudget) {
+				r.interrupted = lookup.id
+				result.interrupted = lookup.id
+			}
+		}
+		r.inFlight = ""
+		r.dispatchMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if aborted {
+			if batchErr == nil {
+				continue
+			}
+			result.err = batchErr
+			if result.interrupted != "" {
 				break
 			}
 		}
-		if !found {
-			accounts = append(accounts, account)
+		if err != nil {
+			if result.failed == nil {
+				result.failed = make(map[string]sub2apiLookupFailure)
+			}
+			result.failed[lookup.id] = sub2apiLookupFailure{err: err, completedAt: completedAt}
+			continue
+		}
+		result.resolved[lookup.id] = account
+		if !slices.Contains(r.accounts, account) && !slices.Contains(newAccounts, account) {
+			newAccounts = append(newAccounts, account)
 		}
 	}
-	// Include unvisited accounts when computing the next refresh deadline.
-	for i, account := range accounts {
-		key := sub2apiAccountKey(scope, account)
-		err := ctx.Err()
-		if err != nil {
-			if result.err == nil {
-				result.err = err
-			}
-		} else {
-			now := time.Now()
-			if b.providerUsage.claim(key, now) {
-				quota, err := client.Quota(ctx, account)
-				if err != nil {
-					if result.err == nil {
-						result.err = err
-					}
-				} else {
-					b.providerUsage.save(key, sub2apiQuotaSample(quota))
-				}
-			}
-		}
-		entry := b.providerUsage.load(key)
-		if i == 0 || entry.next.Before(result.next) {
-			result.next = entry.next
+	newNext, newErr := b.querySub2apiAccountQuotas(ctx, client, scope, newAccounts, true)
+	quota.Wait()
+	result.next = newNext
+	if len(r.accounts) > 0 && (len(newAccounts) == 0 || knownNext.Before(newNext)) {
+		result.next = knownNext
+	}
+	if result.err == nil {
+		result.err = knownErr
+		if result.err == nil {
+			result.err = newErr
 		}
 	}
 	return result
+}
+
+func (b *Bridge) querySub2apiAccountQuotas(ctx context.Context, client *sub2api.Client, scope [32]byte, accounts []int64, refresh bool) (time.Time, error) {
+	var next time.Time
+	var firstErr error
+	for i, account := range accounts {
+		key := sub2apiAccountKey(scope, account)
+		if refresh {
+			err := ctx.Err()
+			if err == nil && b.providerUsage.claim(key, time.Now()) {
+				var quota sub2api.Quota
+				quota, err = client.Quota(ctx, account)
+				if err == nil {
+					b.providerUsage.save(key, sub2apiQuotaSample(quota))
+				}
+			}
+			if firstErr == nil && err != nil {
+				firstErr = err
+			}
+		}
+		// Include unvisited accounts when computing the next refresh deadline.
+		entry := b.providerUsage.load(key)
+		if i == 0 || entry.next.Before(next) {
+			next = entry.next
+		}
+	}
+	return next, firstErr
 }
 
 func sub2apiAccountKey(scope [32]byte, account int64) providerUsageKey {
@@ -377,7 +580,7 @@ func (w *worker) sub2apiUsageFinished(result sub2apiUsageResult, now time.Time) 
 	}
 	for id, account := range result.resolved {
 		if _, exists := s.requests[id]; exists {
-			s.requests[id] = account
+			s.requests[id] = sub2apiAttribution{account: account}
 			if !slices.Contains(s.accounts, account) {
 				s.accounts = append(s.accounts, account)
 			}
@@ -387,24 +590,24 @@ func (w *worker) sub2apiUsageFinished(result sub2apiUsageResult, now time.Time) 
 	slices.Sort(s.accounts)
 	w.syncSub2apiQuota()
 	s.next = result.next
-	if len(r.unresolved) != 0 && result.err != nil {
-		if errors.Is(result.err, sub2api.ErrNotReady) {
-			if s.retryUntil.IsZero() {
-				s.retryUntil = now.Add(sub2apiRetryWindow)
+	if id := result.interrupted; id != "" {
+		s.rotateSub2apiLookup(id, now)
+	}
+	for id, failure := range result.failed {
+		if errors.Is(failure.err, sub2api.ErrNotReady) {
+			state := s.requests[id]
+			if state.retryUntil.IsZero() {
+				state.retryUntil = now.Add(sub2apiRetryWindow)
 			}
-			s.retryNext = now.Add(sub2apiRetryInterval)
+			state.retryNext = failure.completedAt.Add(sub2apiRetryInterval)
+			s.requests[id] = state
 		} else {
-			s.retryNext = now.Add(providerUsageInterval)
+			s.requests[id] = sub2apiAttribution{retryNext: now.Add(providerUsageInterval)}
 		}
 	}
-	unresolved := false
-	for _, account := range s.requests {
-		unresolved = unresolved || account == 0
-	}
-	if !unresolved {
-		s.retryExhausted = false
-		s.retryNext, s.retryUntil = time.Time{}, time.Time{}
-	}
+	// A short-window retry can be due now but expire before the next tick.
+	// Leave ordinary ledger and known-quota refreshes on the tick path.
+	w.scheduleSub2apiUsage(time.Now(), true)
 	w.publishSub2apiQuota(now)
 }
 

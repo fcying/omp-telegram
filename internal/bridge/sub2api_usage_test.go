@@ -1,13 +1,17 @@
 package bridge
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"omp-telegram/internal/config"
@@ -108,7 +112,7 @@ func awaitSub2apiUsage(t *testing.T, w *worker) {
 
 func awaitSub2apiUsageAt(t *testing.T, w *worker, now time.Time) {
 	t.Helper()
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(sub2apiUsageTimeout + time.Second)
 	defer timer.Stop()
 	for w.sub2api.pending != nil {
 		select {
@@ -119,6 +123,35 @@ func awaitSub2apiUsageAt(t *testing.T, w *worker, now time.Time) {
 		case <-timer.C:
 			t.Fatal("bounded sub2api read did not finish")
 		}
+	}
+}
+
+func finishSub2apiTaskForControlledRefresh(t *testing.T, w *worker, ids ...string) {
+	t.Helper()
+	held := time.Now().Add(time.Hour)
+	for _, id := range ids {
+		sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, id)
+		w.sub2api.requests[id] = sub2apiAttribution{retryNext: held}
+	}
+	finishSub2apiTask(t, w)
+	// The next refresh runs inside synctest. Drain real-time work before
+	// sharing the worker's WaitGroup with that bubble.
+	w.background.Wait()
+}
+
+func takeSub2apiUsageResult(t *testing.T, w *worker) sub2apiUsageResult {
+	t.Helper()
+	if w.sub2api.pending == nil {
+		t.Fatal("no sub2api batch was dispatched")
+	}
+	timer := time.NewTimer(sub2apiUsageTimeout + time.Second)
+	defer timer.Stop()
+	select {
+	case result := <-w.sub2api.results:
+		return result
+	case <-timer.C:
+		t.Fatal("sub2api batch exceeded its shared deadline")
+		return sub2apiUsageResult{}
 	}
 }
 
@@ -234,7 +267,7 @@ func TestSub2apiLastGoodQuotaDisplaysUntilSuccessfulRefresh(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
-		t.Fatalf("current account refresh did not start: active=%d busy=%t provider=%q session=%q inbox=%d requests=%v pending=%t ready=%t next=%v retryNext=%v", w.active, w.busy, w.sub2api.provider, w.sub2api.sessionID, w.sub2api.inbox, w.sub2api.requests, w.sub2api.pending != nil, w.providerUsageRefreshReady(), w.sub2api.next, w.sub2api.retryNext)
+		t.Fatalf("current account refresh did not start: active=%d busy=%t provider=%q session=%q inbox=%d requests=%v pending=%t ready=%t next=%v", w.active, w.busy, w.sub2api.provider, w.sub2api.sessionID, w.sub2api.inbox, w.sub2api.requests, w.sub2api.pending != nil, w.providerUsageRefreshReady(), w.sub2api.next)
 	}
 	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "Plus 1% 16%") {
 		t.Fatalf("last-good quota was hidden while the current account refresh was pending: %q", got)
@@ -264,14 +297,97 @@ func TestSub2apiLateResultCannotAffectReplacement(t *testing.T) {
 	}
 }
 
+func TestSub2apiQueueBeforeBatchSettlementRotatesOnlyTruncatedLookup(t *testing.T) {
+	const prefix, blocked, peer = sub2apiTestRequest1, sub2apiTestRequest2, sub2apiTestRequest3
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{"truncated-tail", true},
+		{"whole-budget-failure", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, command, _, _ := sub2apiTestWorker(t, nil, nil)
+			ids := []string{blocked, peer}
+			wantVisited := []string{blocked}
+			if tc.truncated {
+				ids = []string{prefix, blocked, peer}
+				wantVisited = []string{prefix, blocked}
+			}
+			finishSub2apiTaskForControlledRefresh(t, w, ids...)
+			s := &w.sub2api
+			// The actor consumes the buffered result after the timed batch returns.
+			s.results = make(chan sub2apiUsageResult, 1)
+			var prior sub2apiAttribution
+			synctest.Test(t, func(t *testing.T) {
+				transport := http.DefaultTransport
+				defer func() { http.DefaultTransport = transport }()
+				start := time.Now()
+				prior = sub2apiAttribution{retryNext: start.Add(-time.Second)}
+				for _, id := range ids {
+					s.requests[id] = prior
+				}
+				var visited []string
+				http.DefaultTransport = logTestTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path != "/api/v1/admin/usage" {
+						return nil, errors.New("unexpected sub2api request")
+					}
+					id := strings.TrimPrefix(req.URL.Query().Get("request_id"), "client:")
+					visited = append(visited, id)
+					if id == blocked {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					return sub2apiTestResponse(`{"code":0,"data":{"page":1,"total":1,"items":[{"request_id":"client:` + id + `","account_id":2}]}}`), nil
+				})
+				w.refreshSub2apiUsage(start)
+				// Let the batch finish without letting the actor consume its result.
+				w.background.Wait()
+				if !slices.Equal(visited, wantVisited) || len(s.results) != 1 {
+					t.Fatalf("expected a pending result after dispatches %v, visited %v", wantVisited, visited)
+				}
+			})
+			epoch := s.epoch
+			command("/queue")
+			if s.pending != nil || s.epoch != epoch {
+				t.Fatal("/queue did not detach the batch while preserving the task")
+			}
+			rotation := s.lastInterruptedAt
+			if rotated := !rotation.IsZero(); rotated != tc.truncated {
+				t.Fatalf("lookup rotation = %v, truncated = %t", rotation, tc.truncated)
+			}
+			result := <-s.results
+			if !errors.Is(result.err, context.DeadlineExceeded) {
+				t.Fatalf("batch did not reach its deadline: %v", result.err)
+			}
+			if tc.truncated && result.resolved[prefix] != 2 {
+				t.Fatalf("expected completed attribution in the detached batch: %v", result.resolved)
+			}
+			if !tc.truncated && !errors.Is(result.failed[blocked].err, context.DeadlineExceeded) {
+				t.Fatalf("full-budget lookup did not record an ordinary failure: %v", result.failed)
+			}
+			w.sub2apiUsageFinished(result, time.Now())
+			for _, id := range ids {
+				want := prior
+				if id == blocked {
+					want.interruptedAt = rotation
+				}
+				if got := s.requests[id]; got != want {
+					t.Fatalf("unexpected attribution or retry state for %s after stale result: got %+v, want %+v", id, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestSub2apiUnmatchedMetadataIsPrivateAndDoesNotQuery(t *testing.T) {
 	w, _, _, calls := sub2apiTestWorker(t, nil, nil)
 	sub2apiTestNotify(t, w, "other-provider", w.binding.SessionID, sub2apiTestRequest1)
 	sub2apiTestNotify(t, w, "openai-codex", "other-session", sub2apiTestRequest1)
 	setProviderUsageFields(w, false)
 	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest1)
-	if w.sub2api.pending != nil || calls.Load() != 0 {
-		t.Fatal("unmatched or disabled metadata started a quota query")
+	if len(w.sub2api.requests) != 0 || w.sub2api.pending != nil || calls.Load() != 0 {
+		t.Fatal("unmatched or disabled metadata entered attribution")
 	}
 	var leaked int
 	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT count(*) FROM outbox WHERE text LIKE '%omp-telegram.sub2api%' OR text LIKE ?", "%"+sub2apiTestRequest1+"%").Scan(&leaked))
@@ -333,7 +449,7 @@ func TestSub2apiResearchFinalHeaderKeepsBodyAccount(t *testing.T) {
 			awaitSub2apiUsage(t, w)
 			if delayed {
 				published.Store(true)
-				w.refreshProviderUsage(w.sub2api.retryNext)
+				w.refreshProviderUsage(w.sub2api.requests[sub2apiTestRequest1].retryNext)
 				awaitSub2apiUsage(t, w)
 			}
 			wantLookups := int32(2)
@@ -426,7 +542,7 @@ func TestSub2apiStatusProjectionPreservesActualResponse(t *testing.T) {
 	finishSub2apiTask(t, w)
 	awaitSub2apiUsage(t, w)
 	header := finalReplyStatus(t, w, 2, "answer")
-	if !strings.Contains(header, "Plus 1% 16%") || calls.Load() != 1 || w.sub2api.requests[sub2apiTestRequest1] != 2 {
+	if !strings.Contains(header, "Plus 1% 16%") || calls.Load() != 1 || w.sub2api.requests[sub2apiTestRequest1].account != 2 {
 		t.Fatalf("status projection discarded the actual response: calls=%d header=%q", calls.Load(), header)
 	}
 	if w.providerUsage.targetProvider != "openai-codex" || queueState(t, w, 2) != "done" {

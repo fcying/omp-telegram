@@ -194,7 +194,7 @@ func TestStatusShowsGlobalPresetWithoutArguments(t *testing.T) {
 	w.b.argsMu.Unlock()
 	command("/new " + t.TempDir())
 	client := w.client
-	if err := w.b.selectArgsPreset(2); err != nil {
+	if err := w.b.selectArgsPreset(w.key, 2); err != nil {
 		t.Fatal(err)
 	}
 	command("/status")

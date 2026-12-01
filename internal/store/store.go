@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,11 +14,12 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 27
+const schemaVersion = 28
 const messageCleanupBatchSize = 1000
 const pendingIDQueryBatchSize = 500
 
@@ -496,6 +499,14 @@ ALTER TABLE progress_messages ADD COLUMN last_outbox_id INTEGER NOT NULL DEFAULT
 		}
 		version = 27
 	}
+	if version == 27 {
+		if _, e = tx.Exec(`CREATE TABLE omp_topic_args_selection(
+bot INTEGER NOT NULL,chat INTEGER NOT NULL,thread INTEGER NOT NULL,
+preset_index INTEGER NOT NULL CHECK(preset_index>=1),args_fingerprint TEXT NOT NULL,PRIMARY KEY(bot,chat,thread))`); e != nil {
+			return e
+		}
+		version = 28
+	}
 	if e = backfillProgressChats(tx); e != nil {
 		return e
 	}
@@ -599,19 +610,43 @@ WHERE p.chat IS NULL GROUP BY i.id,i.raw`)
 }
 
 func (s *Store) Close() error { return s.DB.Close() }
-func (s *Store) LoadOrResetOMPArgsSelection(fingerprint string, presetCount int) (int, error) {
+
+// LoadArgsSelections resets an invalid global choice and prunes invalid topic
+// choices atomically. Only per-topic mode loads choices and seeds missing ones.
+func (s *Store) LoadArgsSelections(bot int64, fingerprint string, presetCount int, perTopic bool) (int, []TopicArgsSelection, error) {
 	if fingerprint == "" {
-		return 0, errors.New("OMP arguments fingerprint must not be empty")
+		return 0, nil, errors.New("OMP arguments fingerprint must not be empty")
 	}
 	if presetCount < 1 {
-		return 0, errors.New("OMP argument preset count must be at least one")
+		return 0, nil, errors.New("OMP argument preset count must be at least one")
 	}
 	tx, err := s.DB.Begin()
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer tx.Rollback()
+	index, err := loadOrResetOMPArgsSelection(tx, fingerprint, presetCount)
+	if err != nil {
+		return 0, nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM omp_topic_args_selection WHERE bot=? AND
+(args_fingerprint<>? OR typeof(preset_index)<>'integer' OR preset_index NOT BETWEEN 1 AND ?)`, bot, fingerprint, presetCount); err != nil {
+		return 0, nil, err
+	}
+	var selections []TopicArgsSelection
+	if perTopic {
+		selections, err = loadTopicArgsSelections(tx, bot, fingerprint, index)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return index, selections, nil
+}
 
+func loadOrResetOMPArgsSelection(tx *sql.Tx, fingerprint string, presetCount int) (int, error) {
 	rows, err := tx.Query("SELECT preset_index,args_fingerprint FROM omp_args_selection")
 	if err != nil {
 		return 0, err
@@ -641,19 +676,10 @@ func (s *Store) LoadOrResetOMPArgsSelection(fingerprint string, presetCount int)
 		index, indexOK := storedIndex.(int64)
 		savedFingerprint, fingerprintOK := storedFingerprint.(string)
 		if indexOK && fingerprintOK && savedFingerprint == fingerprint && index >= 1 && index <= int64(presetCount) {
-			if err := tx.Commit(); err != nil {
-				return 0, err
-			}
 			return int(index), nil
 		}
 	}
-	if _, err = tx.Exec("DELETE FROM omp_args_selection"); err != nil {
-		return 0, err
-	}
-	if _, err = tx.Exec("INSERT INTO omp_args_selection(preset_index,args_fingerprint) VALUES(1,?)", fingerprint); err != nil {
-		return 0, err
-	}
-	if err = tx.Commit(); err != nil {
+	if err := replaceOMPArgsSelection(tx, 1, fingerprint); err != nil {
 		return 0, err
 	}
 	return 1, nil
@@ -674,10 +700,64 @@ func (s *Store) SetOMPArgsSelection(index int, fingerprint string, presetCount i
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("DELETE FROM omp_args_selection"); err != nil {
+	if err := replaceOMPArgsSelection(tx, index, fingerprint); err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT INTO omp_args_selection(preset_index,args_fingerprint) VALUES(?,?)", index, fingerprint); err != nil {
+	return tx.Commit()
+}
+
+func replaceOMPArgsSelection(tx *sql.Tx, index int, fingerprint string) error {
+	if _, err := tx.Exec("DELETE FROM omp_args_selection"); err != nil {
+		return err
+	}
+	_, err := tx.Exec("INSERT INTO omp_args_selection(preset_index,args_fingerprint) VALUES(?,?)", index, fingerprint)
+	return err
+}
+
+type TopicArgsSelection struct {
+	Chat, Thread int64
+	Index        int
+}
+
+// loadTopicArgsSelections gives existing bindings without a valid choice the global preset.
+func loadTopicArgsSelections(tx *sql.Tx, bot int64, fingerprint string, globalIndex int) ([]TopicArgsSelection, error) {
+	_, err := tx.Exec(`INSERT INTO omp_topic_args_selection(bot,chat,thread,preset_index,args_fingerprint)
+SELECT b.bot,b.chat,b.thread,?,? FROM bindings b WHERE b.bot=? AND NOT EXISTS(
+SELECT 1 FROM omp_topic_args_selection p WHERE p.bot=b.bot AND p.chat=b.chat AND p.thread=b.thread)`, globalIndex, fingerprint, bot)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query("SELECT chat,thread,preset_index FROM omp_topic_args_selection WHERE bot=?", bot)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var selections []TopicArgsSelection
+	for rows.Next() {
+		var selection TopicArgsSelection
+		if err := rows.Scan(&selection.Chat, &selection.Thread, &selection.Index); err != nil {
+			return nil, err
+		}
+		selections = append(selections, selection)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return selections, nil
+}
+
+func (s *Store) SetTopicAndGlobalArgsSelection(bot, chat, thread int64, index int, fingerprint string) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`INSERT INTO omp_topic_args_selection(bot,chat,thread,preset_index,args_fingerprint) VALUES(?,?,?,?,?)
+ON CONFLICT(bot,chat,thread) DO UPDATE SET preset_index=excluded.preset_index,args_fingerprint=excluded.args_fingerprint`, bot, chat, thread, index, fingerprint)
+	if err != nil {
+		return err
+	}
+	if err := replaceOMPArgsSelection(tx, index, fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -933,61 +1013,239 @@ func (s *Store) SetPinnedSession(bot, chat, thread int64, workspace, sessionID s
 	return err
 }
 
-// DeleteSessionReferences removes bridge metadata for a deleted native session.
-func (s *Store) DeleteSessionReferences(bot int64, sessionID string) (int64, error) {
-	// Confirmed native deletion must settle references despite caller cancellation.
-	return s.deleteSessionReferences(context.Background(), bot, sessionID, "")
+const conflictingSessionPathQuery = `SELECT EXISTS(SELECT 1 FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE AND session<>?)`
+
+// CheckSessionReferencePath rejects same-ID bindings to a different or unknown file.
+func (s *Store) CheckSessionReferencePath(ctx context.Context, bot int64, sessionID, sessionFile string) error {
+	return checkSessionReferencePath(s.DB.QueryRowContext(ctx, conflictingSessionPathQuery, bot, sessionID, sessionFile))
+}
+
+func checkSessionReferencePath(row *sql.Row) error {
+	var conflicting bool
+	if err := row.Scan(&conflicting); err != nil {
+		return err
+	}
+	if conflicting {
+		return ErrSessionPathConflict
+	}
+	return nil
+}
+
+// SessionReferencePaths returns candidate saved paths for picker deletion. History
+// has no saved session ID; a matching basename is only a candidate until OMP
+// proves the same directory entry. No filesystem inspection occurs here.
+func (s *Store) SessionReferencePaths(ctx context.Context, bot int64, sessionID, sessionFile string) ([]string, error) {
+	suffix := string(filepath.Separator) + filepath.Base(sessionFile)
+	rows, err := s.DB.QueryContext(ctx, `SELECT session FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE
+UNION SELECT session FROM history WHERE bot=? AND substr(session, -length(?))=? COLLATE NOCASE`, bot, sessionID, bot, suffix, suffix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, rows.Err()
+}
+
+// DeleteSessionReferences atomically settles the native file and its proved,
+// still-absent aliases despite caller cancellation.
+func (s *Store) DeleteSessionReferences(bot int64, sessionID string, sessionFiles []string) (int64, error) {
+	return s.deleteSessionReferences(context.Background(), bot, sessionID, sessionFiles, false)
+}
+
+// DeleteBoundSessionReferences also rejects conflicting same-ID bindings before cleanup.
+func (s *Store) DeleteBoundSessionReferences(bot int64, sessionID, sessionFile string) (int64, error) {
+	return s.deleteSessionReferences(context.Background(), bot, sessionID, []string{sessionFile}, true)
 }
 
 // DeleteMissingSessionReferences requires every same-ID binding to use the missing file.
 // The caller must verify the file is absent and reserve the session against use.
 func (s *Store) DeleteMissingSessionReferences(ctx context.Context, bot int64, sessionID, sessionFile string) (int64, error) {
-	if !filepath.IsAbs(sessionFile) {
-		return 0, errors.New("invalid missing session file")
-	}
-	return s.deleteSessionReferences(ctx, bot, sessionID, sessionFile)
+	return s.deleteSessionReferences(ctx, bot, sessionID, []string{sessionFile}, true)
 }
 
-func (s *Store) deleteSessionReferences(ctx context.Context, bot int64, sessionID, missingFile string) (int64, error) {
-	if sessionID == "" {
-		return 0, errors.New("invalid session ID")
+// SettleSessionReferences verifies and removes one path at a time inside a
+// write transaction. If verify declines the first path, nothing is committed.
+// Other unverified paths are skipped. Conflicts or errors roll back the entire
+// group. Neither callback may access the database or wait for a lock whose
+// holder could need the database.
+// beforeCommit runs after the last DELETE, with no more filesystem proofs to
+// collect; no count or paths are returned until commit succeeds.
+func (s *Store) SettleSessionReferences(ctx context.Context, bot int64, sessionID string, files []string, requireSameFile bool, verify func(path string, primary bool) (bool, error), beforeCommit func() error) (int64, []string, error) {
+	encoded, err := sessionCleanupPaths(sessionID, files)
+	if err != nil {
+		return 0, nil, err
+	}
+	conn, err := s.DB.Conn(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer conn.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		// SQLite's busy handler can outlast context cancellation. Cap its
+		// wait to the remaining settlement budget, only on this connection.
+		var busyMS int64
+		if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyMS); err != nil {
+			return 0, nil, err
+		}
+		if remaining := max(0, time.Until(deadline).Milliseconds()); remaining < busyMS {
+			defer func() {
+				if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout=%d", busyMS)); err != nil {
+					_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				}
+			}()
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", remaining)); err != nil {
+				return 0, nil, err
+			}
+		}
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+	// A zero-row write acquires SQLite's writer reservation (like BEGIN
+	// IMMEDIATE), without modifying data or firing row triggers. BeginTx alone
+	// would leave the transaction deferred past the filesystem proofs.
+	if _, err := tx.ExecContext(ctx, `UPDATE bindings SET session=session WHERE 0`); err != nil {
+		return 0, nil, err
+	}
+	// Check the whole candidate group before deleting any rows, including
+	// migration locks on aliases discoverable only from history.
+	if err := checkSessionCleanup(ctx, tx, bot, sessionID, files[0], encoded, requireSameFile); err != nil {
+		return 0, nil, err
+	}
+	var count int64
+	var settled []string
+	for i, file := range files {
+		one := encoded
+		if len(files) > 1 {
+			one, err = marshalCleanupSessionFiles(files[i : i+1])
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		absent, err := verify(file, i == 0)
+		if err != nil || i == 0 && !absent {
+			return 0, nil, err
+		}
+		if !absent {
+			continue
+		}
+		removed, err := removeSessionReferences(ctx, tx, bot, sessionID, one)
+		if err != nil {
+			return 0, nil, err
+		}
+		count += removed
+		settled = append(settled, file)
+	}
+	if err := beforeCommit(); err != nil {
+		return 0, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return count, settled, nil
+}
+
+// JSON carries the whole path set in one parameter. Use a hex wrapper only for
+// paths that cannot round-trip as SQLite JSON strings without losing bytes.
+func marshalCleanupSessionFiles(files []string) ([]byte, error) {
+	var escaped []any
+	for i, file := range files {
+		if !filepath.IsAbs(file) {
+			return nil, errors.New("invalid session file")
+		}
+		if !utf8.ValidString(file) || strings.IndexByte(file, 0) >= 0 {
+			if escaped == nil {
+				escaped = make([]any, len(files))
+				for j, prev := range files[:i] {
+					escaped[j] = prev
+				}
+			}
+			escaped[i] = [1]string{hex.EncodeToString([]byte(file))}
+		} else if escaped != nil {
+			escaped[i] = file
+		}
+	}
+	if escaped != nil {
+		return json.Marshal(escaped)
+	}
+	return json.Marshal(files)
+}
+
+const cleanupSessionFilesCTE = `WITH files(path) AS (
+ SELECT CASE type WHEN 'array' THEN CAST(unhex(value ->> 0) AS TEXT) ELSE value END
+ FROM json_each(CAST(?1 AS TEXT))
+) `
+
+func (s *Store) deleteSessionReferences(ctx context.Context, bot int64, sessionID string, sessionFiles []string, requireSameFile bool) (int64, error) {
+	paths, err := sessionCleanupPaths(sessionID, sessionFiles)
+	if err != nil {
+		return 0, err
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	var locked bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM migrations WHERE bot=? AND (session_id=? COLLATE NOCASE OR candidate_id=? COLLATE NOCASE))", bot, sessionID, sessionID).Scan(&locked); err != nil {
+	if err := checkSessionCleanup(ctx, tx, bot, sessionID, sessionFiles[0], paths, requireSameFile); err != nil {
 		return 0, err
+	}
+	count, err := removeSessionReferences(ctx, tx, bot, sessionID, paths)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func sessionCleanupPaths(sessionID string, files []string) ([]byte, error) {
+	if sessionID == "" {
+		return nil, errors.New("invalid session ID")
+	}
+	if len(files) == 0 {
+		return nil, errors.New("missing session file")
+	}
+	return marshalCleanupSessionFiles(files)
+}
+
+func checkSessionCleanup(ctx context.Context, tx *sql.Tx, bot int64, sessionID, primary string, paths []byte, requireSameFile bool) error {
+	var locked bool
+	if err := tx.QueryRowContext(ctx, cleanupSessionFilesCTE+`SELECT EXISTS(
+ SELECT 1 FROM migrations WHERE bot=?2 AND (
+  session_id=?3 COLLATE NOCASE OR candidate_id=?3 COLLATE NOCASE
+  OR session IN (SELECT path FROM files) OR candidate_file IN (SELECT path FROM files)
+ ))`, paths, bot, sessionID).Scan(&locked); err != nil {
+		return err
 	}
 	if locked {
-		return 0, ErrMigrationLocked
+		return ErrMigrationLocked
 	}
-	if missingFile != "" {
-		var conflicting bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE AND session<>?)", bot, sessionID, missingFile).Scan(&conflicting); err != nil {
-			return 0, err
-		}
-		if conflicting {
-			return 0, ErrSessionPathConflict
-		}
+	if requireSameFile {
+		return checkSessionReferencePath(tx.QueryRowContext(ctx, conflictingSessionPathQuery, bot, sessionID, primary))
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM history WHERE bot=? AND session<>'' AND session IN (SELECT session FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE AND session<>'')", bot, bot, sessionID); err != nil {
+	return nil
+}
+
+func removeSessionReferences(ctx context.Context, tx *sql.Tx, bot int64, sessionID string, paths []byte) (int64, error) {
+	if _, err := tx.ExecContext(ctx, cleanupSessionFilesCTE+`DELETE FROM history WHERE bot=?2 AND session IN (SELECT path FROM files)`, paths, bot); err != nil {
 		return 0, err
 	}
-	result, err := tx.ExecContext(ctx, "DELETE FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE", bot, sessionID)
+	result, err := tx.ExecContext(ctx, cleanupSessionFilesCTE+`DELETE FROM bindings WHERE bot=?2 AND session_id=?3 COLLATE NOCASE AND session IN (SELECT path FROM files)`, paths, bot, sessionID)
 	if err != nil {
 		return 0, err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM session_favorites WHERE bot=? AND session_id=? COLLATE NOCASE", bot, sessionID); err != nil {
-		return 0, err
-	}
-	return count, tx.Commit()
+	// Pins store only IDs; they cannot distinguish a copy in another preset.
+	return result.RowsAffected()
 }
 
 // SetPinnedSessionIfGeneration changes a favorite only while the conversation
@@ -1480,6 +1738,11 @@ func (s *Store) PrepareStart(previous Binding, intent StartIntent) error {
 	return tx.Commit()
 }
 func (s *Store) CommitStart(b Binding) error {
+	return s.CommitStartWithArgsPreset(b, 0, "")
+}
+
+// CommitStartWithArgsPreset also saves an inherited topic preset, if nonzero.
+func (s *Store) CommitStartWithArgsPreset(b Binding, index int, fingerprint string) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -1508,6 +1771,12 @@ func (s *Store) CommitStart(b Binding) error {
 	}
 	if _, err = tx.Exec("DELETE FROM startup_intents WHERE bot=? AND chat=? AND thread=? AND generation=?", b.Bot, b.Chat, b.Thread, b.Generation); err != nil {
 		return err
+	}
+	if index != 0 {
+		_, err = tx.Exec("INSERT INTO omp_topic_args_selection(bot,chat,thread,preset_index,args_fingerprint) VALUES(?,?,?,?,?)", b.Bot, b.Chat, b.Thread, index, fingerprint)
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -76,7 +76,7 @@ func (b *Bridge) bootstrapCommandMenus(ctx context.Context) {
 	defer cancel()
 	catalog, err := omp.DiscoverCommands(ctx, omp.Config{
 		Binary: b.cfg.OMP, CWD: b.cfg.WorkspaceRoot,
-		Args: b.selectedArgsSnapshot(), Environment: b.cfg.OMPEnvironment,
+		Args: b.selectedArgsSnapshot(target{}), Environment: b.cfg.OMPEnvironment,
 	}, b.rpcLog)
 	if err != nil {
 		if b.log != nil && ctx.Err() != context.Canceled {

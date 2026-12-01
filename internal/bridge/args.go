@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"omp-telegram/internal/i18n"
+	"omp-telegram/internal/store"
 )
 
 func cloneArgv(args []string) []string {
@@ -39,18 +40,24 @@ func validArgsLabels(labels []string, presetCount int) bool {
 	return true
 }
 
-// initializeArgsSelection snapshots configured presets and loads their durable
-// selection before workers can be restored.
+// initializeArgsSelection snapshots configured presets and reconciles durable
+// selections before workers can be restored.
 func (b *Bridge) initializeArgsSelection() error {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.argsPresets = cloneArgPresets(b.cfg.OMPArgs)
 	b.argsFingerprint = b.cfg.OMPArgsFingerprint
-	index, err := b.db.LoadOrResetOMPArgsSelection(b.argsFingerprint, len(b.argsPresets))
+	index, selections, err := b.db.LoadArgsSelections(b.bot.ID, b.argsFingerprint, len(b.argsPresets), b.cfg.OMPArgsPerTopic)
 	if err != nil {
 		return err
 	}
 	b.argsIndex = index
+	if b.cfg.OMPArgsPerTopic {
+		b.topicArgsIndices = make(map[target]int, len(selections))
+		for _, selection := range selections {
+			b.topicArgsIndices[target{chat: selection.Chat, thread: selection.Thread}] = selection.Index
+		}
+	}
 	if !validArgsLabels(b.cfg.OMPArgsLabels, len(b.argsPresets)) && b.log != nil {
 		b.log.Warn("OMP argument labels are unset, empty, or mismatched; using preset numbers", "event", "omp_args_labels_fallback", "preset_count", len(b.argsPresets), "label_count", len(b.cfg.OMPArgsLabels))
 	}
@@ -65,30 +72,43 @@ func (b *Bridge) ensureArgsPresetsLocked() {
 	}
 }
 
-func (b *Bridge) selectedArgsSnapshot() []string {
-	_, _, args := b.selectedArgsPresetSnapshot()
+func (b *Bridge) argsIndexLocked(key target) int {
+	index := b.argsIndex
+	if b.cfg.OMPArgsPerTopic && b.topicArgsIndices[key] != 0 {
+		index = b.topicArgsIndices[key]
+	}
+	if index < 1 || index > len(b.argsPresets) {
+		return 1
+	}
+	return index
+}
+
+func (b *Bridge) selectedArgsSnapshot(key target) []string {
+	_, _, args := b.selectedArgsPresetSnapshot(key)
 	return args
 }
 
-func (b *Bridge) selectedArgsPresetSnapshot() (int, string, []string) {
+func (b *Bridge) selectedArgsPresetSnapshot(key target) (int, string, []string) {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.ensureArgsPresetsLocked()
-	index := b.argsIndex
-	if index < 1 || index > len(b.argsPresets) {
-		index = 1
-	}
+	index := b.argsIndexLocked(key)
 	return index, b.argsFingerprint, cloneArgv(b.argsPresets[index-1])
 }
 
-func (b *Bridge) argsPresetSnapshotIfCurrent(index int, fingerprint string) ([]string, bool) {
+type argsLaunch struct {
+	index int
+	argv  []string
+}
+
+func (b *Bridge) argsPresetSnapshotIfCurrent(key target, index int, fingerprint string) (argsLaunch, bool) {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.ensureArgsPresetsLocked()
-	if index < 1 || index > len(b.argsPresets) || b.argsIndex != index || b.argsFingerprint != fingerprint {
-		return nil, false
+	if b.argsIndexLocked(key) != index || b.argsFingerprint != fingerprint {
+		return argsLaunch{}, false
 	}
-	return cloneArgv(b.argsPresets[index-1]), true
+	return argsLaunch{index: index, argv: cloneArgv(b.argsPresets[index-1])}, true
 }
 
 func (b *Bridge) argsPresetsSnapshot() [][]string {
@@ -98,23 +118,19 @@ func (b *Bridge) argsPresetsSnapshot() [][]string {
 	return cloneArgPresets(b.argsPresets)
 }
 
-func (b *Bridge) argsMenuSnapshot() (int, int, []string) {
+func (b *Bridge) argsMenuSnapshot(key target) (int, int, []string) {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.ensureArgsPresetsLocked()
-	index := b.argsIndex
-	if index < 1 || index > len(b.argsPresets) {
-		index = 1
-	}
 	var labels []string
 	if validArgsLabels(b.cfg.OMPArgsLabels, len(b.argsPresets)) {
 		labels = cloneArgv(b.cfg.OMPArgsLabels)
 	}
-	return index, len(b.argsPresets), labels
+	return b.argsIndexLocked(key), len(b.argsPresets), labels
 }
 
 func (w *worker) statusArgsPreset() string {
-	index, _, labels := w.b.argsMenuSnapshot()
+	index, _, labels := w.b.argsMenuSnapshot(w.key)
 	value := strconv.Itoa(index)
 	if len(labels) > 0 {
 		value += " (" + menuText(labels[index-1], 120) + ")"
@@ -122,18 +138,14 @@ func (w *worker) statusArgsPreset() string {
 	return w.tr(i18n.Msg.StatusArgsPreset, value)
 }
 
-func (b *Bridge) argsPresetSelection() (int, int) {
+func (b *Bridge) argsPresetSelection(key target) (int, int) {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.ensureArgsPresetsLocked()
-	index := b.argsIndex
-	if index < 1 || index > len(b.argsPresets) {
-		index = 1
-	}
-	return index, len(b.argsPresets)
+	return b.argsIndexLocked(key), len(b.argsPresets)
 }
 
-func (b *Bridge) selectArgsPreset(index int) error {
+func (b *Bridge) selectArgsPreset(key target, index int) error {
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	b.ensureArgsPresetsLocked()
@@ -143,19 +155,40 @@ func (b *Bridge) selectArgsPreset(index int) error {
 	if b.db == nil {
 		return errors.New("OMP argument preset persistence is unavailable")
 	}
-	if err := b.db.SetOMPArgsSelection(index, b.argsFingerprint, len(b.argsPresets)); err != nil {
+	if b.cfg.OMPArgsPerTopic {
+		if err := b.db.SetTopicAndGlobalArgsSelection(b.bot.ID, key.chat, key.thread, index, b.argsFingerprint); err != nil {
+			return err
+		}
+		b.topicArgsIndices[key] = index
+	} else if err := b.db.SetOMPArgsSelection(index, b.argsFingerprint, len(b.argsPresets)); err != nil {
 		return err
 	}
 	b.argsIndex = index
 	return nil
 }
 
-func (b *Bridge) argsPresetSelectionMessage(language i18n.Language, index int) string {
-	_, count, labels := b.argsMenuSnapshot()
-	if index > 0 && index <= count && len(labels) > 0 {
-		return i18n.Text(language, i18n.Msg.NamedArgumentPresetSelected, index, menuText(labels[index-1], 120))
+func (b *Bridge) commitStartWithArgs(key target, binding store.Binding, index int) error {
+	if !b.cfg.OMPArgsPerTopic {
+		return b.db.CommitStart(binding)
 	}
-	return i18n.Text(language, i18n.Msg.ArgumentPresetSelected, index)
+	b.argsMu.Lock()
+	defer b.argsMu.Unlock()
+	if b.topicArgsIndices[key] != 0 {
+		return b.db.CommitStart(binding)
+	}
+	if err := b.db.CommitStartWithArgsPreset(binding, index, b.argsFingerprint); err != nil {
+		return err
+	}
+	b.topicArgsIndices[key] = index
+	return nil
+}
+
+func (w *worker) argsPresetSelectionMessage(index int) string {
+	_, count, labels := w.b.argsMenuSnapshot(w.key)
+	if index > 0 && index <= count && len(labels) > 0 {
+		return w.tr(i18n.Msg.NamedArgumentPresetSelected, index, menuText(labels[index-1], 120))
+	}
+	return w.tr(i18n.Msg.ArgumentPresetSelected, index)
 }
 
 type argsApplyRequest struct {
@@ -212,11 +245,11 @@ func (w *worker) applyArgsPreset(index int, menuID int64) {
 		if !w.consumeFinalAction() {
 			return
 		}
-		if err := w.b.selectArgsPreset(index); err != nil {
+		if err := w.b.selectArgsPreset(w.key, index); err != nil {
 			w.finishMenuOrSay(menuID, w.tr(i18n.Msg.FailedSaveOMPArgumentPresetSelection))
 			return
 		}
-		message := w.b.argsPresetSelectionMessage(w.b.language(), index)
+		message := w.argsPresetSelectionMessage(index)
 		w.finishMenuOrSay(menuID, message)
 		return
 	}
@@ -295,7 +328,7 @@ func (w *worker) commitArgsPreset(index int, args []string, menuID int64) {
 	if !w.consumeFinalAction() {
 		return
 	}
-	if err := w.b.selectArgsPreset(index); err != nil {
+	if err := w.b.selectArgsPreset(w.key, index); err != nil {
 		w.finishMenuOrSay(menuID, w.tr(i18n.Msg.FailedSaveOMPArgumentPresetSelection))
 		return
 	}
@@ -306,7 +339,7 @@ func (w *worker) commitArgsPreset(index int, args []string, menuID int64) {
 	w.releaseRuntimeWithReason(true, "args")
 	w.beginRuntimeResume()
 	w.argsResuming = true
-	failure := w.startInternalWithArgs(true, w.binding.Session, w.binding.Workspace, false, 0, false, 0, &args)
+	failure := w.startInternalWithArgs(true, w.binding.Session, w.binding.Workspace, false, 0, false, 0, &argsLaunch{index: index, argv: args})
 	w.argsResuming = false
 	w.endRuntimeResume()
 	if failure != "" {
@@ -333,7 +366,7 @@ func (w *worker) handleArgsCommand(arg string, user int64) {
 		}
 	}
 	index, err := strconv.Atoi(arg)
-	_, count := w.b.argsPresetSelection()
+	_, count := w.b.argsPresetSelection(w.key)
 	if !validNumber || err != nil || index < 1 || index > count {
 		w.say(w.tr(i18n.Msg.UsageArgsPresetNumberInvalidPresetNumber))
 		return
@@ -342,7 +375,7 @@ func (w *worker) handleArgsCommand(arg string, user int64) {
 }
 
 func (w *worker) showArgsMenuPage(c confirmation, page int) {
-	current, count, labels := w.b.argsMenuSnapshot()
+	current, count, labels := w.b.argsMenuSnapshot(w.key)
 	entries := make([]askOption, count)
 	for i := range entries {
 		label := w.tr(i18n.Msg.Preset, i+1)

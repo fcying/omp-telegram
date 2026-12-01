@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -139,7 +141,7 @@ func TestMigrationPrepareAndMutationGuards(t *testing.T) {
 			if removed, err := s.DeleteClosedBinding(1, 2, 3, m.Source.Generation); err != nil || removed {
 				t.Fatalf("delete closed = %v, %v", removed, err)
 			}
-			if _, err := s.DeleteSessionReferences(1, m.Source.SessionID); !errors.Is(err, ErrMigrationLocked) {
+			if _, err := s.DeleteSessionReferences(1, m.Source.SessionID, []string{m.Source.Session}); !errors.Is(err, ErrMigrationLocked) {
 				t.Fatalf("delete source error = %v", err)
 			}
 			if touched, err := s.TouchBinding(1, 2, 3, m.Source.Generation, 99); err != nil || touched {
@@ -186,7 +188,7 @@ func TestMigrationImmutableRecordAndCandidateProtection(t *testing.T) {
 	if err := s.UpdateMigration(m, "initialize"); !errors.Is(err, ErrStaleMigration) {
 		t.Fatalf("stale phase error = %v", err)
 	}
-	if _, err := s.DeleteSessionReferences(1, m.CandidateID); !errors.Is(err, ErrMigrationLocked) {
+	if _, err := s.DeleteSessionReferences(1, m.CandidateID, []string{m.CandidateFile}); !errors.Is(err, ErrMigrationLocked) {
 		t.Fatalf("delete candidate error = %v", err)
 	}
 	other := migrationTarget(m)
@@ -197,6 +199,93 @@ func TestMigrationImmutableRecordAndCandidateProtection(t *testing.T) {
 	m.ErrorKind = "verification_failed"
 	requireStoreOK(t, s.UpdateMigration(m, "verify"))
 	assertMigrationUnchanged(t, s, m)
+}
+
+func TestDeleteSessionReferencesRejectsWholeBatchOnMigrationConflict(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	m := prepareVerifiedMigration(t, s, migrationFixture(t, s))
+	other := Binding{Bot: m.Source.Bot, Chat: m.Source.Chat, Thread: m.Source.Thread + 1, Workspace: "/other", Session: "/native/candidate.jsonl", SessionID: "unrelated-id", Generation: 1}
+	requireStoreOK(t, s.Save(other))
+	requireStoreOK(t, s.Save(other)) // Archive the unprotected path that would otherwise be removed.
+	requireStoreOK(t, s.SetPinnedSession(other.Bot, other.Chat, other.Thread, other.Workspace, other.SessionID, true))
+	for _, path := range []string{m.Source.Session, m.CandidateFile} {
+		_, err := s.DB.Exec("INSERT INTO history(bot,chat,thread,workspace,session,generation) VALUES(?,?,?,?,?,?)", other.Bot, other.Chat, other.Thread, other.Workspace, path, 1)
+		requireStoreOK(t, err)
+	}
+	// The candidate path is discoverable solely from history, even with an unrelated ID.
+	aliases, err := s.SessionReferencePaths(context.Background(), other.Bot, other.SessionID, other.Session)
+	requireStoreOK(t, err)
+	if !slices.Contains(aliases, m.CandidateFile) {
+		t.Fatalf("history alias %q missing from %v", m.CandidateFile, aliases)
+	}
+	// A conflict must be rejected before any DELETE, not merely rolled back later.
+	_, err = s.DB.Exec(`CREATE TRIGGER reject_locked_cleanup BEFORE DELETE ON history WHEN OLD.bot=1 BEGIN SELECT RAISE(ABORT, 'cleanup attempted under migration lock'); END`)
+	requireStoreOK(t, err)
+	for _, tc := range []struct {
+		name, id string
+		paths    []string
+	}{
+		{"source path only", other.SessionID, []string{other.Session, m.Source.Session}},
+		{"candidate path only (history alias)", other.SessionID, aliases},
+		{"source ID only", strings.ToUpper(m.Source.SessionID), []string{other.Session}},
+		{"candidate ID only", strings.ToUpper(m.CandidateID), []string{other.Session}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, err := s.DeleteSessionReferences(other.Bot, tc.id, tc.paths)
+			if count != 0 || !errors.Is(err, ErrMigrationLocked) {
+				t.Fatalf("batch cleanup = %d, %v; want no removals and a migration lock", count, err)
+			}
+			count, settled, err := s.SettleSessionReferences(t.Context(), other.Bot, tc.id, tc.paths, false, func(string, bool) (bool, error) {
+				t.Error("verified paths in a group protected by an unresolved migration")
+				return false, nil
+			}, func() error {
+				t.Error("attempted to publish cleanup of a migration-protected group")
+				return nil
+			})
+			if count != 0 || len(settled) != 0 || !errors.Is(err, ErrMigrationLocked) {
+				t.Fatalf("verified cleanup = %d, %v, %v; want no removals and a migration lock", count, settled, err)
+			}
+		})
+	}
+	if count, err := s.DeleteBoundSessionReferences(other.Bot, other.SessionID, m.Source.Session); count != 0 || !errors.Is(err, ErrMigrationLocked) {
+		t.Fatalf("bound cleanup of migration source path = %d, %v", count, err)
+	}
+	if count, err := s.DeleteMissingSessionReferences(context.Background(), other.Bot, other.SessionID, m.CandidateFile); count != 0 || !errors.Is(err, ErrMigrationLocked) {
+		t.Fatalf("missing-file cleanup of migration candidate path = %d, %v", count, err)
+	}
+	otherBot := m.Source
+	otherBot.Bot++
+	requireStoreOK(t, s.Save(otherBot))
+	requireStoreOK(t, s.Save(otherBot))
+	count, err := s.DeleteSessionReferences(otherBot.Bot, otherBot.SessionID, []string{otherBot.Session, m.CandidateFile})
+	requireStoreOK(t, err)
+	if count != 1 {
+		t.Fatalf("removed %d bindings for the other bot, want 1", count)
+	}
+	for _, want := range []Binding{other, m.Source} {
+		got, err := s.Binding(want.Bot, want.Chat, want.Thread)
+		requireStoreOK(t, err)
+		if got != want {
+			t.Fatalf("binding = %+v, want unchanged %+v", got, want)
+		}
+	}
+	for _, path := range []string{other.Session, m.Source.Session, m.CandidateFile} {
+		var count int
+		requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", other.Bot, path).Scan(&count))
+		if count != 1 {
+			t.Fatalf("history for %q = %d, want 1", path, count)
+		}
+	}
+	pins, err := s.PinnedSessions(other.Bot, other.Chat, other.Thread, other.Workspace)
+	requireStoreOK(t, err)
+	if _, ok := pins[other.SessionID]; !ok {
+		t.Fatal("cleanup removed the unrelated session's pin")
+	}
+	got, err := s.Migration(m.Source.Bot, m.Source.Chat, m.Source.Thread)
+	requireStoreOK(t, err)
+	if got != m {
+		t.Fatalf("migration = %+v, want unchanged %+v", got, m)
+	}
 }
 
 func TestMigrationAtomicCommitAndDuplicate(t *testing.T) {

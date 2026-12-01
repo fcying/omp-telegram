@@ -32,25 +32,12 @@ func syncExportSpoolDirectory(path string) error {
 	return directory.Close()
 }
 
-// SnapshotSession copies an absolute OMP session file into the private outbox spool.
-// The source is opened read-only and is never returned to the outbox.
-func SnapshotSession(ctx context.Context, spoolRoot, sessionFile string) (result media.File, err error) {
+// snapshotSession copies from the already-open source into the private outbox spool.
+func snapshotSession(ctx context.Context, spoolRoot string, source *omp.SessionSource) (result media.File, err error) {
 	if err = ctx.Err(); err != nil {
 		return media.File{}, err
 	}
-	if !filepath.IsAbs(sessionFile) {
-		return media.File{}, errors.New("session file must be absolute")
-	}
-	source, openErr := os.OpenFile(sessionFile, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if openErr != nil {
-		return media.File{}, errors.New("cannot open session file")
-	}
-	defer source.Close()
-	info, statErr := source.Stat()
-	if statErr != nil || !info.Mode().IsRegular() {
-		return media.File{}, errors.New("session file must be a regular file")
-	}
-	if info.Size() > media.MaxDocumentBytes {
+	if source.Info.Size() > media.MaxDocumentBytes {
 		return media.File{}, errSessionExportTooLarge
 	}
 	spoolRoot, err = filepath.Abs(spoolRoot)
@@ -71,7 +58,7 @@ func SnapshotSession(ctx context.Context, spoolRoot, sessionFile string) (result
 			_ = os.Remove(target.Name())
 		}
 	}()
-	copied, copyErr := io.Copy(target, io.LimitReader(sessionContextReader{ctx: ctx, reader: source}, media.MaxDocumentBytes+1))
+	copied, copyErr := io.Copy(target, io.LimitReader(sessionContextReader{ctx: ctx, reader: source.File}, media.MaxDocumentBytes+1))
 	if copyErr != nil {
 		if ctx.Err() != nil {
 			return media.File{}, ctx.Err()
@@ -81,8 +68,8 @@ func SnapshotSession(ctx context.Context, spoolRoot, sessionFile string) (result
 	if copied > media.MaxDocumentBytes {
 		return media.File{}, errSessionExportTooLarge
 	}
-	finalInfo, statErr := source.Stat()
-	if statErr != nil || !finalInfo.Mode().IsRegular() || finalInfo.Size() != info.Size() || !finalInfo.ModTime().Equal(info.ModTime()) {
+	finalInfo, statErr := source.File.Stat()
+	if statErr != nil || !finalInfo.Mode().IsRegular() || finalInfo.Size() != source.Info.Size() || !finalInfo.ModTime().Equal(source.Info.ModTime()) {
 		return media.File{}, errors.New("session file changed during snapshot")
 	}
 	if err = target.Sync(); err != nil {
@@ -104,23 +91,16 @@ func SnapshotSession(ctx context.Context, spoolRoot, sessionFile string) (result
 		return media.File{}, err
 	}
 	committed = true
-	return media.File{Path: target.Name(), Name: media.SafeFilename(filepath.Base(sessionFile)), Kind: "document"}, nil
+	return media.File{Path: target.Name(), Name: media.SafeFilename(filepath.Base(source.File.Name())), Kind: "document"}, nil
 }
 
 // snapshotHTML writes native OMP HTML output from a stable bridge-owned source snapshot.
-func snapshotHTML(ctx context.Context, binary, sessionFile, spoolRoot, displayName string, environment omp.Environment) (media.File, error) {
-	return snapshotHTMLWithLimit(ctx, binary, sessionFile, spoolRoot, displayName, media.MaxDocumentBytes, environment)
-}
-
-func snapshotHTMLWithLimit(ctx context.Context, binary, sessionFile, spoolRoot, displayName string, maxBytes int64, environment omp.Environment) (result media.File, err error) {
-	if err = ctx.Err(); err != nil {
-		return media.File{}, err
-	}
-	source, err := SnapshotSession(ctx, spoolRoot, sessionFile)
+func snapshotHTML(ctx context.Context, binary string, source *omp.SessionSource, spoolRoot, displayName string, maxBytes int64, environment omp.Environment) (result media.File, err error) {
+	snapshot, err := snapshotSession(ctx, spoolRoot, source)
 	if err != nil {
 		return media.File{}, err
 	}
-	defer os.Remove(source.Path)
+	defer os.Remove(snapshot.Path)
 
 	spoolRoot, err = filepath.Abs(spoolRoot)
 	if err != nil {
@@ -141,7 +121,7 @@ func snapshotHTMLWithLimit(ctx context.Context, binary, sessionFile, spoolRoot, 
 	if err = target.Close(); err != nil {
 		return media.File{}, errors.New("cannot prepare HTML snapshot")
 	}
-	if err = exportHTMLWithLimit(ctx, binary, source.Path, targetPath, maxBytes, environment); err != nil {
+	if err = exportHTMLWithLimit(ctx, binary, snapshot.Path, targetPath, maxBytes, environment); err != nil {
 		return media.File{}, err
 	}
 	info, statErr := os.Lstat(targetPath)

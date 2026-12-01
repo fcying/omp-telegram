@@ -40,25 +40,71 @@ func HasCustomSessionDir(args []string, environment Environment) bool {
 // ResolveSessionPath asks the native renderer to resolve a resumable session.
 // It does not start an RPC runtime or implement OMP's session-store rules.
 func ResolveSessionPath(ctx context.Context, cfg Config, sessionID string) (string, error) {
-	if err := ctx.Err(); err != nil {
+	source, err := OpenRenderedSession(ctx, cfg, sessionID, false)
+	if err != nil {
 		return "", err
 	}
+	defer source.File.Close()
+	return source.File.Name(), nil
+}
+
+// SessionSource is an open regular session file and its metadata at open time.
+// Consumers must close File when done and use its name only for display.
+type SessionSource struct {
+	File *os.File
+	Info os.FileInfo
+}
+
+// OpenSessionSource opens an absolute session path read-only without following a final symlink.
+func OpenSessionSource(ctx context.Context, path string) (*SessionSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("session file must be absolute")
+	}
+	stat, err := os.Lstat(path)
+	if err != nil {
+		return nil, errors.New("cannot open session file")
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, errors.New("session file must be a regular file")
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.New("cannot open session file")
+	}
+	stat, err = file.Stat()
+	if err != nil || !stat.Mode().IsRegular() {
+		file.Close()
+		return nil, errors.New("session file must be a regular file")
+	}
+	return &SessionSource{File: file, Info: stat}, nil
+}
+
+// OpenRenderedSession resolves a session with native render and returns the very
+// file whose header was verified, positioned at the start for snapshotting.
+// exactID disables prefix matching for IDs chosen from a listing.
+func OpenRenderedSession(ctx context.Context, cfg Config, sessionID string, exactID bool) (*SessionSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cfg.Resume != "" || !filepath.IsAbs(cfg.CWD) || !validRenderSessionID(sessionID) {
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
 	if HasCustomSessionDir(cfg.Args, cfg.Environment) {
-		return "", ErrCustomSessionDir
+		return nil, ErrCustomSessionDir
 	}
 	if err := ValidateArgs(cfg.Args); err != nil {
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
 	cwd, err := filepath.EvalSymlinks(cfg.CWD)
 	if err != nil {
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
 	info, err := os.Stat(cwd)
 	if err != nil || !info.IsDir() {
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
 
 	binary := cfg.Binary
@@ -76,22 +122,27 @@ func ResolveSessionPath(ctx context.Context, cfg Config, sessionID string) (stri
 	cmd.Stderr = diagnostics
 	if err := runProcess(ctx, cmd); err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
 
 	path, ok := parseRenderedSessionPath(diagnostics.Bytes())
 	if !ok || !filepath.IsAbs(path) {
-		return "", errSessionPathResolution
+		return nil, errSessionPathResolution
 	}
-	if err := verifyRenderedSession(ctx, path, sessionID, cwd); err != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
+	source, err := OpenSessionSource(ctx, path)
+	if err == nil {
+		err = verifyRenderedSession(ctx, source.File, sessionID, cwd, exactID)
+		if err == nil {
+			return source, nil
 		}
-		return "", errSessionPathResolution
+		source.File.Close()
 	}
-	return path, nil
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, errSessionPathResolution
 }
 
 func validRenderSessionID(id string) bool {
@@ -123,25 +174,9 @@ func parseRenderedSessionPath(diagnostics []byte) (string, bool) {
 	return filepath.Clean(path), true
 }
 
-func verifyRenderedSession(ctx context.Context, path, requestedID, expectedCWD string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	stat, err := os.Lstat(path)
-	if err != nil || !stat.Mode().IsRegular() {
-		return errSessionPathResolution
-	}
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return errSessionPathResolution
-	}
-	defer file.Close()
-	stat, err = file.Stat()
-	if err != nil || !stat.Mode().IsRegular() {
-		return errSessionPathResolution
-	}
-
-	decoder := json.NewDecoder(io.LimitReader(file, maxSessionHeaderBytes))
+func verifyRenderedSession(ctx context.Context, file *os.File, requestedID, expectedCWD string, exactID bool) error {
+	// Read the header without advancing the descriptor used for the snapshot.
+	decoder := json.NewDecoder(io.NewSectionReader(file, 0, maxSessionHeaderBytes))
 	for range maxSessionHeaderLines {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -157,7 +192,7 @@ func verifyRenderedSession(ctx context.Context, path, requestedID, expectedCWD s
 		if header.Type != "session" {
 			continue
 		}
-		if !validRenderSessionID(header.ID) || !renderSessionIDMatches(header.ID, requestedID) || !filepath.IsAbs(header.CWD) {
+		if !validRenderSessionID(header.ID) || !renderSessionIDMatches(header.ID, requestedID, exactID) || !filepath.IsAbs(header.CWD) {
 			return errSessionPathResolution
 		}
 		resolvedCWD, err := filepath.EvalSymlinks(header.CWD)
@@ -169,9 +204,9 @@ func verifyRenderedSession(ctx context.Context, path, requestedID, expectedCWD s
 	return errSessionPathResolution
 }
 
-func renderSessionIDMatches(actual, requested string) bool {
+func renderSessionIDMatches(actual, requested string, exactID bool) bool {
 	actual, requested = strings.ToLower(actual), strings.ToLower(requested)
-	return actual == requested || strings.HasPrefix(actual, requested)
+	return actual == requested || !exactID && strings.HasPrefix(actual, requested)
 }
 
 type limitedBuffer struct {

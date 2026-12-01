@@ -51,14 +51,16 @@ type exportResult struct {
 	err                              error
 }
 type sessionDeleteResult struct {
-	request       uint64
-	generation    int64
-	epoch         uint64
-	user          int64
-	sessionID     string
-	sessionFile   string
-	bindingDelete *confirmation
-	err           error
+	request           uint64
+	generation        int64
+	epoch             uint64
+	user              int64
+	sessionID         string
+	sessionFile       string
+	sessionAliases    []string
+	unverifiedAliases int
+	bindingDelete     *confirmation
+	err               error
 }
 
 func sameWorkspace(left, right string) bool {
@@ -141,6 +143,7 @@ func (w *worker) requestDirectExport(user int64, format, sessionID string) {
 		w.say(w.tr(i18n.Msg.OmpSessionOperationStillLoading))
 		return
 	}
+	epoch := w.b.bindingsEpoch.Load()
 	binding, err := w.b.db.Binding(w.b.bot.ID, w.key.chat, w.key.thread)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && binding.Workspace == "" {
 		w.say(w.tr(i18n.Msg.NoWorkingDirectorySelectedUseNewNamePathResume))
@@ -156,9 +159,9 @@ func (w *worker) requestDirectExport(user int64, format, sessionID string) {
 		w.say(w.tr(i18n.Msg.WorkingDirectoryUnavailableNoSessionsLoaded))
 		return
 	}
-	args := w.b.selectedArgsSnapshot()
+	args := w.b.selectedArgsSnapshot(w.key)
 	w.cancelResumeList()
-	w.beginExportWithArgs(omp.SessionSummary{ID: sessionID, CWD: cwd}, format, cwd, binding.Generation, args)
+	w.beginExportWithArgs(sessionID, format, cwd, binding.Generation, epoch, args, false)
 }
 
 func parseExportArgs(arg string) (format, sessionID string, ok bool) {
@@ -232,7 +235,7 @@ func (w *worker) requestSessionList(user int64, action, format string) {
 	w.resumeCancel = cancel
 	request, generation := w.resumeRequest, binding.Generation
 	epoch := w.b.bindingsEpoch.Load()
-	argsPresetIndex, argsFingerprint, args := w.b.selectedArgsPresetSnapshot()
+	argsPresetIndex, argsFingerprint, args := w.b.selectedArgsPresetSnapshot(w.key)
 	cfg := omp.Config{Binary: w.b.cfg.OMP, CWD: cwd, Args: args, Environment: w.b.cfg.OMPEnvironment}
 	actionReceipt := w.finalAction
 	w.resumeFinalAction = actionReceipt
@@ -375,11 +378,20 @@ func (w *worker) exportCurrentBusy(sessionID string) bool {
 	return w.bindingSessionSelected(sessionID) && (w.taskActive() || w.taskOrSessionBusy() || w.compacting || w.finishing || len(w.queue) != 0 || w.hasRuntimeConfirmation())
 }
 
-func (w *worker) beginExport(session omp.SessionSummary, format, workspace string, generation int64) {
-	w.beginExportWithArgs(session, format, workspace, generation, w.b.selectedArgsSnapshot())
+// sameExportFile accepts aliases to the same regular file, but not a final symlink.
+func sameExportFile(source *omp.SessionSource, bound string) bool {
+	if !filepath.IsAbs(bound) {
+		return false
+	}
+	b, err := os.Lstat(bound)
+	return err == nil && b.Mode().IsRegular() && os.SameFile(source.Info, b)
 }
 
-func (w *worker) beginExportWithArgs(session omp.SessionSummary, format, workspace string, generation int64, args []string) {
+func (w *worker) beginExport(session omp.SessionSummary, format, workspace string, generation int64) {
+	w.beginExportWithArgs(session.ID, format, workspace, generation, w.b.bindingsEpoch.Load(), w.b.selectedArgsSnapshot(w.key), false)
+}
+
+func (w *worker) beginExportWithArgs(sessionID, format, workspace string, generation int64, epoch uint64, args []string, fromPicker bool) {
 	if w.migrationLocked() {
 		w.say(w.tr(i18n.Msg.SessionMigrationUnresolvedExportUnavailableUseMigrateRecoverFirst))
 		return
@@ -394,25 +406,39 @@ func (w *worker) beginExportWithArgs(session omp.SessionSummary, format, workspa
 		return
 	}
 	committed, err := w.b.db.Binding(w.b.bot.ID, w.key.chat, w.key.thread)
-	if err != nil || committed.Generation != generation {
+	if err != nil || committed.Generation != generation || epoch != w.b.bindingsEpoch.Load() {
 		w.say(w.tr(i18n.Msg.SavedBindingChangedUseExportAgain))
 		return
 	}
-	currentCandidate := sessionIDMatches(committed.SessionID, session.ID)
-	currentExact := strings.EqualFold(committed.SessionID, session.ID)
-	if currentCandidate && w.exportCurrentBusy(session.ID) {
+	currentCandidate := sessionIDMatches(committed.SessionID, sessionID)
+	currentExact := strings.EqualFold(committed.SessionID, sessionID)
+	// Only an explicit full bound ID selects the committed file without native resolution.
+	useBoundPath := currentExact && !fromPicker
+	if currentCandidate && w.exportCurrentBusy(sessionID) {
 		w.say(w.tr(i18n.Msg.WaitCurrentTaskQueueFinishBeforeExporting))
 		return
 	}
-	if !currentExact && omp.HasCustomSessionDir(args, w.b.cfg.OMPEnvironment) {
+	if !useBoundPath && omp.HasCustomSessionDir(args, w.b.cfg.OMPEnvironment) {
+		if fromPicker {
+			message := w.tr(i18n.Msg.CannotVerifyPickerExportInCustomSessionDir)
+			if validSessionID(committed.SessionID) && filepath.IsAbs(committed.Session) {
+				command := "/export "
+				if format == "html" {
+					command += "html "
+				}
+				message += "\n" + w.tr(i18n.Msg.ExportCommittedBindingOnly, command+committed.SessionID)
+			}
+			w.say(message)
+			return
+		}
 		w.say(w.tr(i18n.Msg.CannotExportInactiveSessionWhenOmpUsesCustomSession))
 		return
 	}
-	if w.b.sessionInUseByOther(w, session.ID) {
+	if w.b.sessionInUseByOther(w, sessionID) {
 		w.say(w.tr(i18n.Msg.SessionCurrentlyActiveAnotherConversationCloseInstanceBeforeExporting))
 		return
 	}
-	if !w.b.reserveExport(w, session.ID) {
+	if !w.b.reserveExport(w, sessionID) {
 		w.say(w.tr(i18n.Msg.SessionCurrentlyExportedTryAgainAfterExportFinishes))
 		return
 	}
@@ -427,14 +453,12 @@ func (w *worker) beginExportWithArgs(session omp.SessionSummary, format, workspa
 	w.exportCancel = cancel
 	w.exportRequest++
 	request := w.exportRequest
-	epoch := w.b.bindingsEpoch.Load()
 	if currentCandidate {
-		w.exportingSession = session.ID
+		w.exportingSession = sessionID
 	}
 	bindingSession := committed.Session
 	bindingSessionID := committed.SessionID
 	cfg := omp.Config{Binary: w.b.cfg.OMP, CWD: workspace, Args: args, Environment: w.b.cfg.OMPEnvironment}
-	environment := cfg.Environment
 	spool := filepath.Join(w.b.cfg.DataDir, "attachments", "outbox")
 	w.background.Add(1)
 	go func() {
@@ -442,52 +466,47 @@ func (w *worker) beginExportWithArgs(session omp.SessionSummary, format, workspa
 		var file media.File
 		var err error
 		export := func() {
-			source := ""
-			if strings.EqualFold(bindingSessionID, session.ID) {
-				source = bindingSession
+			var source *omp.SessionSource
+			if useBoundPath {
+				source, err = omp.OpenSessionSource(ctx, bindingSession)
 			} else {
-				var resolveErr error
-				source, resolveErr = omp.ResolveSessionPath(ctx, cfg, session.ID)
-				if resolveErr != nil {
-					err = resolveErr
+				source, err = omp.OpenRenderedSession(ctx, cfg, sessionID, fromPicker)
+			}
+			if err != nil {
+				return
+			}
+			defer source.File.Close()
+			// The ACP list has no paths. A matching ID in a different file
+			// does not identify the bound session or authorize exporting it.
+			if !useBoundPath && currentExact && !sameExportFile(source, bindingSession) {
+				err = errors.New("selected session does not identify the bound file")
+				return
+			}
+			// Keep the verified descriptor open across the media-slot wait.
+			snapshotCtx := ctx
+			if format == "html" {
+				var cancel context.CancelFunc
+				snapshotCtx, cancel = context.WithTimeout(ctx, 30*time.Second)
+				defer cancel()
+				defer func() {
+					if errors.Is(snapshotCtx.Err(), context.DeadlineExceeded) {
+						err = errSessionHTMLTimeout
+					}
+				}()
+			}
+			if slots := w.b.mediaSlots; slots != nil {
+				select {
+				case slots <- struct{}{}:
+					defer func() { <-slots }()
+				case <-snapshotCtx.Done():
+					err = snapshotCtx.Err()
 					return
 				}
 			}
 			if format == "html" {
-				htmlCtx, htmlCancel := context.WithTimeout(ctx, 30*time.Second)
-				defer htmlCancel()
-				run := func() {
-					file, err = snapshotHTML(htmlCtx, w.b.cfg.OMP, source, spool, "omp-session-"+shortSessionID(session.ID)+".html", environment)
-				}
-				if w.b.mediaSlots == nil {
-					run()
-				} else {
-					select {
-					case w.b.mediaSlots <- struct{}{}:
-						run()
-						<-w.b.mediaSlots
-					case <-htmlCtx.Done():
-						err = htmlCtx.Err()
-					}
-				}
-				if errors.Is(htmlCtx.Err(), context.DeadlineExceeded) {
-					err = errSessionHTMLTimeout
-				}
-				return
-			}
-			run := func() {
-				file, err = SnapshotSession(ctx, spool, source)
-			}
-			if w.b.mediaSlots == nil {
-				run()
-				return
-			}
-			select {
-			case w.b.mediaSlots <- struct{}{}:
-				run()
-				<-w.b.mediaSlots
-			case <-ctx.Done():
-				err = ctx.Err()
+				file, err = snapshotHTML(snapshotCtx, cfg.Binary, source, spool, "omp-session-"+shortSessionID(sessionID)+".html", media.MaxDocumentBytes, cfg.Environment)
+			} else {
+				file, err = snapshotSession(snapshotCtx, spool, source)
 			}
 		}
 		select {
@@ -497,7 +516,7 @@ func (w *worker) beginExportWithArgs(session omp.SessionSummary, format, workspa
 		case <-ctx.Done():
 			err = ctx.Err()
 		}
-		result := exportResult{request: request, generation: generation, epoch: epoch, format: exportFormatName(format), sessionID: session.ID, workspace: committed.Workspace, bindingSession: bindingSession, bindingSessionID: bindingSessionID, file: file, err: err}
+		result := exportResult{request: request, generation: generation, epoch: epoch, format: exportFormatName(format), sessionID: sessionID, workspace: committed.Workspace, bindingSession: bindingSession, bindingSessionID: bindingSessionID, file: file, err: err}
 		select {
 		case w.exportResults <- result:
 		case <-w.ctx.Done():
@@ -749,10 +768,10 @@ func (w *worker) selectSession(c confirmation, index int, messageID int64) {
 	if c.action == "export" {
 		receipt += w.tr(i18n.Msg.AppendFormat, strings.ToUpper(c.exportFormat))
 	}
-	var launchArgs []string
+	var launchArgs argsLaunch
 	if c.action == "resume" {
 		var current bool
-		launchArgs, current = w.b.argsPresetSnapshotIfCurrent(c.argsPresetIndex, c.argsFingerprint)
+		launchArgs, current = w.b.argsPresetSnapshotIfCurrent(w.key, c.argsPresetIndex, c.argsFingerprint)
 		if !current {
 			w.finishMenu(messageID, w.tr(i18n.Msg.OMPArgumentPresetChangedUseResumeAgain))
 			return
@@ -760,7 +779,7 @@ func (w *worker) selectSession(c confirmation, index int, messageID int64) {
 	}
 	w.finishMenu(messageID, receipt)
 	if c.action == "export" {
-		w.beginExportWithArgs(selected, c.exportFormat, c.workspace, c.generation, c.ompArgs)
+		w.beginExportWithArgs(selected.ID, c.exportFormat, c.workspace, c.generation, c.epoch, c.ompArgs, true)
 		return
 	}
 	if strings.EqualFold(selected.ID, w.sessionID) {

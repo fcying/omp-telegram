@@ -97,6 +97,28 @@ func TestSub2apiRejectsUnsafeInputsPrivately(t *testing.T) {
 	}
 }
 
+func TestSub2apiBaseURLAuthority(t *testing.T) {
+	path, source := configFixture(t)
+	configured := sub2apiSource(source)
+	for _, tc := range []struct {
+		name string
+		base string
+		ok   bool
+	}{
+		{"multiple_ports", "http://example.com:80:8080/prefix", false},
+		{"unbracketed_ipv6", "http://2001:db8::1:8080/prefix", false},
+		{"bracketed_ipv6", "http://[2001:db8::1]/prefix", true},
+		{"bracketed_ipv6_with_port", "http://[2001:db8::1]:8080/prefix", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadSource(t, path, setTOMLField(configured, "sub2api", "base_url", strconv.Quote(tc.base)))
+			if (err == nil) != tc.ok {
+				t.Fatalf("loading base URL %q: got error %v, want success %t", tc.base, err, tc.ok)
+			}
+		})
+	}
+}
+
 func TestSub2apiExpansionAndSecretIsolation(t *testing.T) {
 	path, source := configFixture(t)
 	configured := sub2apiSource(source)

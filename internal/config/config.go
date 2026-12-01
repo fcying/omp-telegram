@@ -30,6 +30,7 @@ type Config struct {
 	OMPArgs               [][]string
 	OMPArgsLabels         []string
 	OMPArgsFingerprint    string
+	OMPArgsPerTopic       bool
 	AutoSessionName       bool
 	OMPEnvironment        omp.Environment
 	DataDir               string
@@ -84,6 +85,7 @@ type ompFileConfig struct {
 	Binary             string                   `toml:"binary"`
 	Args               any                      `toml:"args"`
 	ArgsLabels         []string                 `toml:"args_labels"`
+	ArgsPerTopic       bool                     `toml:"args_per_topic"`
 	MigrationExtension bool                     `toml:"migration_extension"`
 	AutoSessionName    bool                     `toml:"auto_session_name"`
 	Environment        ompEnvironmentFileConfig `toml:"environment"`
@@ -292,6 +294,7 @@ func load(path, baseDir string) (Config, error) {
 		c.OMPArgs[i] = args
 	}
 	c.OMPArgsLabels = append([]string(nil), raw.OMP.ArgsLabels...)
+	c.OMPArgsPerTopic = raw.OMP.ArgsPerTopic
 	c.AutoSessionName = raw.OMP.AutoSessionName
 	mode := raw.OMP.Environment.Mode
 	var allow []string

@@ -105,6 +105,7 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `omp.binary` | 从 `PATH` 查找的可执行文件名或绝对路径, 默认 `"omp"`, 不是 shell 命令. |
 | `omp.args` | 按顺序排列的 OMP 启动参数预设. 默认只有一个可选的 `OMP_TELEGRAM_ARGS` 预设. 旧的字符串格式仍作为单个预设接受. |
 | `omp.args_labels` | 可选的 Telegram 预设标签, 每个预设一个; 无效标签回退为 `Preset N`. 标签对能查看对话的人可见, 不要填写凭据. |
+| `omp.args_per_topic` | 每个 topic 或普通私聊独立保存预设选择. 默认 `false` (整个 bot 共用一个选择). |
 | `omp.migration_extension` | 为所有参数预设在每次 OMP 启动时加载内嵌迁移 Extension, 包括 resume. 默认 `false`, 无需单独安装 Extension. |
 | `omp.auto_session_name` | 显式启用新建 session 的一次原生 `/rename` 尝试. 默认 `false`; 可能产生额外模型调用与费用. 见下文. |
 | `[sub2api]` | 可选的 bridge 专用上游额度: `base_url`, `api_key` 和精确 OMP `providers`. 全空关闭, 部分配置报错. 见 [sub2api 上游额度](#sub2api-上游额度). |
@@ -130,7 +131,9 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 
 启用 `omp.migration_extension` 或 `sub2api.extension` 时, 不要在任何 `omp.args` 预设中使用 `--no-tools`. Bridge 会向每个预设追加显式 Extension, OMP 会拒绝此组合. Bridge 不会移除该参数; 请修改预设或关闭 Extension.
 
-`/args` 选择全局预设, 并跨服务重启保存. 切换要求当前对话空闲且没有排队任务. 当前开启的 session 会以新预设及其原生 `default` 模型角色重启; 其他对话在下次启动进程时使用新预设. 已关闭的 session 不会打开. 重启失败仍保留已选预设和原 session. 修改预设值会重置为预设 1, 仅修改标签不会重置.
+`/args` 保存预设选择, 服务重启后仍保留. 切换要求当前对话空闲且没有排队任务. 已开启的会话应用新预设及其原生 `default` 模型角色; 已关闭的会话保持关闭. 重启失败时保留选择和原会话. 默认情况下, 其他对话在下次启动进程时采用全局选择.
+
+设为 `omp.args_per_topic = true` 并重启服务后, 每个对话独立保存预设. 最后一次成功保存的 `/args` 同时成为全局默认. 尚未保存选择的对话继承首次成功启动会话时实际使用的默认预设. 启动服务时, 已有绑定但尚未保存选择的对话也会继承全局默认. 其他对话之后再切换, 不会改变已保存的选择; `/close`, `/new` 和 `/resume` 也不清除它. 关闭此选项后, 所有对话重新共用全局选择, 但不会覆盖已保存的对话预设. 重新启用后恢复仍有效的选择. 修改预设参数会使旧选择失效, 并将全局默认重置为预设 1; 启用对话级模式时, 没有有效选择的已有绑定继承该默认值. 仅修改标签不会重置选择.
 
 要显式限制 OMP 子进程, 用下面的内容替换已有 `[omp.environment]` table. 不要同时配置 `allow` 和 `deny`, 即使其中一个列表为空.
 
@@ -207,8 +210,8 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/export` | 选择已保存的 session, 导出原始 main-session JSONL. 导出当前 session 前需等待其空闲. |
 | `/export html` | 选择已保存的 session, 导出 standalone HTML viewer. |
 | `/export <session ID>` | 不打开 picker, 直接导出指定 session 的原始 OMP main session `.jsonl`. 使用 `/export html <session ID>` 显式选择 HTML. |
-| `/status` | 查看当前 workspace, session 及完整原生 ID, model, thinking, fast mode, context, runtime, 队列状态, 以及下次启动进程使用的全局参数预设. 已运行进程可能使用不同预设. |
-| `/args [预设编号]` | 查看预设标签, 或在空闲时选择预设并立即应用于当前对话已开启的会话. 其他对话在下次启动进程时使用新预设. |
+| `/status` | 查看当前 workspace, session 及完整原生 ID, model, thinking, fast mode, context, runtime, 队列状态, 以及下次启动进程使用的参数预设. 已运行进程可能使用不同预设. |
+| `/args [预设编号]` | 查看预设标签, 或在空闲时选择预设并立即应用于当前对话已开启的会话. 最后保存的选择成为全局默认; 启用 `omp.args_per_topic` 时还会保存当前对话自己的选择. |
 | `/doctor` | 运行安全的 bridge 诊断, 不启动或修改 OMP session. |
 | `/name <名称>` | 命名当前 OMP session. 不修改 Telegram topic 名称. |
 | `/title <标题>` | 请求 Telegram 重命名当前 topic. 不修改 OMP session 名称. |
@@ -287,9 +290,11 @@ Bridge 不会在不同对话之间锁定或隔离 workspace. 使用同一 worksp
 
 ### 删除已保存的 session
 
-在 `/resume` 中选择 **Delete**, 再用红色 **Delete** 按钮确认. 正在使用的 session 不能删除, 不提供强制删除选项.
+在 `/resume` 中选择 **Delete**, 再用红色 **Delete** 按钮确认. 删除使用列表捕获的预设, 并在执行时解析会话 ID. 如果有同 ID 的副本, 选择器的标题和 ID 无法确定具体文件. 如果无法判断该预设会解析到哪个文件, 不要用选择器删除. 切换预设后请重新打开 `/resume`. 正在使用的 session 不能删除, 不提供强制删除选项.
 
-在 `/bindings` 中, **Binding** 仅遗忘选中条目, 保留原生历史; **Binding+Session** 删除原生 session, 以及本 bot 各对话中引用它的绑定和 Pin. Session 文件已经缺失时, 只清理失效的 Bridge 引用.
+在 `/bindings` 中, **Binding** 移除所选对话的绑定、历次绑定快照和全部 Pin. 它不清除已保存的消息, 不撤回 Telegram 回复, 也不删除原生文件. **Binding+Session** 删除原生 session; 文件已经缺失时只清理失效引用. 如果在原生删除前发现同 ID 的其他绑定记录了不同或未知的路径, 会阻止删除. 如果清理引用时才发现冲突, 会保留引用, 但不会恢复已经删除的文件.
+
+两个原生删除入口都会清理本 bot 各对话中已验证路径的绑定和历史, 包括运行时已释放的其他话题. **Binding+Session** 只清理绑定记录的确切路径; `/resume` 还可清理经验证的目录别名引用. 仅 ID 匹配不能授权清理引用. Pin 只记录 ID, 因此会保留; 对应 ID 仍在列表中时才显示. 原生删除确认后即使引用清理失败, 也不会恢复文件.
 
 原生 session 删除不可撤销. Workspace 文件和 Telegram topic 保留.
 
@@ -307,6 +312,8 @@ Bridge 不会在不同对话之间锁定或隔离 workspace. 使用同一 worksp
 /export <session-id>
 /export html <session-id>
 ```
+
+自定义会话目录导致选择器无法验证文件时, 如果有已保存的绑定, 提示会给出直接导出命令, `/close` 后也适用. **仅在确实要导出绑定文件时**使用该命令. 它保留所选格式, 不读取选择器条目或其他预设中的同 ID 副本, 也不能导出自定义目录中的其他会话.
 
 要在另一台电脑上使用原生 JSONL 导出, 准备对应的源码目录, 下载文件, 然后在目标项目目录执行:
 
@@ -379,7 +386,7 @@ Extensions 仍独立支持基于 questions 的 `ui.askDialog` 和 `set_ask_dialo
 
 Progress 延迟约三秒显示, 同一行带有 **Stop | Follow-up** 按钮. **Stop** 中止当前任务; **Follow-up (后续输入)** 打开回复提示, 不暂停也不 steer 当前任务. 选择 `status` 字段后, **⚙️** 标记与可用状态字段位于同一首行. `/stop` 还会清空等待任务. 进度更新和清理属于尽力而为, 不延迟正式回复. `progress_mode = "off"` 时两个按钮都不创建.
 
-Steer 输入更新当前预览, 不重启 OMP. 正式回复送达后通常会删除预览; 交付失败或不确定时可能保留预览. 进度清理不会删除正式回复.
+Steer 输入更新当前预览, 不重启 OMP. 已冻结的预览只在对应正式回复的所有分片都送达后才清理. 交付失败或不确定时保留预览, 后续 Steer 也不会绕过此保护. 进度清理不会删除正式回复.
 
 已完成的 assistant 消息立即发送, 关闭 progress 也不受影响. 选择 `status` 后, 中间状态栏显示 **💬**, 确认任务成功后将最新正式回复标为 **✅**. 取消, 失败, 结果不确定或研究轮次仍在继续时不标成功. 仅首条正式消息引用原始请求; 完成状态更新不重发答案.
 
@@ -427,7 +434,9 @@ providers = ["my-openai-gateway"]
 final = ["status", "model", "context", "speed", "quota"]
 ```
 
-`base_url`, `api_key` 及每个 `providers` 元素沿用单次环境变量展开. 三项全空关闭此源; 部分配置, 非法 HTTP(S) URL, 重复/非法 provider ID, 或未显式启用 `sub2api.extension = true` 时启用数据源, 都以脱敏错误拒绝启动. URL 可含路径前缀, 不得含凭据, query, fragment 或点路径段. 远程管理请使用 HTTPS. Provider 按精确字符串区分大小写匹配, 必须是实际 OMP provider ID, 不能用 model 名, URL 或猜测的 alias. 在 `progress`, `intermediate` 和/或 `final` 独立加入 `quota`; 默认状态栏不变.
+`base_url`, `api_key` 及每个 `providers` 元素沿用单次环境变量展开. 三项全空关闭此源; 部分配置, 非法 HTTP(S) URL, 重复/非法 provider ID, 或未显式启用 `sub2api.extension = true` 时启用数据源, 都以脱敏错误拒绝启动. URL 可含路径前缀, 不得含凭据, query, fragment 或点路径段. 远程管理请使用 HTTPS. Provider 按精确字符串区分大小写匹配, 必须是实际 OMP provider ID, 不能用 model 名, URL 或猜测的 alias.
+
+使用包含 [#8473 账号额度修复](https://github.com/Wei-Shaw/sub2api/pull/8476)的 sub2api 部署. 在 `final` 中加入 `quota`, 可在取得已归因账号的可用样本后显示额度. 没有当前可用样本时, 即使归因已经成功, 最终状态也可能显示同 provider/session 的上次成功样本, 或不显示额度. 旧样本不能证明本次任务使用了哪个账号. 只回填最新匹配的最终状态, 不回填进度或中间消息.
 
 管理 key 需要全局 `usage.read` 和目标 OpenAI OAuth 分组上的资源权限 `openai.quota.read`. 全局 `usage.read` 可读取全站日志, 不限于所选分组. 可选资源权限 `accounts.identity.read` 用于显示套餐名; 否则以已确认账号 ID 标记额度.
 
@@ -437,7 +446,7 @@ final = ["status", "model", "context", "speed", "quota"]
 
 HTTP 和 SSE 响应支持通过服务端 `x-client-request-id` 响应头确定请求归属. WebSocket 不受支持: `101` 握手无法确定后续每轮实际服务的账号, bridge 不会从握手 ID 推导每轮 usage. Bridge 不修改 OMP 的 transport 配置; WebSocket 请求没有可归属的 sub2api 额度.
 
-任务最终完成且 worker 空闲后, bridge 将该任务的全部 Request ID 解析为实际上游 OpenAI OAuth 账号, 并按账号去重. 同一任务使用多个已配置 provider 时, 这些请求也汇总到同一账号集合. 字段显示其可识别的 5h/7d **已用**百分比和可用重置倒计时, 格式见下方[状态栏](#状态栏); 多个账号可分别显示. 对同一 conversation/provider/session, 新任务归属或刷新 pending 期间继续显示最近一次成功额度; 当前查询成功后替换, 只有没有 last-good sample 时才省略. 若 Sub2API 将后续任务路由到另一账号, 暂存值可能暂时属于上一账号. Bridge 不复用上一任务的 Request ID 做当前归属, 不根据 model 猜测账号, 不替换为网关凭据额度.
+任务最终完成且 worker 空闲后, Bridge 尝试将收集到的每个 Request ID 解析为实际上游 OpenAI OAuth 账号. 同一任务使用多个已配置 provider 时, 这些请求也汇总到同一去重账号集合. 如果部分 ID 无法解析, 当前额度可能只覆盖已确认的账号. 字段显示这些账号可识别的 5h/7d **已用**百分比和可用重置倒计时, 格式见下方[状态栏](#状态栏); 多个账号可分别显示. 如果没有可用的当前样本, 字段可能继续显示同一对话、provider 和 session 最近一次成功的样本. 该样本可能属于此前的账号, 不证明当前归因. Bridge 不复用旧 Request ID 做归因, 不根据 model 猜测账号, 不替换为网关凭据额度.
 
 Usage 日志可能在任务完成后才可查询. 在任务 scope 仍有效且 worker 空闲时, 有界归属重试可回填最新对应的最终 header, 不延迟任务完成, 不修改答案或重放任务. Research 保留实际正文所属轮次的归属, 而非后续空轮; 若该轮没有 quota sample, final header 使用同 provider/session 的 last-good quota, 直到当前查询成功后替换. 队列工作, 新 scope 或 runtime 退役优先, 不保证历史 header 必定回填.
 
@@ -568,6 +577,10 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 `storage.database_retention_days` 控制 bridge 终态消息, 符合清理条件的附件缓存及过期 Follow-up 请求 metadata 的保留时间. 默认 `90` 天; `0` 关闭自动保留清理. 待处理工作及交付或进度清理仍需使用的记录可能保留更久. 不删除 workspace 文件, OMP session 数据或已保存的对话 binding. 保留清理不会删除已送达的 Telegram 回复.
 
 升级前先停止服务, 备份数据目录, workspace 及 OMP 自己的 session 存储. 只备份 bridge 数据库不等于完整备份 OMP 对话.
+
+即使不启用 `omp.args_per_topic`, 启动也会把 Bridge 数据库升级到 schema 28. 回滚到仅支持 schema 27 的二进制时, 先停止服务并另存升级后的数据, 再从同一份升级前备份恢复数据库和附件暂存目录. 只换回旧二进制不够. 恢复服务前, 将恢复出的 inbox 待处理控制命令和 outbox 待投递回复与升级后的活动记录核对: 已执行的控制命令可能再次执行, 已发送的回复也可能再次发送. 备份后入队的工作不在恢复后的数据库中. 回滚不会撤销 Telegram 投递, 也不会恢复已移动或删除的原生会话; 重启前还需核对已变化的会话路径.
+
+如果升级改变了已启用的内嵌扩展缓存路径, 即使 `omp.args` 不变, 已保存的预设也可能失效. 升级前记录各话题预设和预期的全局默认预设. 恢复各话题的选择前, 先启用 `omp.args_per_topic` 并重启服务; 全局模式下 `/args` 只修改全局选择. 先用不带编号的 `/args` 查看当前生效预设, 这不会启动 OMP. 仅在确实需要恢复选择时使用 `/args <编号>`: 对于仍开启的绑定, 应用预设可能启动或重启 OMP, 并选择其 `default` 模型角色. 每次保存也会更新全局默认, 因此最后应在适合使用默认预设的对话中保存预期的默认选择.
 
 只授权可信用户. 服务使用其 OS 用户的文件系统权限和环境运行; 群成员即使无权控制 bot, 也可能看到 prompt 和回复. 请保护 bot token.
 

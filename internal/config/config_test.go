@@ -436,6 +436,18 @@ func TestOMPArgsLegacyScalarAndArrayFingerprint(t *testing.T) {
 	}
 }
 
+func TestOMPArgsPerTopicIsOptIn(t *testing.T) {
+	path, source := configFixture(t)
+	defaultConfig, err := loadSource(t, path, source)
+	if err != nil || defaultConfig.OMPArgsPerTopic {
+		t.Fatalf("default args scope must be global: %v", err)
+	}
+	optIn, err := loadSource(t, path, setTOMLField(source, "omp", "args_per_topic", "true"))
+	if err != nil || !optIn.OMPArgsPerTopic || optIn.OMPArgsFingerprint != defaultConfig.OMPArgsFingerprint {
+		t.Fatalf("opt-in did not preserve the configured presets: %v", err)
+	}
+}
+
 func TestOMPArgsLabelsAreOptionalLiteralAndDoNotChangeFingerprint(t *testing.T) {
 	path, source := configFixture(t)
 	source = setTOMLField(source, "omp", "args", `["--model one", "--model two"]`)
