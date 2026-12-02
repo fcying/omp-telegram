@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -451,6 +452,135 @@ func TestBindingNameLookupKeepsRecentOrder(t *testing.T) {
 	requireCompactBindingRow(t, rows, "Delete 1", "Delete 2", "Close")
 }
 
+func TestBindingNameLookupUsesEachTopicsPreset(t *testing.T) {
+	binary, err := os.Executable()
+	requireStoreOK(t, err)
+	workspace := t.TempDir()
+	sessionID := "abcd0000-0000-4000-8000-000000000000"
+	writeProfileSessionFixtures(t, map[string][]resumeFixtureSession{
+		"origin": {{ID: sessionID, CWD: workspace, Title: "Origin session"}},
+		"peer":   {{ID: sessionID, CWD: workspace, Title: "Peer session"}},
+	})
+	trace := filepath.Join(t.TempDir(), "list-trace")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_TRACE", trace)
+	w, fake := newBindingTestWorker(t, nil)
+	t.Cleanup(func() {
+		w.cancel()
+		w.background.Wait()
+	})
+	w.b.cfg.OMP = binary
+	w.b.cfg.OMPArgsPerTopic = true
+	configureTestArgPresets(w.b, [][]string{{"--profile", "origin"}, {"--profile", "peer"}}, strings.Repeat("1", 64), 1)
+	w.b.topicArgsIndices = map[target]int{{chat: -10, thread: 22}: 2, {chat: -10, thread: 33}: 2}
+	entries := []store.BindingListEntry{
+		{Binding: &store.Binding{Bot: 99, Chat: -10, Thread: 11, Workspace: workspace, SessionID: sessionID, Generation: 1}},
+		{Binding: &store.Binding{Bot: 99, Chat: -10, Thread: 22, Workspace: workspace, SessionID: sessionID, Generation: 1}},
+		{Intent: &store.StartIntent{Bot: 99, Chat: -10, Thread: 33, Workspace: workspace, Session: sessionID, Kind: "resume", Generation: 1}},
+	}
+	w.showBindingsPage(confirmation{bindings: entries, user: 7}, 0, 0)
+	w.lookupBindingNames(entries, w.conversationGeneration())
+	select {
+	case result := <-w.bindingNameResults:
+		w.bindingNamesLoaded(result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("session name lookup did not finish")
+	}
+	text, _ := pickerView(t, fake)
+	for _, want := range []string{"Origin session · #11 · ", "Peer session · #22 · ", "Peer session · #33 · "} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("binding menu missing %q: %q", want, text)
+		}
+	}
+	data, err := os.ReadFile(trace)
+	requireStoreOK(t, err)
+	if want := strings.Repeat(workspace+"\n", 2); string(data) != want {
+		t.Fatalf("list trace = %q, want one query per workspace/preset group: %q", data, want)
+	}
+}
+
+func TestBindingNameLookupCancellationKeepsCompletedGroups(t *testing.T) {
+	binary, err := os.Executable()
+	requireStoreOK(t, err)
+	workspace := t.TempDir()
+	id := "abcd0000-0000-4000-8000-000000000000"
+	writeProfileSessionFixtures(t, map[string][]resumeFixtureSession{
+		"fast": {{ID: id, CWD: workspace, Title: "Resolved name"}},
+	})
+	gate := filepath.Join(t.TempDir(), "list-gate")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_GATE", gate)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_GATE_PROFILE", "blocked")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_RELEASE", filepath.Join(t.TempDir(), "unreleased"))
+	w, fake := newBindingTestWorker(t, nil)
+	t.Cleanup(func() {
+		w.cancel()
+		w.background.Wait()
+	})
+	w.b.cfg.OMP = binary
+	w.b.cfg.OMPArgsPerTopic = true
+	configureTestArgPresets(w.b, [][]string{{"--profile", "fast"}, {"--profile", "blocked"}, {"--profile", "later"}}, "lookup-presets", 1)
+	w.b.topicArgsIndices = map[target]int{{chat: -10, thread: 22}: 2, {chat: -10, thread: 33}: 3}
+	entries := make([]store.BindingListEntry, 3)
+	for i := range entries {
+		entries[i].Binding = &store.Binding{Bot: 99, Chat: -10, Thread: int64(11 * (i + 1)), Workspace: workspace, SessionID: id, Generation: 1}
+	}
+	w.showBindingsPage(confirmation{bindings: entries, user: 7}, 0, 0)
+	w.lookupBindingNames(entries, w.conversationGeneration())
+	waitFor(t, func() bool { _, err := os.Stat(gate); return err == nil })
+	// End only the child context, as when the lookup deadline expires.
+	w.bindingNameCancel()
+	select {
+	case result := <-w.bindingNameResults:
+		w.bindingNamesLoaded(result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled lookup did not settle")
+	}
+	text, _ := pickerView(t, fake)
+	if w.bindingNameCancel != nil || !strings.Contains(text, "Resolved name · #11 · ") {
+		t.Fatalf("lookup did not settle with its completed title: %q", text)
+	}
+}
+
+func TestBindingNameLookupDoesNotRepaintStaleMenu(t *testing.T) {
+	w, fake := newBindingTestWorker(t, nil)
+	entry := store.BindingListEntry{Binding: &store.Binding{Thread: 22, Workspace: "/workspace"}}
+	w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{entry}, user: 7}, 0, 0)
+	before, _ := pickerView(t, fake)
+	_, cancel := context.WithCancel(w.ctx)
+	defer cancel()
+	w.bindingNameCancel = cancel
+	w.b.bindingsEpoch.Add(1)
+	cancel()
+	w.bindingNamesLoaded(bindingNamesResult{request: w.bindingNameRequest, generation: w.conversationGeneration(), names: map[int]string{0: "Stale title"}})
+	after, _ := pickerView(t, fake)
+	if w.bindingNameCancel != nil || before != after {
+		t.Fatalf("stale lookup did not settle without repainting the menu: before=%q after=%q", before, after)
+	}
+}
+
+func TestBindingNameLookupCancellationWhileWaitingForSlot(t *testing.T) {
+	w, fake := newBindingTestWorker(t, nil)
+	t.Cleanup(func() {
+		w.cancel()
+		w.background.Wait()
+	})
+	w.b.resumeSlots = make(chan struct{}, 1)
+	w.b.resumeSlots <- struct{}{}
+	entries := []store.BindingListEntry{{Binding: &store.Binding{Bot: 99, Chat: -10, Thread: 22, Workspace: t.TempDir(), SessionID: "named", Generation: 1}}}
+	w.showBindingsPage(confirmation{bindings: entries, user: 7}, 0, 0)
+	w.lookupBindingNames(entries, w.conversationGeneration())
+	w.bindingNameCancel()
+	select {
+	case result := <-w.bindingNameResults:
+		w.bindingNamesLoaded(result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled lookup did not settle")
+	}
+	clickSessionButton(w, fake, 7, bindingButton(t, fake, "Close"))
+	if !w.canEvict() {
+		t.Fatal("cancelled lookup left the closed worker busy")
+	}
+}
+
 func TestBindingCallbacksUseSentMessageID(t *testing.T) {
 	t.Run("next", func(t *testing.T) {
 		w, fake := newBindingTestWorker(t, nil)
@@ -651,15 +781,17 @@ func TestBindingDeletionRefreshesSourcePage(t *testing.T) {
 	}
 }
 
-func TestBindingDeleteTitleTargetsMatchingEntry(t *testing.T) {
+func TestBindingDeleteConfirmationTargetsMatchingEntry(t *testing.T) {
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	first := store.Binding{Bot: 99, Chat: -10, Thread: 22, Workspace: "/first", Generation: 1}
-	second := store.Binding{Bot: 99, Chat: -10, Thread: 33, Workspace: "/" + strings.Repeat("segment/", 480) + "target", Generation: 1}
-	name := strings.Repeat("长😀 ", 20) + "selected"
+	second := store.Binding{Bot: 99, Chat: -10, Thread: 33, Workspace: "/**archive**/" + strings.Repeat("segment/", 480) + "target", Generation: 1}
+	second.Session = "/sessions/**a_b** & c.jsonl"
+	second.SessionID = "abcd0000-0000-4000-8000-000000000000"
+	name := strings.Repeat("长😀 ", 20) + "unverified-title"
 	for _, binding := range []store.Binding{first, second} {
 		if err := db.Save(binding); err != nil {
 			t.Fatal(err)
@@ -681,14 +813,23 @@ func TestBindingDeleteTitleTargetsMatchingEntry(t *testing.T) {
 		t.Fatalf("second title selected topic %d", confirm.deleteThread)
 	}
 	fake.mu.Lock()
+	stripCode := strings.NewReplacer("<code>", "", "</code>", "", "<pre>", "", "</pre>", "")
 	var details strings.Builder
 	for _, message := range fake.messages[listMessageID:] {
 		text, _ := message["text"].(string)
-		details.WriteString(text)
+		details.WriteString(html.UnescapeString(stripCode.Replace(text)))
 	}
 	fake.mu.Unlock()
-	if !strings.Contains(details.String(), name) || !strings.Contains(details.String(), second.Workspace) {
-		t.Fatal("confirmation lost the selected binding's full name or workspace across message chunks")
+	confirmationText := details.String()
+	if strings.Contains(confirmationText, "unverified-title") || !strings.Contains(confirmationText, second.Workspace) ||
+		!strings.Contains(confirmationText, second.SessionID) || !strings.Contains(confirmationText, second.Session) {
+		t.Fatal("confirmation included the unverified title or omitted the saved binding identity across message chunks")
+	}
+	if !strings.Contains(confirmationText, "remove the selected conversation's binding") {
+		t.Fatal("confirmation did not identify whose binding-only metadata will be removed")
+	}
+	if !strings.Contains(confirmationText, "including in other topics") {
+		t.Fatal("confirmation omitted the cross-topic deletion warning")
 	}
 	if _, err := db.Binding(second.Bot, second.Chat, second.Thread); err != nil {
 		t.Fatalf("selecting the long entry deleted it before confirmation: %v", err)
@@ -699,6 +840,39 @@ func TestBindingDeleteTitleTargetsMatchingEntry(t *testing.T) {
 	}
 	if _, err := db.Binding(first.Bot, first.Chat, first.Thread); err != nil {
 		t.Fatalf("first binding was changed: %v", err)
+	}
+}
+
+func TestBindingDeleteReceiptKeepsMultibytePath(t *testing.T) {
+	for _, choice := range []string{"Cancel", "Binding"} {
+		t.Run(choice, func(t *testing.T) {
+			db, err := store.Open(t.TempDir())
+			requireStoreOK(t, err)
+			defer db.Close()
+			binding := store.Binding{Bot: 99, Chat: -10, Thread: 22, Generation: 1,
+				Workspace: "/workspace", SessionID: "abcd0000-0000-4000-8000-000000000000",
+				Session: "/sessions/" + strings.Repeat("目录/", 550) + "**confirmed** & final.jsonl"}
+			requireStoreOK(t, db.Save(binding))
+			w, fake := newBindingTestWorker(t, db)
+			w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{{Binding: &binding}}, user: 7}, 0, 0)
+			clickSessionButton(w, fake, 7, bindingEntryButton(t, fake, binding.Thread))
+			c := onlyBindingConfirmation(t, w)
+			w.callback(&telegram.CallbackQuery{ID: "finish-delete", From: telegram.User{ID: 7}, Message: &telegram.Message{MessageID: c.messageID}, Data: bindingButton(t, fake, choice)})
+			status := choice
+			if choice != "Cancel" {
+				status = "Selected: " + choice
+			}
+			receipt := assertFinishedMenu(t, fake, int(c.messageID), status)
+			if !strings.Contains(html.UnescapeString(receipt), binding.Session) {
+				t.Fatal("completion removed the end of the literal session path")
+			}
+			_, err = db.Binding(binding.Bot, binding.Chat, binding.Thread)
+			if choice == "Cancel" {
+				requireStoreOK(t, err)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("selected binding still exists: %v", err)
+			}
+		})
 	}
 }
 
@@ -930,14 +1104,14 @@ func TestBindingNameRefreshRebuildsContentPagesAndClamps(t *testing.T) {
 	entry := store.BindingListEntry{Binding: &store.Binding{Bot: 99, Chat: -10, Thread: 22, SessionID: "named", Workspace: "/workspace", Generation: 1}, SessionName: "short"}
 	w.showBindingsPage(confirmation{bindings: []store.BindingListEntry{entry}, user: 7}, 0, 0)
 	longName := strings.Repeat("session😀", 500)
-	w.bindingNamesLoaded(bindingNamesResult{names: map[string]string{"named": longName}})
+	w.bindingNamesLoaded(bindingNamesResult{names: map[int]string{0: longName}})
 	c := onlyBindingConfirmation(t, w)
 	if len(c.uiPages) < 2 || c.bindings[0].SessionName != longName {
 		t.Fatal("name expansion did not rebuild binding pages")
 	}
 	data := bindingButton(t, fake, "Next")
 	w.callback(&telegram.CallbackQuery{ID: "next", From: telegram.User{ID: 7}, Message: &telegram.Message{MessageID: c.messageID}, Data: data})
-	w.bindingNamesLoaded(bindingNamesResult{names: map[string]string{"named": "short again"}})
+	w.bindingNamesLoaded(bindingNamesResult{names: map[int]string{0: "short again"}})
 	c = onlyBindingConfirmation(t, w)
 	text, rows := pickerView(t, fake)
 	if c.page != 0 || len(c.uiPages) != 1 || !strings.Contains(text, "short again · #22") || rows[0][0]["text"] != "Delete 1" {

@@ -56,6 +56,9 @@ func New(baseURL, apiKey string) *Client {
 		strings.HasSuffix(u.Host, ":") || apiKey == "" || strings.ContainsFunc(apiKey, unicode.IsControl) {
 		return c
 	}
+	if !strings.HasPrefix(u.Host, "[") && strings.Count(u.Host, ":") > 1 {
+		return c
+	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
@@ -140,7 +143,7 @@ func (c *Client) Quota(ctx context.Context, accountID int64) (Quota, error) {
 		if w == nil {
 			continue
 		}
-		if w.Seconds == nil || w.Used == nil || math.IsNaN(*w.Used) || math.IsInf(*w.Used, 0) || *w.Used < 0 || *w.Used > 100 {
+		if w.Seconds == nil || *w.Seconds <= 0 || w.Used == nil || math.IsNaN(*w.Used) || math.IsInf(*w.Used, 0) || *w.Used < 0 || *w.Used > 100 {
 			return Quota{}, errRequest
 		}
 		if seenWindow == *w.Seconds {

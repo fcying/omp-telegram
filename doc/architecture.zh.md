@@ -254,6 +254,8 @@ RPC client 消费私有元数据及 `/usage` 查询回复后, 已连接 runtime 
 
 恢复 worker 和开始轮询前, 启动流程在 `storage.workspace_root` 中运行一个有界的 `omp --mode rpc-ui --no-session` 发现进程, 沿用已选启动参数和配置的环境, 不覆盖 OMP 设置. [`DiscoverCommands`](../internal/omp/catalog.go) 持续读取并丢弃事件, 请求官方目录, 返回前关闭并回收进程和事件读取协程. 发现 deadline 为 20 秒, 不发送 prompt, 不写原生 session 历史或 bridge binding/start intent, 在正常运行时名额投入使用前结束. 仅允许的 builtin 名称和别名填充内存回退目录; workspace 专属来源等待真实会话. 失败只记录通用分类, 保留 bridge 菜单及后续 worker 的发现路径.
 
+无论预设选择作用域如何, 发现进程都使用已保存的全局默认预设.
+
 每个 chat 在活跃 topic 公布权威目录前使用启动回退目录. 真实 topic 目录随后替换回退目录, 包括空目录和不支持目录. 未知目录清除该 topic 的旧贡献, 但不把回退目录替换成权威空列表. 移除或使最后一个已知贡献失效后恢复回退目录. 探针仍会正常初始化 OMP 配置和扩展; `--no-session` 不保证隔离或没有任何副作用.
 
 可执行原生命令及别名使用 OMP 提供的说明, 规范为最多 256 个 UTF-16 单位的单行文本. 缺失, null, 非字符串或仅有空白的说明不使目录无效, 菜单使用通用说明. 被拒绝的命令不保留说明. 目录相等性包含规范化说明, 因而只修改说明也会推进 revision 并刷新菜单. 不同 topic 公布同名命令时优先非空说明, 多个非空说明选择字典序最小者, 保持 chat 并集确定性.
@@ -459,17 +461,17 @@ Schema 23 增加独立于 header 内容的 `outbox.header_editable`, 回填现�
 
 观察器依赖 RPC 扩展通知: 启用 sub2api 时拒绝任一包含 `--no-ui` 的参数预设. Headless 扩展 UI 会丢弃 `notify`, bridge 不覆盖用户的显式选项. `--no-extensions` 只关闭发现, 与显式观察器路径兼容.
 
-Bridge 侧有界 HTTP 工作不占 RPC 操作通道. 每批归属/额度查询使用独立的 10 秒总预算, 覆盖所有顺序执行的 Request ID 反查和账号额度读取; 原生 RPC `/usage` 保留三秒预算. 任务 scope 或 runtime 取消可提前结束 HTTP 工作. GET 使用 `x-api-key`, 拒绝 redirect, 不暴露原始 HTTP/RPC 响应或秘密. 精确 `client:<UUID>` usage 查询必须在经过校验的分页中得到唯一匹配账号; 对配置的 provider 不回退到最新日志, provider 单独 scope 或原生凭据. 真实账号的 `/api/v1/admin/openai/accounts/:id/quota` 响应只提供 18000/604800 秒窗口中有限且在 0..100 范围内的已用百分比. ID 缺失, hook/header 不受支持, 映射歧义/缺失, HTTP/权限失败或窗口缺失时, 若没有 last-good sample 则省略对应值; 否则保留旧显示, 不推断新的账号或额度.
+Bridge 侧有界 HTTP 工作不占 RPC 操作通道. 每批归属/额度查询使用独立的 10 秒总预算, 同时覆盖 Request ID 反查和账号额度读取; 原生 RPC `/usage` 保留三秒预算. 任务 scope 或 runtime 取消可提前结束 HTTP 工作. GET 使用 `x-api-key`, 拒绝 redirect, 不暴露原始 HTTP/RPC 响应或秘密. 精确 `client:<UUID>` usage 查询必须在经过校验的分页中得到唯一匹配账号; 对配置的 provider 不回退到最新日志, provider 单独 scope 或原生凭据. 真实账号的 `/api/v1/admin/openai/accounts/:id/quota` 响应只提供 18000/604800 秒窗口中有限且在 0..100 范围内的已用百分比. ID 缺失, hook/header 不受支持, 映射歧义/缺失, HTTP/权限失败或窗口缺失时, 若没有 last-good sample 则省略对应值; 否则保留旧显示, 不推断新的账号或额度.
 
 每次占用账号额度缓存的刷新槽位前, 批次检查 context, 已取消或超时则停止 HTTP 工作. 批次尚未访问的账号不进入刷新冷却; 已占用的槽位保留正常冷却, 不回滚共享缓存状态. 下次额度刷新取全部已确认账号的共享 claim 截止时间的最小值, 包括尚未访问的账号; 批次错误不对整个 worker 施加统一冷却.
 
-响应头通知只收集任务的全部 Request ID, 不在执行中启动 HTTP 工作. 任务最终完成后, 共享 idle gate 才允许批次解析全部保留 ID, 按实际账号去重后读取额度. Worker 会为该 provider/session 保留最近一次成功额度, 新归属或刷新 pending 期间直接显示. 当前任务的新样本成功后替换; 空结果或读取失败时保留 last-good. 该快照不用于请求归属; Sub2API 换账号时, 新结果到达前可能暂时显示上一账号的额度. AutoResearch final 优先使用产生正文的轮次额度; 该轮没有 sample 时, 才回退到同 provider/session 的 last-good, 后续空轮不会覆盖正文归属. `ErrNotReady` usage 查询在 scope 仍有效且 idle 时以至少一秒的间隔重试, 窗口为 10 秒; 实际调度由 worker 的 1.5 秒 tick 决定, scope 失效可提前取消. 批次 context 仍有效时, 一个 ID 查询失败不阻断其他 ID. 只要存在未就绪结果, 独立查询失败就不覆盖有界短重试; 没有未就绪结果时, 查询错误保留五分钟的归属查询退避, 与账号额度调度分开. 记账未就绪不占用五分钟账号额度刷新槽位. 重试不占住任务完成, 不重放 provider 请求; 迟到成功结果只能在既有围栏内更新最新对应的最终 header 目标.
+响应头通知只为活动任务收集 Request ID. 任务最终完成且空闲时, 已确认账号中到期的额度读取与 Request ID 反查并行, 共享批次截止时间. 任一路请求卡住, 都不会夺走另一路的首次尝试机会. 串行反查结束后, 新归因账号的额度读取使用批次剩余预算. 没有当前可用样本时可以显示同 provider/session 最近的成功样本, 但它不能证明当前账号身份. AutoResearch 使用产生正文的轮次归因, 后续空轮不会覆盖它.
 
-窗口耗尽只停止未解析 Request ID 的归属查询; 已确认账号仍按常规额度刷新门控采样. 仅刷新额度不会延长或重启已耗尽的归属窗口. 全部任务 ID 在 idle 采样前收集完毕, 不只保留最后一个响应 ID, 也不在执行中对变化中的请求集合发起探测.
+按 Request ID 独立记录归因重试. `ErrNotReady` 在 10 秒窗口内以至少一秒的间隔重试. 间隔从该次查询返回开始计算, 不等整个批次结算, 不改变已有截止时间. 批次会纳入批次截止前将变为可重试的短窗口查询. 串行反查按截止时间调度并优先于无截止查询; 截止时间相同时, 已到可重试时间的查询先于仍需等待的查询. 无截止查询先处理从未派发的 ID, 再处理等待最久的 ID, ID 只用于打破平局. 查询被批次截断或被同一任务中的只读输入打断时, 排到同一优先级其他已到期查询之后, 不改变其可重试时间. 已取消批次保留轮转顺序, 但丢弃迟到的归因结果. 发出查询前跳过已过期的 ID, 在途查询同时受单 ID 窗口和批次截止约束. 普通查询错误以及获得完整预算后实际超时的查询各自退避五分钟. 取消、单 ID 窗口到期, 或等待及前序查询耗用部分预算后超时, 都不触发这项退避. 截止时间不会覆盖已经收到的账本结果. 一个 ID 的短窗口耗尽只停止该 ID, 已确认账号继续按独立的额度冷却时间刷新. Worker 通常通过 1.5 秒 tick 调度. 如果短窗口重试在批次结算时已经到期可派发, worker 无需等待下个 tick. 两条路径都要求 worker 空闲且原 scope 有效. 重试不延迟任务完成, 不重放 provider 请求, 结果只能回填最新匹配的最终 header.
 
 [`client.go`](../internal/sub2api/client.go) 保留各窗口的 `reset_at` Unix 秒数, 或以正数 `reset_after_seconds` 加 `fetched_at` (缺失时取本地接收时间) 推导粗略重置时间. 绝对时间优先, 包括已过去的时间. 重置元数据缺失, 无效或溢出不影响原本可用的百分比. 窗口时长仅用于识别 5h/7d, 不用于估算重置时间.
 
-请求身份属于当前任务, 受 runtime generation, 原生 session 和 turn 围栏约束. 新任务在自己的真实账号确认前不能显示前一任务账号的额度; model 名或缓存额度均不能证明身份. 同一任务用到多个真实账号时, 去重后分别保留. 迟到结果不能修改新任务或无关最终状态栏. 仅在 Telegram header 中持久化选定的格式化套餐/账号标签, 百分比及倒计时; 不持久化关联 ID, key 或原始响应. 其他 provider 从下述原生来源获取样本; model/context 计量及详细 `/status` 不变.
+请求身份属于当前任务, 受 runtime generation, 原生 session 和 turn 围栏约束. model 名或缓存额度均不能证明当前任务的账号身份. 同一任务用到多个真实账号时, 去重后分别保留. 迟到结果不能修改新任务或无关最终状态栏. 仅在 Telegram header 中持久化选定的格式化套餐/账号标签, 百分比及倒计时; 不持久化关联 ID, key 或原始响应. 其他 provider 从下述原生来源获取样本; model/context 计量及详细 `/status` 不变.
 
 普通 `agent_start` 续跑保留同一任务已确认的账号和未解析 ID. 真正的任务/scope 替换会重置它们, 而 research `agent_start` 开启独立归属的轮次, 不复用上一轮请求集合. 全部已配置 provider ID 共用同一 Sub2api 后端, 其请求进入同一集合, 跨 provider 按账号去重. 状态中的 provider 绑定实际正文的 header, 在最终完成或 research 正文轮提交时赋值, 不取首个响应的 provider. `get_state` 模型投影只更新原生展示/缓存 scope, 不删除这些响应身份.
 
@@ -677,7 +679,7 @@ Handoff 捕获只读源 header 和 EOF 前 4 KiB 栅栏, 再读最多 2 MiB 的�
 
 JSON 请求携带协议版本, 随机迁移 ID, 源 session/generation, workspace, 精确摘要和 SHA-256. 提交前检查完整编码 RPC 大小. Extension 在切换前捕获当前模型, 在 `newSession.setup` 中先通过 `appendModelChange` 写入明确的 `provider/model` selector, 再写 user 摘要. 这让原生 resume 能恢复模型, 不只依赖当前 runtime. Flush 和 reload 后再追加并 flush 名为 `omp-telegram.migration.complete` 的 `custom` 记录. 标记包含版本, 迁移/源/目标身份, workspace, 摘要 entry ID/hash 及 `reloadCompleted=true`. 该 metadata 不进入模型上下文. 它只证明 Extension 初始化完成, 不证明 Bridge 已发布绑定或已独立检查实时消息. SHA-256 校验一致性, 不认证 Extension 身份; 显式加载的 Extension 是受信任本地代码.
 
-Bridge 独立比较原生身份/CWD, 有界新 journal, RPC entries 和 active leaf, 精确 seed 原文/hash, 实时 `get_messages` 及冻结配置. 初始化有效链中只允许唯一摘要 seed 位于完成 marker 之前; 两者周围只允许 `model_change`, `thinking_level_change` 和 `service_tier_change` metadata. 链上最终持久模型 selector 必须匹配冻结的 provider/model, 实时消息必须只有精确摘要. 离线检查不声称已确定原生 active leaf, 但也拒绝 marker 后代中的非预期记录. 重复/冲突标记, 孤立或成环父链接, 不在有效链上的标记, 被改写的 seed 边界, 额外消息及未知链记录都阻止发布. 文件其他位置出现同一字符串不是证据. 普通 RPC success, `prompt_result`, 通知或会话切换事件均不能提交迁移.
+Bridge 独立比较原生身份/CWD, 有界新 journal, RPC entries 和 active leaf, 精确 seed 原文/hash, 实时 `get_messages` 及冻结配置. 初始化有效链中只允许唯一摘要 seed 位于完成 marker 之前; 两者周围只允许 `model_change`, `thinking_level_change`, `service_tier_change` 和 OMP 原生不带载荷且不覆盖 active leaf 的 `session_activation` 自定义元数据. 链上最终持久模型 selector 必须匹配冻结的 provider/model, 实时消息必须只有精确摘要. 离线检查不声称已确定原生 active leaf, 但也拒绝 marker 后代中的非预期记录. 重复/冲突标记, 孤立或成环父链接, 不在有效链上的标记, 被改写的 seed 边界, 额外消息及未知链记录都阻止发布. 文件其他位置出现同一字符串不是证据. 普通 RPC success, `prompt_result`, 通知或会话切换事件均不能提交迁移.
 
 源和候选在 `sessionMu` 下同时预留. 候选观察先检查冲突, 再持久化不可变身份并登记双预留, 不调用会替换旧认领的 `claimSession`. 已观察身份在可取消的结果交接前持久化, 包括关机期间. 异步尝试除迁移 ID 和 client lease 外另有独立 token. 普通消息/附件, callback, new/resume, binding 替换/遗忘, export/delete, idle release 及普通重启恢复均不能绕过活动迁移. Stop/close 取消 runtime 工作但保留持久锁和双身份, 保留清理也保留解决迁移所需的原始 inbox.
 
@@ -716,7 +718,7 @@ Bridge 独立比较原生身份/CWD, 有界新 journal, RPC entries 和 active l
 
 重新选择当前开启的会话不替换绑定, 也不启动已释放的 runtime. 选择器将当前已释放会话提示为本对话已绑定, 而非其他对话占用, 并说明下一条消息会按正常流程恢复 runtime. 当前已连接会话保留原有已运行提示; 其他对话持有的 claim 仍阻止选择.
 
-桥接选择 token 随机生成, 绑定用户并受代际栅栏保护, 通常两分钟过期, 重启后丢失. 会话选择器与删除确认还绑定来源消息和全桥接 mutation epoch. 选择时重新检查持久化代际与规范化工作目录; 消费后的 token 不能重放修改. 恢复选择器保留列目录时的 preset 索引/fingerprint, 全局选择变化后拒绝旧选择, 有效选择使用经核对的 argv 快照启动. 后续全局变化不能改写已经准入的启动.
+桥接选择 token 随机生成, 绑定用户并受代际栅栏保护, 通常两分钟过期, 重启后丢失. 会话选择器与删除确认还绑定来源消息和全桥接 mutation epoch. 选择时重新检查持久化代际与规范化工作目录; 消费后的 token 不能重放修改. 恢复选择器将发起对话当前的有效预设索引和 fingerprint 与列目录时的快照核对. 后续选择变化不会改写已经准入的启动.
 
 选择回执或 `Confirmed` 只记录用户决定, 不是恢复/导出/删除成功证明. 设置菜单在结果确认前显示 `Applying...`; 中断不显示成功. 决定回执编辑和键盘清理是有界的尽力 UI 操作; 编辑失败不会重新授权已消费 token, 也不阻止请求操作.
 
@@ -726,27 +728,29 @@ Model, thinking 和参数预设的完成回执使用 `finishMenuOrSay`: 优先�
 
 [`binding_list.go`](../internal/bridge/binding_list.go)实现 `/bindings [old]`, 读取当前 bot/chat 的已提交绑定与未完成启动意图, 按对话合并. 意图优先决定显示的工作目录和待启动状态. 原生标题只是尽力取得的临时 ACP 元数据; 缺失时使用工作目录 basename, 不在 SQLite 保存影子标题.
 
-默认当前对话优先, 待定启动其次, 其余按已知 `last_used_at` 从新到旧排列. `old` 的清理排序见下文. 零值/未来时间视为未知; 同序用 thread ID 排序. 异步名称更新不重排快照. 完整名称, 话题, 逻辑会话图标, 时间和未缩写 workspace 路径放入 literal 正文页; 长条目以同一全局编号续页. `📖` 表示逻辑 Open, `📕` 表示 Closed, 依据持久化 binding 标记而非 OMP 进程连接状态; 未完成的启动或恢复使用 `⏳`. 当前项与待定项使用禁用的编号按钮. 可删除项使用附编号的删除按钮, 打开既有独立破坏性确认, 展示已解析名称, Open/Closed 状态文本, workspace 和 session ID; 长确认先发送所有前序分段, 最后一段附带 Binding/Binding+Session/Cancel 按钮.
+标题查询超时时, worker 只把已完成的分组结果应用到仍有效的菜单. 即使菜单已失效或没有查到标题, 也会清除查询状态.
 
-删除确认中的名称只归一化空白和控制字符, 不额外截断; 列表正文通过 literal 转义保留完整条目名称和路径, 不再裁剪按钮标签.
+默认当前对话优先, 待定启动其次, 其余按已知 `last_used_at` 从新到旧排列. `old` 的清理排序见下文. 零值/未来时间视为未知; 同序用 thread ID 排序. 异步名称更新不重排快照. 完整名称, 话题, 逻辑会话图标, 时间和未缩写 workspace 路径放入 literal 正文页; 长条目以同一全局编号续页. `📖` 表示逻辑 Open, `📕` 表示 Closed, 依据持久化 binding 标记而非 OMP 进程连接状态; 未完成的启动或恢复使用 `⏳`. 当前项与待定项使用禁用的编号按钮. 可删除项打开独立确认, 展示对话、Open/Closed 状态、workspace 及已知的保存路径和完整 session ID. ACP 标题仅在列表中展示, 避免其他预设中同 ID 副本的标题被误认为待删文件的身份. 长确认先发送所有前序分段, 最后一段附带 Binding/Binding+Session/Cancel 按钮.
+
+确认框按字面显示工作目录和会话文件路径, 并提示原生删除可以清理其他话题中指向已验证文件的引用.
 
 时间向下取整, 仅显示一个不随语言变化的单位: `m`, `h`, `d`, `w`, `mo` (30 天) 或 `y` (365 天). 不足一分钟显示 `now`; 缺失, 非正数或未来时间戳显示 `-`. 每次渲染页面只取一次当前时间.
 
-`Binding` 只移除桥接绑定/history/favorite 元数据, 保留本地会话历史, 不创建目录. Open 绑定请求会路由到所属 worker, 核对目标代际, 拒绝活跃任务, 等待或新到输入, 启动意图及会话操作. 空闲目标封住新输入, 持久化关闭并释放运行时/认领. `Binding` 随后移除已关闭绑定. 原生会话文件存在且身份验证通过时, `Binding+Session` 保留绑定直到原生删除确认成功, 复用 `/resume` Delete 的会话预留和引用清理. 文件已确认不存在时改走下述仅清理引用路径, 不启动 OMP. 原生失败, 结果不确定或临时目录清理失败时保留绑定, 它可能已变为 Closed; 原生删除后数据库清理失败会明确报告部分成功. 两类情况均不自动重试. 成功后保留原排序和页码刷新请求方列表; 不向目标对话发送通知, 不取消已提交 outbox 投递. 工作目录文件和 Telegram topic 均保留. `Cancel` 不修改绑定或原生会话.
+`Binding` 移除所选对话的绑定、历次绑定快照和全部 Pin, 保留原生会话文件和已保存的消息, 不撤回 Telegram 回复. Open 绑定请求会路由到所属 worker, 核对目标代际, 拒绝活跃任务, 等待或新到输入, 启动意图及会话操作. 空闲目标封住新输入, 持久化关闭并释放运行时/认领. `Binding` 随后移除已关闭绑定. 原生会话文件存在且身份验证通过时, `Binding+Session` 保留绑定直到原生删除确认成功. 它复用 `/resume` Delete 的会话预留, 但只结算确切的记录路径. 文件已确认不存在时改走下述仅清理引用路径, 不启动 OMP. 原生失败, 结果不确定或临时目录清理失败时保留绑定, 它可能已变为 Closed; 原生删除后数据库清理失败会明确报告部分成功. 两类情况均不自动重试. 成功后保留原排序和页码刷新请求方列表; 不向目标对话发送通知, 不取消已提交 outbox 投递. 工作目录文件和 Telegram topic 均保留. `Cancel` 不修改绑定或原生会话.
 
 `Binding+Session` 清理本 bot 下引用已删除会话的所有绑定, 包括其他 Topic 的 Closed 绑定或已释放运行时的绑定. 能否删除取决于 Session 的实际占用状态, 不取决于 Binding 数量或持久化的逻辑 `Running`/Open 状态. 特别是 Runtime 已 Released 的 Open Binding 允许删除. `sessionDeleteStatusLocked` 检查 runtime-active 和 runtime-starting 标记, 迁移认领及其他操作预留; `sessionDeleteAvailable` 还检查持久化迁移, 待启动意图及不确定身份. 无需先执行仅删除绑定. `Binding` 仍只处理选中绑定, 保留其他 Topic 的绑定和原生 Session.
 
-`DeleteBoundSession` 将初次检查时文件已不存在, 与其他访问错误及原生删除结果不确定区分处理. 只有这一缺失文件结果允许不执行原生删除而清理引用. `DeleteMissingSessionReferences` 在清理所用的同一数据库事务中, 核对本 bot 下全部同 ID 绑定是否记录完全相同的缺失文件路径; 不同或空路径会拒绝整个清理, 不修改绑定, history 或 Pin. 原生删除确认成功仍使用 `DeleteSessionReferences`, 不受此缺失文件限制影响. Bridge 明确提示两种结果, 并按原排序/页码刷新请求方绑定列表. 其他失败保留既有保守处理; 此路径不移除工作目录文件或残留的原生 artifacts.
+`Binding+Session` 在关闭 Open 绑定前检查, 并在取得删除预留后再次核对. 本 bot 下任何同 ID 绑定记录了不同或未知的文件路径都会拒绝操作. 记录相同路径本身不阻止删除; 不同写法即使指向同一目录项, 此处也视为不同路径. `DeleteBoundSession` 将初次检查时文件已不存在, 与其他访问错误及原生删除结果不确定区分处理. 只有这一缺失文件结果允许不执行原生删除而清理引用. 两条绑定会话清理路径均在清理事务中重新核对记录路径. 若冲突首次在此时发现, 则保留元数据, 但不能撤销已确认的原生删除. Bridge 在结算后提示结果, 按原排序和页码刷新请求方列表. 此清理不移除工作目录文件或残留的原生 artifacts.
 
-缺失文件引用清理前, worker 持有 Bridge session mutex 重新检查原路径. 文件已重新出现或无法确认仍不存在时, 保留引用并返回列表. 缺失文件的元数据清理失败使用独立提示, 不声称执行过原生删除. 复查可拒绝过期的缺失结果, 但无法令外部文件写入与 SQLite 事务成为原子操作.
+缺失文件引用清理前, worker 在原操作 context 约束的结算期限内复查路径. 缺失检查不持有 Bridge session mutex, 但保留删除预留. 主路径重新出现或无法验证时保留引用. 缺失文件的元数据清理失败使用独立提示, 不声称执行过原生删除. 复查无法令外部文件写入与 SQLite 事务成为原子操作.
 
 Worker teardown 使等待中的 binding-forget confirmation 失效, 但不提前释放 pending 回复槽位; 旧回复回收后新请求才能使用该槽位. 迟到的目标关闭回复仍须匹配发起者代际, 才能启动原生删除. 删除操作保留 context 直到结果结算: 已取消或超时的缺失文件结果保留引用并释放 reservation, 不重新打开旧菜单. 已确认的原生删除即使随后取消, 仍结算引用; 取消不能撤销原生变更. Linux 使用 `O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` 固定目录身份, 因而接受仅有搜索权限的祖先, 同时保持 inode 检查和仅清理自建空目录的规则. 其他平台保留原有目录打开行为.
 
-缺失文件清理通过 `BeginTx`, `QueryRowContext` 和 `ExecContext` 将操作 context 贯穿数据库连接获取及全部查询/删除. 事务取消时保留引用, 不作为持久化失败提示, 也不重新打开选择器.
+缺失文件清理的结算 context 约束数据库连接获取、写事务和每次路径检查. 原操作取消时保留引用, 不重新打开选择器. 原操作仍有效但更短的结算预算到期时, 报告清理未完成.
 
 每个删除任务在 worker 取消后仍将唯一结果保留到有缓冲的 `deleteResults` 通道. 优雅停机时, `worker.run` 等待后台任务结束, 再通过 `sessionDeleteFinished` 排空结果, 然后才关闭数据库. 已确认原生删除成功时仍结算引用; 缺失, 失败和未确认结果保留引用, 释放删除状态及 reservation, 不重放操作. 退出中的 worker 不发送删除提示或刷新选择器; 元数据失败写入日志. 此机制不消除原生删除与 SQLite 之间的崩溃窗口.
 
-引用清理仅删除本 bot 下同 ID 的 Binding, 本 bot 下路径匹配这些目标 Binding 当前记录路径的 Bridge history 行, 以及本 bot 下同 ID 的 Pin. 这不是全库孤立 history 清扫, 不清理其他 bot 的引用或项目的全部历史. 文件缺失结果不查找或删除原生 artifacts.
+引用清理仅删除本 bot 下同时匹配完整 session ID 和已结算路径的绑定, 以及本 bot 下这些路径的 Bridge history 行. `/resume` 的结算路径可包含已验证指向被删目录项的别名. 持久化迁移的 ID 或源/候选路径与任何待清理项匹配时, 阻止整个清理事务. 仅保存 ID 的 Pin 无法区分具体文件, 因此保留. 文件缺失结果不查找或删除原生 artifacts.
 
 `last_used_at` 记录显式启动, 已接受任务提交和成功确认的原生会话修改控制. 恢复本身及只读 status/list/help 不刷新它. 更新时间失败只是元数据失败, 不撤销已接受操作.
 
@@ -808,9 +812,9 @@ Topic 自动命名在异步 API 调用前原子预留标题. 优先使用无后�
 
 导出使用已提交绑定的工作目录和身份, 不调用 `ensureRuntime`, 不提交提示词, 不创建启动意图, 不占普通运行时名额, 不修改代际或最近使用时间. 任务忙碌时仍可列目录; 导出当前会话必须等待任务/队列/维护/最终输出收尾空闲. 可并发导出另一个未被认领的非活动会话. 导出 reservation 持续保护所选原生会话直到任务完成.
 
-ID 精确匹配已提交会话时直接读取已提交路径, 空闲释放或 `/close` 后也可导出. 其他 ID 通过原生 `omp <args...> render ID -q -t` 解析; [`ResolveSessionPath`](../internal/omp/render.go)核对首条原生路径诊断, 非符号链接的普通文件, 以及原生 session header 的 ID 和规范化工作目录. 它不实现 OMP 存储布局. 允许传入子进程的环境或 argv 选择自定义会话目录时, 拒绝非精确/非活动路径解析, 因为原生 render 无法安全解析该存储.
+用完整的已提交会话 ID 直接导出时读取已提交路径, 空闲释放或 `/close` 后也可导出. 其他 ID 通过原生 `omp <args...> render ID -q -t` 解析; [`ResolveSessionPath`](../internal/omp/render.go) 核对首条原生路径诊断, 非符号链接的普通文件, 以及原生 session header 的 ID 和规范化工作目录. 选择器只有 ID, 没有路径. 选择与已提交 ID 相同的条目时, 必须用列表冻结的预设验证完整 ID 和文件身份都匹配, 不能直接读取已提交路径. 如果允许传入子进程的环境或 argv 选择了原生 render 无法安全解析的自定义会话目录, 则拒绝所有需要原生路径解析的导出, 包括此选择器检查.
 
-[`export.go`](../internal/bridge/export.go)只读复制 JSONL 到私有, 限大小并完成同步的 outbox 快照. HTML 先快照主 JSONL, 再交给 [`omp --export`](../internal/omp/export.go), 不把 RPC/cwd/resume/启动参数重放给导出器. outbox 从不引用原历史文件. 完成时重新核对请求, 代际, mutation epoch 与已提交绑定身份; 陈旧或失败任务删除私有文件, 不发布. 成功入队后, 快照所有权交给持久化附件投递.
+[`export.go`](../internal/bridge/export.go) 只读复制 JSONL 到私有、限大小且完成同步的 outbox 快照. 原生路径解析在用于复制的同一已打开文件上校验 header; 同 ID 选择器条目的绑定校验也使用该文件描述符的身份. 等待媒体槽位后不会重新按路径打开源文件. HTML 先快照主 JSONL, 再交给 [`omp --export`](../internal/omp/export.go), 不把 RPC/cwd/resume/启动参数重放给导出器. Outbox 从不引用原历史文件. 完成时重新核对请求、代际、mutation epoch 与已提交绑定身份; 陈旧或失败任务删除私有文件, 不发布. 成功入队后, 快照所有权交给持久化附件投递.
 
 导出含对话/工具数据, 可能包含秘密或本地路径. 它不是项目归档: bridge 不额外收集源码文件, Git 状态, 配置, 凭据文件或环境变量, 但原生 history 中已记录的此类内容仍会被导出. 导出不会删除原始历史.
 
@@ -818,21 +822,33 @@ ID 精确匹配已提交会话时直接读取已提交路径, 空闲释放或 `/
 
 `/resume` 的 Delete 和 `/bindings` 的 `Binding+Session` 都删除原生历史, 与单独的 `Binding` 不同. [`session_delete.go`](../internal/bridge/session_delete.go)校验精确身份, 检查运行时认领, 待定恢复和 reservation, 在破坏性确认后启动有截止时间的隔离 RPC 子进程. 绑定删除还会重查持久化代际, workspace, 完整 session ID 和文件; 启动参数在确认框创建时冻结.
 
-[`DeleteSession`](../internal/omp/delete.go)恢复精确 ID, 核对完整身份, 规范化工作目录和已有普通文件, 并在写入本地 `/session delete` 前启用破坏性关闭边界. 成功必须同时满足: 显式 `agentInvoked=false`, 原生输出确认删除确切文件, 立即终止进程组, 随后验证文件缺失. 此本地命令没有 `prompt_result`. 删除后优雅 EOF 可能重建历史, 因而越过破坏性边界后的所有路径都强制停止子进程, 包括拒绝, 输出缺失, 取消和协议失败. 桥接层绝不自行 unlink OMP 历史或推算原生 artifact 路径, 不重试不确定删除.
+[`DeleteSession`](../internal/omp/delete.go) 恢复精确 ID, 核对身份和规范化工作目录, 并固定所报告的普通文件及其父目录. 保持文件描述符打开可防止核查期间复用 inode, 且不跟随末级符号链接. Bridge 在再次核对目录和文件身份后启用破坏性关闭边界, 并发出本地 `/session delete`. 成功须同时满足: `agentInvoked=false`, 原生输出确认删除确切文件, 立即终止进程组, 并确认固定父目录中的原目录项和上报路径均缺失. 此本地命令没有 `prompt_result`. 删除后优雅 EOF 可能重建历史, 因而越过破坏性边界后的所有路径都强制停止子进程, 包括拒绝、输出缺失、取消和协议失败. Bridge 不自行 unlink OMP 历史或推算原生 artifact 路径, 不重试不确定删除. 描述符用于验证, 无法让外部路径变动和原生命令成为原子操作.
+
+初次固定文件和发命令前的最终身份核对使用删除操作截止时间. 候选别名探查共享一秒的子预算: 未完成的候选项记为未验证, 父操作取消仍会中止删除. 原生删除已确认且子进程强制停止后, 原生缺失检查和 Bridge 结算各有独立的两秒预算. 整个进程共享四个文件系统探查槽位. 超时结果不能授权原生命令或结算引用; 不可中断的系统调用占用槽位直到返回, 迟到的初次固定会关闭描述符.
 
 [`DeleteBoundSession`](../internal/omp/delete.go)额外验证持久化的原生文件, 可临时重建缺失的原工作目录层级. 创建和清理使用不跟随符号链接的目录描述符及记录的目录身份. 子进程停止后, 只移除本次创建, 身份未变且仍为空的目录; 已有目录, 替换目录和新写入文件均保留. 无法完整清理时返回安全错误并保留绑定, 即使原生会话可能已被删除.
 
-原生删除确认后, `DeleteSessionReferences` 原子移除本 bot 下不区分大小写且精确 ID 匹配的绑定, 它们关联路径的历史快照, 以及跨对话/工作目录的匹配收藏. 只有该事务提交后才移除已释放认领, 保留活动/启动中认领. 即使引用清理失败也推进菜单 epoch, 将清理失败与原生成功分开报告, 仅刷新仍有效的选择器. SQLite 无法回滚原生删除. 工作目录文件和 Telegram topic 均不受影响.
+`/resume` 发出原生删除前, 按父目录身份、文件名和文件身份核对已保存的路径. 目录符号链接和 bind mount 可指向同一目录项, 独立硬链接和末级符号链接则不是该目录项. 无法读取的候选路径, 或无法与独立硬链接区分的异拼路径, 记为未验证而不清理. 原生删除确认后, Bridge 只结算已验证缺失的路径, 并报告未验证的别名. `Binding+Session` 只结算确切的记录路径, 并在同一事务中检查路径冲突. 通过已验证的别名恢复运行时时, 同时认领保存的绑定路径和 OMP 上报的路径, 以保存路径为主. 只存在于认领表中的辅助路径单独检查, 不会增加元数据清理路径. 仍存在或未验证的辅助路径保留认领. 即使引用清理失败也推进菜单 epoch, 将清理失败与原生成功分开报告, 仅刷新仍有效的选择器. SQLite 无法回滚原生删除. 工作目录文件和 Telegram topic 均不受影响.
 
-如果未确认删除在强制停止后发现已验证文件缺失, 仍报告失败并保留引用/收藏, 但在释放 reservation 前推进 epoch, 防止旧菜单恢复缺失会话. 文件仍存在时不推断 epoch 变化. 收藏修改与清理串行化; 另一对话删除绑定后, 陈旧惰性恢复重新查数据库而不是信任 worker 快照. 关闭这种陈旧绑定时将 `ErrStaleBinding` 视为已经关闭.
+如果主路径已结算但辅助认领仍保留, 解除该认领与旧主路径的关联. 以后再次删除该路径上恢复的文件, 不会只因旧关联释放保留的别名.
+
+Bridge 先取得 SQLite 写预留, 再接受文件系统证明. 事务中逐路径验证并结算, 不会先保存某个别名的证明, 等待其他文件系统探查后才清理该别名的引用. 迁移冲突或绑定确切路径冲突会保留整组引用. 遇到 session mutex 竞争时, 先释放事务再等待或重试, 新一轮重新取证. 可选认领快照不等待该锁; 仅存在于认领表中的路径若无法确认缺失, 保留其认领, 也不增加元数据清理范围.
+
+如果 OMP 报告成功但无法验证停止后的删除结果, Bridge 保留引用和收藏, 并在释放预留前推进 epoch. 失败或未确认的命令若使固定父目录中的目录项和上报路径均缺失, 也会推进 epoch. 仅上报路径改指后显示缺失而原目录项仍在, 不会因此使菜单失效. 收藏修改与清理串行化; 另一对话删除绑定后, 陈旧惰性恢复重新查数据库而不是信任 worker 快照. 关闭这种陈旧绑定时将 `ErrStaleBinding` 视为已经关闭.
 
 ## 运行时设置与诊断
 
-### 全局参数选择与运行时快照
+### 参数选择与运行时快照
 
-[`args.go`](../internal/bridge/args.go)管理 bot 全局启动预设选择. `/args [number]` 要求当前对话空闲且队列为空; 菜单点击时重新检查. 已连接运行时通过异步 RPC 通道确认原生明确空闲, settled 且无 pending work. 新输入, 运行时事件, Stop, close 或 client/session 范围改变会使待处理查询失效; 查询失败或无法确认时不改选择, 不停止进程. 从 1 开始的索引和配置 fingerprint 先提交到 `omp_args_selection`, 再发布内存选择. 持久化失败保持原选择. 服务重启恢复 fingerprint 匹配且索引有效的选择; fingerprint 改变或索引无效时重置为预设 1. 表中不存原始 argv, 菜单也不展示 argv. 有效配置标签是公开菜单文本, 不应放秘密; 标签缺失, 空白或数量不符时回退 `Preset N`.
+[`args.go`](../internal/bridge/args.go)默认管理 bot 全局启动预设选择. 启用 `omp.args_per_topic` 后, `/args` 在同一事务中保存全局默认和 `(bot,chat,thread)` 对应的选择; 普通私聊的 thread 为 `0`. 尚未选择的对话使用全局默认, 首次成功启动会话时将实际启动预设与绑定一起提交. 服务启动时, 没有有效选择的已有绑定继承当前全局默认. 预设索引和 fingerprint 先持久化再发布到内存; 保存失败保持原选择. 不匹配或无效的全局选择重置为预设 1. 不保存或展示原始 argv; 标签缺失, 空白或数量不符时回退 `Preset N`.
 
-空闲查询前捕获所选 argv. 保存选择后, 当前开启的会话立即以该快照恢复; 若已连接且启动 argv 不同, 先退役旧进程. 退役前必须确认已保存会话可用; 保留 binding, generation 和 claim, 不重放任务. 开启但已 Released 的会话立即恢复; 已关闭或不存在的会话只保存选择. 恢复失败保留原绑定和新选择并报告失败, 不回滚其他对话的选择. 其他已连接运行时不变, 后续新启动或惰性恢复取得当时的全局预设. 已连接的 model-role 配置查询使用该运行时自己的启动快照. 列表/导出/名称查询冻结各自启动时的参数. 恢复选择器准入还核对当前选择是否仍匹配列目录的预设. `/args` 不改写 OMP 配置.
+即使在全局模式下启动, 也会丢弃无效或不匹配的对话选择. 全局模式不加载、补齐或覆盖有效的对话选择, 因此重新启用对话级模式时仍会恢复这些选择.
+
+`/args [number]` 要求当前对话空闲且队列为空; 菜单点击时重新检查. 已连接运行时通过异步 RPC 通道确认原生明确空闲, settled 且无 pending work. 新输入, 运行时事件, Stop, close 或 client/session 范围改变会使待处理查询失效; 查询失败或无法确认时不改选择, 不停止进程.
+
+空闲查询前捕获所选 argv. 保存选择后, 当前开启的会话立即以该快照恢复; 若已连接且启动 argv 不同, 先退役旧进程. 退役前必须确认已保存会话可用; 保留 binding, generation 和 claim, 不重放任务. 开启但已 Released 的会话立即恢复; 已关闭或不存在的会话只保存选择. 恢复失败保留原绑定和新选择. 其他已连接运行时不变; 新启动与惰性恢复使用对应作用域的选择. 已连接的 model-role 配置查询使用该运行时自己的启动快照. `/args` 不改写 OMP 配置.
+
+`/resume` 和 `/export` 选择器冻结发起对话的参数. 选择恢复会话时, 会核对当前预设是否仍匹配列表. 选择 Delete 时, 即使之后通过 `/args` 切换了预设, 仍使用列表冻结的预设; 要操作新预设, 请重新打开列表. `/bindings` 用各条目所属对话的预设解析标题, 按 workspace 和预设分组查询, 不跨组回填标题. `Binding+Session` 在打开确认框时冻结所选绑定所属对话的预设.
 
 只有 `/args` 发起的恢复会在验证 Session 身份后, 报告成功前调用既有 `SetModelRole("default")` 原生选择路径. 新运行时自行解析默认角色; Bridge 不解析模型 selector, 不修改 OMP 持久配置. 默认模型选择必须通过既有的本地执行, 原生输出和结果模型校验. 失败时退役替换进程, 保留绑定和已保存预设. 普通恢复和其他已连接对话的模型行为不变.
 
@@ -893,7 +909,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 
 ### Schema 与迁移边界
 
-`PRAGMA user_version` 当前为 **27**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-26 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
+`PRAGMA user_version` 当前为 **28**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-27 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用. 仅支持 schema 27 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
 
 | 表 | 身份与保留内容 | 职责 |
 | --- | --- | --- |
@@ -904,6 +920,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 | `history` | Bot/对话, workspace, session 路径, generation | 旧 binding 快照, 不是原生 session 索引或对话 transcript |
 | `session_favorites` | `(bot,chat,thread,workspace,session_id)` | 当前对话收藏的原生 session identity |
 | `omp_args_selection` | 单行预设索引和参数指纹 | 全局启动预设选择, 不保存原始参数 |
+| `omp_topic_args_selection` | `(bot,chat,thread)`; 预设索引和参数指纹 | 可选的对话级启动预设选择, 不依赖会话绑定 |
 | `interface_language` | 单行 `id=1`, 语言为 `en` 或 `zh` | 全局 Bridge 界面语言; 没有记录时使用英文 |
 | `topic_names` | `(bot,chat,thread)`; 已知标题, 单调递增 revision 及显式标题标记 | 持久化已观察标题并分配预留 token; 成功的显式改名阻止自动命名; 空标题 tombstone 防止 revision 复用 |
 | `topic_name_reservations` | `(bot,chat,thread,revision)`; 预留标题和在途/保留状态 | 逐请求名称占用; 标题事件保留在途请求, 匹配的结果仅结算自身占用 |

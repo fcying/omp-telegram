@@ -105,6 +105,7 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `omp.binary` | OMP executable name found through `PATH`, or an absolute path. Default: `"omp"`. It is not a shell command. |
 | `omp.args` | Ordered OMP startup presets. Defaults to one optional `OMP_TELEGRAM_ARGS` preset. A legacy scalar string is accepted as one preset. |
 | `omp.args_labels` | Optional Telegram picker labels, one per preset; invalid labels fall back to `Preset N`. Labels are visible in the conversation, so never put credentials in them. |
+| `omp.args_per_topic` | Give each topic or ordinary private chat its own saved preset choice. Default: `false` (one shared choice for the bot). |
 | `omp.migration_extension` | Load the bundled migration Extension on every OMP startup, including resume, for all argument presets. Default: `false`. No separate Extension installation is required. |
 | `omp.auto_session_name` | Opt in to one native `/rename` attempt for newly created sessions. Default: `false`; may incur extra model calls and cost. See below. |
 | `[sub2api]` | Optional bridge-only upstream quota: `base_url`, `api_key`, and exact OMP `providers`. All empty disables; partial configuration fails. See [sub2api upstream quota](#sub2api-upstream-quota). |
@@ -130,7 +131,9 @@ Each `omp.args` item is a complete argument preset, with shell-style quoting but
 
 Do not include `--no-tools` in any `omp.args` preset when `omp.migration_extension` or `sub2api.extension` is enabled. The bridge adds an explicit Extension to every preset, and OMP rejects that combination. The bridge does not remove the flag; change the preset or disable the Extension.
 
-`/args` selects a global preset that survives service restarts. Switching requires an idle conversation with no queued work. It restarts the current open session with the new preset and its native `default` model role; other conversations use it on their next process start. Closed sessions stay closed. A failed restart preserves the selected preset and saved session. Changing preset values resets selection to preset 1; changing labels alone does not.
+`/args` saves a preset choice across service restarts. Switching requires an idle conversation with no queued work. An open session applies the new preset and its native `default` model role; closed sessions stay closed. A failed restart preserves the choice and saved session. By default, other conversations use the shared choice on their next process start.
+
+Set `omp.args_per_topic = true` and restart the service to keep a preset per conversation. The last saved `/args` choice also becomes the global default. A conversation without a saved choice inherits the default used for its first successful session start. Existing bindings without a saved choice inherit the default at service startup. Later switches in other conversations do not change a saved choice, even across `/close`, `/new`, or `/resume`. Turning the option off makes every conversation use the global choice without overwriting saved conversation choices. Re-enabling it restores choices that are still valid. Changing preset arguments invalidates old choices and resets the global default to preset 1; existing bindings without a valid choice inherit that default when per-topic mode is enabled. Changing labels alone does not reset choices.
 
 To explicitly restrict OMP children, replace the existing `[omp.environment]` table with the following. Do not configure `allow` and `deny` together, even if one list is empty.
 
@@ -207,8 +210,8 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/export` | Choose a saved session to export as its original main-session JSONL. Wait until the current session is idle before exporting it. |
 | `/export html` | Choose a saved session to export as a standalone HTML viewer. |
 | `/export <session ID>` | Export the specified session as the original OMP main-session `.jsonl` without opening a picker. Use `/export html <session ID>` to choose HTML explicitly. |
-| `/status` | Show the current workspace, session with its full native ID, model, thinking, fast-mode, context, runtime, queue status, and globally selected args preset for the next process start. Existing processes may use a different preset. |
-| `/args [preset-number]` | View preset labels or, while idle, select a preset and immediately apply it to this conversation's open session. Other conversations use it on their next process start. |
+| `/status` | Show the current workspace, session with its full native ID, model, thinking, fast-mode, context, runtime, queue status, and args preset for the next process start. Existing processes may use a different preset. |
+| `/args [preset-number]` | View preset labels or, while idle, select a preset and immediately apply it to this conversation's open session. The last saved choice sets the global default; with `omp.args_per_topic` enabled, it also saves this conversation's own choice. |
 | `/doctor` | Run safe bridge diagnostics without starting or changing the OMP session. |
 | `/name <title>` | Name the current OMP session. It does not rename the Telegram topic. |
 | `/title <title>` | Ask Telegram to rename the current topic. Does not rename the OMP session. |
@@ -287,9 +290,11 @@ The bridge does not lock or isolate workspaces across conversations. OMP session
 
 ### Delete a saved session
 
-In `/resume`, choose **Delete**, then confirm with the red **Delete** button. Sessions in use cannot be deleted; there is no force-delete option.
+In `/resume`, choose **Delete**, then confirm with the red **Delete** button. Deletion uses the preset captured by the list and resolves the session ID when it runs. The picker title and ID do not identify a particular file if there are same-ID copies. Do not use the picker to delete a session if you cannot tell which file the preset will resolve. Reopen `/resume` after switching presets. Sessions in use cannot be deleted; there is no force-delete option.
 
-In `/bindings`, choose **Binding** to forget only that entry while preserving native history, or **Binding+Session** to delete the native session and its bindings and pins across this bot's conversations. If the session file is already missing, only stale Bridge references are removed.
+In `/bindings`, **Binding** removes the selected conversation's binding, previous binding snapshots, and all its Pins. It does not erase saved messages, retract Telegram replies, or delete native files. **Binding+Session** deletes the native session, or only clears stale references if the file is already missing. A same-ID binding with a different or unknown path blocks native deletion if found before it starts. If it is first detected during reference cleanup, the references are kept, but an already deleted file is not restored.
+
+Both native deletion actions clear bindings and history for verified paths across this bot's conversations, including other topics whose runtime has been released. **Binding+Session** clears only the exact path recorded in the binding; `/resume` can also clear references through verified directory aliases. A matching ID alone does not authorize reference cleanup. Pins store only the ID, so they are retained and appear only when that ID is listed. If reference cleanup fails after confirmed native deletion, the file is not restored.
 
 Native session deletion is irreversible. Workspace files and Telegram topics are preserved.
 
@@ -307,6 +312,8 @@ Direct forms are also supported:
 /export <session-id>
 /export html <session-id>
 ```
+
+If a custom session directory prevents the picker from verifying the file, it offers a direct command when a saved binding is available, including after `/close`. Use it **only if you intend to export the bound file**. The command keeps your chosen format and reads the binding, not the picker entry or a same-ID copy from another preset. It cannot export another session from a custom directory.
 
 To use a native JSONL export on another computer, prepare the corresponding source directory, download the file, and run this in the target project directory:
 
@@ -379,7 +386,7 @@ Very large output or many replies may be truncated with an explicit notice. OMP'
 
 Progress appears after about three seconds and includes **Stop | Follow-up** in one row. **Stop** cancels the current task; **Follow-up** opens a reply prompt without pausing or steering it. With the `status` field selected, its **⚙️** marker shares the first line with available status fields. `/stop` also clears waiting tasks. Progress updates and cleanup are best-effort and do not delay formal replies. `progress_mode = "off"` creates neither button.
 
-Steer input updates the current preview without restarting OMP. Previews are normally removed after formal replies arrive; failed or uncertain delivery can leave a preview visible. Formal replies are not deleted by progress cleanup.
+Steer input updates the current preview without restarting OMP. A frozen preview is removed only after all corresponding reply parts are delivered. Failed or uncertain delivery preserves that preview, even if another Steer arrives. Progress cleanup never deletes formal replies.
 
 Completed assistant messages are sent immediately, even with progress off. With `status` selected, intermediate headers show **💬** and confirmed task success marks the latest formal reply **✅**. Cancellation, failure, uncertainty and ongoing research rounds do not gain a success marker. Only the first formal message quotes the original request; completion updates do not resend the answer.
 
@@ -427,7 +434,9 @@ providers = ["my-openai-gateway"]
 final = ["status", "model", "context", "speed", "quota"]
 ```
 
-`base_url`, `api_key` and each `providers` element use the existing one-pass environment expansion. All three empty disables this source; partial settings, invalid HTTP(S) URLs, duplicate/invalid provider IDs, or an enabled source without explicit `sub2api.extension = true` fail startup with redacted errors. URLs may have a path prefix, but not credentials, query, fragment or dot-path segments. Use HTTPS for remote administration. Provider matching is exact and case-sensitive: use the actual OMP provider ID, not a model name, URL or guessed alias. Add `quota` independently to `progress`, `intermediate` and/or `final`; defaults remain unchanged.
+`base_url`, `api_key` and each `providers` element use the existing one-pass environment expansion. All three empty disables this source; partial settings, invalid HTTP(S) URLs, duplicate/invalid provider IDs, or an enabled source without explicit `sub2api.extension = true` fail startup with redacted errors. URLs may have a path prefix, but not credentials, query, fragment or dot-path segments. Use HTTPS for remote administration. Provider matching is exact and case-sensitive: use the actual OMP provider ID, not a model name, URL or guessed alias.
+
+Use a sub2api deployment that includes the [account quota fix for #8473](https://github.com/Wei-Shaw/sub2api/pull/8476). Add `quota` to `final` to show quota for accounts attributed to the task once usable samples are available. Without a usable current sample, the final status may show a previous successful sample for the same provider and session, or no quota, even after attribution succeeds. A previous sample does not identify the account used by this task. Only the latest matching final status is backfilled, not progress or intermediate messages.
 
 The management key needs global `usage.read` and resource `openai.quota.read` scoped to the target OpenAI OAuth groups. Global `usage.read` exposes all-site logs, not only the selected groups. Optional resource `accounts.identity.read` adds plan labels; otherwise confirmed account IDs label the quota.
 
@@ -437,7 +446,7 @@ Configuration validation rejects enabled sub2api with `--no-ui` in any OMP argum
 
 HTTP and SSE responses support request attribution through the server's `x-client-request-id` response header. WebSocket is not supported: a `101` handshake does not establish the serving account for each later turn, and the bridge does not infer per-turn usage from a handshake ID. The bridge does not change OMP's transport configuration; WebSocket requests have no attributed sub2api quota.
 
-Once the task has finally completed and the worker is idle, the bridge resolves all of that task's request IDs to actual upstream OpenAI OAuth accounts and deduplicates those accounts. Requests from multiple configured provider IDs in the same task contribute to this shared account set. The field shows their recognized 5h/7d **used** percentages and available reset countdowns, using the [status-bar format](#status-bars) below; multiple accounts can appear separately. For the same conversation, provider and session, the latest successful quota remains visible while a new task's attribution or refresh is pending; successful current data replaces it, and the field is omitted only when no last-good sample exists. If Sub2API routes a later task to another account, the retained value may temporarily describe the previous account. The bridge never reuses a previous task's request IDs for current attribution, guesses an account from a model, or substitutes gateway credential quota.
+Once the task has completed and the worker is idle, the bridge attempts to resolve each collected request ID to an actual upstream OpenAI OAuth account. Requests from multiple configured provider IDs contribute to the same deduplicated account set. If some IDs cannot be resolved, current quota may cover only the confirmed accounts. The field shows their recognized 5h/7d **used** percentages and available reset countdowns, using the [status-bar format](#status-bars) below; multiple accounts can appear separately. If no current sample is usable, the last successful sample for the same conversation, provider and session may remain visible. It may describe a previous account and does not establish current attribution. The bridge never reuses previous request IDs for attribution, guesses an account from a model, or substitutes gateway credential quota.
 
 Usage logs may appear after task completion. While the task scope remains valid and the worker is idle, bounded attribution retries can backfill the latest corresponding final header without delaying completion, changing the answer or replaying the task. Research retains attribution from the round that produced the actual body, not a later empty round; if that round has no quota sample, the final header uses the same provider/session's last-good quota until a successful current read replaces it. Queued work, a new scope or a retired runtime take priority; historical headers are not guaranteed to be backfilled.
 
@@ -568,6 +577,10 @@ Bridge data is stored in `<storage.data_dir>/omp-telegram.db`, including accepte
 `storage.database_retention_days` controls retention of terminal bridge messages, eligible attachment caches and expired Follow-up request metadata. Default: `90` days; `0` disables automatic retention cleanup. Pending work and records still needed for delivery or progress cleanup may be retained longer. Workspace files, OMP session data, and saved conversation bindings are not removed. Retention does not delete delivered Telegram replies.
 
 Before upgrading, stop the service and back up the data directory, workspaces, and OMP's own session storage. The bridge database alone is not a complete backup of OMP conversations.
+
+Startup upgrades the Bridge database to schema 28 even if `omp.args_per_topic` is disabled. To roll back to a binary that only supports schema 27, stop the service, save a separate copy of the post-upgrade data, and restore the database and its attachment spool from the same pre-upgrade backup. Replacing the binary alone is not enough. Before restarting, compare the restored pending inbox controls and pending outbox deliveries with post-upgrade activity: an already executed control can run again and an already sent reply can be sent again. Work queued after the backup is missing from the restored database. Rollback does not undo Telegram deliveries or restore native sessions that were moved or deleted; reconcile changed session paths before restarting.
+
+An upgrade that changes the cached path of an enabled bundled extension can invalidate saved presets even if `omp.args` is unchanged. Record the intended topic choices and global default before upgrading. To restore individual topic choices, first enable `omp.args_per_topic` and restart the service; in global mode `/args` changes only the global choice. Use `/args` without a number to inspect the effective preset without starting OMP. Apply `/args <number>` only where the choice needs restoring: on an open binding, applying a preset can restart OMP and select its `default` model role. Each save also changes the global default, so make the intended default the last saved choice, in a conversation where that choice is appropriate.
 
 Authorize trusted users only. The service runs with the filesystem permissions and environment of its OS user, and group members may see prompts and replies even when they cannot control the bot. Keep the bot token private.
 

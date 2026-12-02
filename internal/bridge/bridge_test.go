@@ -436,6 +436,9 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 		}
+		if release := os.Getenv("OMP_TELEGRAM_FIXTURE_RPC_START_RELEASE"); release != "" {
+			waitForFixtureFile(release)
+		}
 		out := json.NewEncoder(os.Stdout)
 		var emitMu sync.Mutex
 		emit := func(v any) {
@@ -446,9 +449,13 @@ func TestMain(m *testing.M) {
 			}
 		}
 		root := os.Getenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT")
+		if dir := fixtureFlagValue("--session-dir"); dir != "" {
+			root = dir
+		}
 		sessionID := fmt.Sprintf("%08x-0000-4000-8000-%012x", os.Getpid(), os.Getpid())
 		session := filepath.Join(root, sessionID+".jsonl")
 		var resume string
+		var reportedAlias string
 		model := ""
 		noSession := false
 		for i, arg := range os.Args {
@@ -469,6 +476,9 @@ func TestMain(m *testing.M) {
 			}
 			if filepath.IsAbs(resume) {
 				session = resume
+				if resume == os.Getenv("OMP_TELEGRAM_FIXTURE_ABSOLUTE_RESUME_ALIAS_FOR") {
+					reportedAlias = os.Getenv("OMP_TELEGRAM_FIXTURE_ABSOLUTE_RESUME_ALIAS")
+				}
 			} else {
 				entries, err := os.ReadDir(root)
 				if err != nil {
@@ -490,16 +500,27 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 			header := data
-			if os.Getenv("OMP_TELEGRAM_FIXTURE_MIGRATION") != "" {
+			if reportedAlias != "" || os.Getenv("OMP_TELEGRAM_FIXTURE_MIGRATION") != "" {
 				header = bytes.SplitN(data, []byte{'\n'}, 2)[0]
 			}
 			var saved struct {
+				ID  string `json:"id"`
 				CWD string `json:"cwd"`
 			}
 			if json.Unmarshal(header, &saved) != nil || os.Chdir(saved.CWD) != nil {
 				os.Exit(2)
 			}
+			if reportedAlias != "" {
+				if saved.ID == "" {
+					os.Exit(2)
+				}
+				sessionID = saved.ID
+			}
 		} else if !noSession {
+			err := os.MkdirAll(filepath.Dir(session), 0700)
+			if err != nil {
+				os.Exit(2)
+			}
 			cwd, err := os.Getwd()
 			if err != nil {
 				os.Exit(2)
@@ -509,7 +530,9 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			}
 		}
-		sessionID = strings.TrimSuffix(filepath.Base(session), ".jsonl")
+		if reportedAlias == "" {
+			sessionID = strings.TrimSuffix(filepath.Base(session), ".jsonl")
+		}
 		if resume != "" && os.Getenv("OMP_TELEGRAM_FIXTURE_RESUME_MODEL") == "identity" {
 			sessionID = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 		}
@@ -987,7 +1010,12 @@ func TestMain(m *testing.M) {
 						getStateUpdate = nil
 					}
 				}
-				resp["data"] = map[string]any{"sessionId": sessionID, "sessionFile": session, "sessionName": sessionName, "model": map[string]any{"provider": modelProvider, "id": modelID, "headers": map[string]string{"Authorization": "SECRET"}}, "thinkingLevel": thinkingLevel, "fastModeEnabled": fastEnabled, "fastModeActive": fastActive, "systemPrompt": "PRIVATE", "fixtureRootPrompts": rootPrompts, "fixtureUIReplies": uiReplies, "fixtureUIValue": uiValue}
+				reportedFile := session
+				if reportedAlias != "" && session == resume {
+					reportedFile = reportedAlias
+					recordFixtureRPCTrace("get_state_alias", sessionID+" "+reportedFile)
+				}
+				resp["data"] = map[string]any{"sessionId": sessionID, "sessionFile": reportedFile, "sessionName": sessionName, "model": map[string]any{"provider": modelProvider, "id": modelID, "headers": map[string]string{"Authorization": "SECRET"}}, "thinkingLevel": thinkingLevel, "fastModeEnabled": fastEnabled, "fastModeActive": fastActive, "systemPrompt": "PRIVATE", "fixtureRootPrompts": rootPrompts, "fixtureUIReplies": uiReplies, "fixtureUIValue": uiValue}
 				switch autoNameStateMode {
 				case "reject":
 					resp["success"], resp["error"] = false, "PRIVATE_STATE_REJECTION"

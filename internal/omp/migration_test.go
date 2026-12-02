@@ -647,7 +647,7 @@ func insertMigrationFixtureEntry(entries []map[string]any, position int, entry m
 
 func TestMigrationRejectsUnexpectedInitializationEntries(t *testing.T) {
 	for _, position := range []string{"before-model", "before-seed", "between-seed-marker", "after-marker", "after-marker-metadata"} {
-		for _, kind := range []string{"user", "assistant", "duplicate-seed", "unknown", "custom", "compaction", "reset_boundary"} {
+		for _, kind := range []string{"user", "assistant", "duplicate-seed", "unknown", "custom", "activation-with-data", "activation-message", "activation-leaf-override", "activation-null-leaf", "compaction", "reset_boundary"} {
 			t.Run(position+"/"+kind, func(t *testing.T) {
 				r, target, settings, entries := migrationFixture(t)
 				extra := map[string]any{"id": "extra", "type": kind}
@@ -659,8 +659,17 @@ func TestMigrationRejectsUnexpectedInitializationEntries(t *testing.T) {
 					extra["type"] = "message"
 					extra["message"] = map[string]any{"role": role, "content": []any{map[string]any{"type": "text", "text": text}}}
 				}
-				if kind == "custom" {
+				switch kind {
+				case "custom":
 					extra["customType"] = "unrelated"
+				case "activation-with-data":
+					extra["type"], extra["customType"], extra["data"] = "custom", "session_activation", map[string]any{"unexpected": true}
+				case "activation-message":
+					extra["type"], extra["customType"] = "custom_message", "session_activation"
+				case "activation-leaf-override":
+					extra["type"], extra["customType"], extra["activeLeafId"] = "custom", "session_activation", entries[3]["id"]
+				case "activation-null-leaf":
+					extra["type"], extra["customType"], extra["activeLeafId"] = "custom", "session_activation", nil
 				}
 				slot := 2
 				switch position {
@@ -717,6 +726,22 @@ func TestMigrationAcceptsNativeInitializationMetadata(t *testing.T) {
 				t.Fatalf("native initialization metadata rejected offline: %#v, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestMigrationAcceptsNativeSessionActivationOnNewAndResume(t *testing.T) {
+	r, target, settings, entries := migrationFixture(t)
+	// A new target starts with the native activation record. Resuming the
+	// same target can append another activation after the completion marker.
+	entries = insertMigrationFixtureEntry(entries, 2, map[string]any{"type": "custom", "customType": "session_activation", "id": "activation-new"})
+	entries = insertMigrationFixtureEntry(entries, len(entries), map[string]any{"type": "custom", "customType": "session_activation", "id": "activation-resume"})
+	writeMigrationFixture(t, target.File, entries)
+	if err := fixtureClient(t).VerifyMigration(context.Background(), r, target, settings); err != nil {
+		t.Fatalf("native activation records rejected live: %v", err)
+	}
+	r.Summary = ""
+	if got, err := InspectMigrationCandidate(r, target.File); err != nil || got != target {
+		t.Fatalf("native activation records rejected offline: %#v, %v", got, err)
 	}
 }
 

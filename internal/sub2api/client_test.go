@@ -275,6 +275,30 @@ func TestQuotaRejectsMalformedAndUnavailableData(t *testing.T) {
 	}
 }
 
+func TestQuotaRejectsNonpositiveWindowDurations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		primary   int
+		secondary int
+	}{
+		{"zero_primary", 0, 18000},
+		{"zero_secondary", 18000, 0},
+		{"negative_primary", -1, 18000},
+		{"negative_secondary", 18000, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"code":0,"data":{"rate_limit":{"primary_window":{"limit_window_seconds":%d,"used_percent":10},"secondary_window":{"limit_window_seconds":%d,"used_percent":20}}}}`, tc.primary, tc.secondary)
+			}))
+			defer server.Close()
+			got, err := New(server.URL, "secret-key").Quota(context.Background(), 42)
+			if err == nil || got != (Quota{}) {
+				t.Fatalf("invalid quota accepted: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestClientRefusesRedirectsWithoutForwardingSecrets(t *testing.T) {
 	var forwarded atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -401,6 +425,25 @@ func TestClientRejectsInvalidInputsBeforeNetworkAccess(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("invalid inputs caused %d requests", requests.Load())
+	}
+}
+
+func TestClientBaseURLAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base string
+		ok   bool
+	}{
+		{"multiple_ports", "http://example.com:80:8080/prefix", false},
+		{"unbracketed_ipv6", "http://2001:db8::1:8080/prefix", false},
+		{"bracketed_ipv6", "http://[2001:db8::1]/prefix", true},
+		{"bracketed_ipv6_with_port", "http://[2001:db8::1]:8080/prefix", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := New(tc.base, "private-key").base != nil; got != tc.ok {
+				t.Fatalf("base URL %q: accepted = %t, want %t", tc.base, got, tc.ok)
+			}
+		})
 	}
 }
 

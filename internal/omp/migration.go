@@ -22,6 +22,7 @@ const (
 	MigrationCommand        = "omp_telegram_migrate_v1"
 	MigrationHandoffCommand = "omp_telegram_migrate_handoff_v1"
 	MigrationMarkerType     = "omp-telegram.migration.complete"
+	sessionActivationType   = "session_activation"
 	maxMigrationSummary     = 128 << 10
 	maxMigrationJournal     = 2 << 20
 	maxMigrationEntries     = 4096
@@ -329,6 +330,7 @@ type migrationEntry struct {
 	Type       string          `json:"type"`
 	ID         string          `json:"id"`
 	Parent     *string         `json:"parentId"`
+	ActiveLeaf json.RawMessage `json:"activeLeafId"`
 	CustomType string          `json:"customType"`
 	Data       json.RawMessage `json:"data"`
 	Message    json.RawMessage `json:"message"`
@@ -436,6 +438,9 @@ func validMigrationMetadata(entry migrationEntry) bool {
 		return qualified && validModelText(provider) && validModelText(model)
 	case "thinking_level_change", "service_tier_change":
 		return true
+	case "custom":
+		// Native activation has neither a payload nor a replay leaf override.
+		return entry.CustomType == sessionActivationType && len(entry.Data) == 0 && len(entry.ActiveLeaf) == 0
 	default:
 		return false
 	}
@@ -515,10 +520,11 @@ func validateMigrationJournal(journal migrationJournal, leaf *string, request Mi
 		entry := journal.parsed[i]
 		switch entry.Type {
 		case "custom":
-			if i != markerIndex {
+			if i == markerIndex {
+				markerSeen = true
+			} else if !validMigrationMetadata(entry) {
 				return "", ErrMigrationInvalid
 			}
-			markerSeen = true
 		case "message":
 			if i != seedIndex || !markerSeen {
 				return "", ErrMigrationInvalid

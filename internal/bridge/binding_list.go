@@ -22,7 +22,7 @@ import (
 type bindingNamesResult struct {
 	request    uint64
 	generation int64
-	names      map[string]string
+	names      map[int]string // Keyed by position in the request's sorted entry snapshot.
 }
 
 func (w *worker) conversationGeneration() int64 {
@@ -154,17 +154,37 @@ func (w *worker) lookupBindingNames(entries []store.BindingListEntry, generation
 	if w.bindingNameResults == nil {
 		w.bindingNameResults = make(chan bindingNamesResult, 1)
 	}
-	workspaces := make(map[string]struct{})
-	for _, entry := range entries {
-		if bindingSessionID(entry) == "" {
+	type groupKey struct {
+		workspace string
+		preset    int
+	}
+	type lookupGroup struct {
+		workspace string
+		args      []string
+		entries   map[string][]int
+	}
+	groupIndex := make(map[groupKey]int)
+	var groups []lookupGroup
+	w.b.argsMu.Lock()
+	w.b.ensureArgsPresetsLocked()
+	for i, entry := range entries {
+		id, workspace := bindingSessionID(entry), bindingWorkspace(entry)
+		if id == "" || !filepath.IsAbs(workspace) {
 			continue
 		}
-		workspace := bindingWorkspace(entry)
-		if filepath.IsAbs(workspace) {
-			workspaces[workspace] = struct{}{}
+		preset := w.b.argsIndexLocked(target{chat: w.key.chat, thread: bindingThread(entry)})
+		key := groupKey{workspace: workspace, preset: preset}
+		index, exists := groupIndex[key]
+		if !exists {
+			index = len(groups)
+			groupIndex[key] = index
+			groups = append(groups, lookupGroup{workspace: workspace, args: cloneArgv(w.b.argsPresets[preset-1]), entries: make(map[string][]int)})
 		}
+		group := &groups[index]
+		group.entries[id] = append(group.entries[id], i)
 	}
-	if len(workspaces) == 0 {
+	w.b.argsMu.Unlock()
+	if len(groups) == 0 {
 		return
 	}
 	if w.b.resumeSlots == nil {
@@ -174,26 +194,36 @@ func (w *worker) lookupBindingNames(entries []store.BindingListEntry, generation
 	ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
 	w.bindingNameCancel = cancel
 	slots := w.b.resumeSlots
-	binary, args, environment := w.b.cfg.OMP, w.b.selectedArgsSnapshot(), w.b.cfg.OMPEnvironment
+	binary, environment := w.b.cfg.OMP, w.b.cfg.OMPEnvironment
 	w.background.Add(1)
 	go func() {
 		defer w.background.Done()
 		defer cancel()
-		names := make(map[string]string)
-		for workspace := range workspaces {
+		names := make(map[int]string)
+	lookup:
+		for _, group := range groups {
+			if ctx.Err() != nil {
+				break
+			}
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
-				return
+				break lookup
 			}
-			sessions, err := omp.ListSessions(ctx, omp.Config{Binary: binary, CWD: workspace, Args: args, Environment: environment})
+			sessions, err := omp.ListSessions(ctx, omp.Config{Binary: binary, CWD: group.workspace, Args: group.args, Environment: environment})
 			<-slots
 			if err != nil {
 				continue
 			}
 			for _, session := range sessions {
+				indices := group.entries[session.ID]
+				if len(indices) == 0 {
+					continue
+				}
 				if title := menuText(session.Title, 160); title != "" {
-					names[session.ID] = title
+					for _, i := range indices {
+						names[i] = title
+					}
 				}
 			}
 		}
@@ -207,21 +237,21 @@ func (w *worker) lookupBindingNames(entries []store.BindingListEntry, generation
 
 func (w *worker) bindingNamesLoaded(result bindingNamesResult) {
 	defer w.beginConsumerPhase("result", "binding_names_loaded").end()
-	if result.request != w.bindingNameRequest || result.generation != w.conversationGeneration() {
+	if result.request != w.bindingNameRequest {
 		return
 	}
 	w.bindingNameCancel = nil
-	if len(result.names) == 0 {
+	if result.generation != w.conversationGeneration() || len(result.names) == 0 {
 		return
 	}
 	for token, c := range w.confirms {
-		if c.action != "bindings" || c.generation != result.generation {
+		if c.action != "bindings" || c.generation != result.generation || c.epoch != w.b.bindingsEpoch.Load() {
 			continue
 		}
 		updated := append([]store.BindingListEntry(nil), c.bindings...)
 		changed := false
 		for i := range updated {
-			if name := result.names[bindingSessionID(updated[i])]; name != "" && updated[i].SessionName != name {
+			if name := result.names[i]; name != "" && updated[i].SessionName != name {
 				updated[i].SessionName = name
 				changed = true
 			}
@@ -591,6 +621,13 @@ func (w *worker) forgetBinding(request bindingForgetRequest) {
 		request.reply(bindingForgetResult{status: i18n.Msg.BindingBusyTryAgainWhenTaskQueueIdle})
 		return
 	}
+	if request.session {
+		problem := w.bindingSessionDeleteProblem(w.binding)
+		if problem != (i18n.Message{}) {
+			request.reply(bindingForgetResult{status: problem})
+			return
+		}
+	}
 	w.exitMu.Lock()
 	if w.exitRequested || len(w.input) != 0 {
 		w.exitMu.Unlock()
@@ -682,11 +719,11 @@ func (w *worker) bindingCallback(ctx context.Context, q *telegram.CallbackQuery,
 	if c.action == "binding_delete" {
 		delete(w.confirms, token)
 		if n == len(c.options)-1 {
-			w.finishConfirmation(c, n)
+			w.editFinishedMenu(c.messageID, w.tr(i18n.Msg.Cancel)+"\n\n"+c.uiTitle)
 			_ = w.b.tg.AnswerCallback(ctx, q.ID, w.tr(i18n.Msg.Canceled))
 			return callbackDone
 		}
-		w.finishMenu(c.messageID, w.tr(i18n.Msg.Selected, c.options[n])+"\n"+c.uiTitle)
+		w.editFinishedMenu(c.messageID, w.tr(i18n.Msg.Selected, c.options[n])+"\n\n"+c.uiTitle)
 		if w.b.migrationBindingLocked(c.deleteBot, c.deleteChat, c.deleteThread) {
 			_ = w.b.tg.AnswerCallback(ctx, q.ID, w.tr(i18n.Msg.MigrationUnresolved))
 			w.say(w.tr(i18n.Msg.MigrationUnresolvedCannotDeleteOtherBinding))
@@ -785,11 +822,21 @@ func (w *worker) bindingCallback(ctx context.Context, q *telegram.CallbackQuery,
 		if entry.Binding.Running {
 			prompt = w.tr(i18n.Msg.CloseChooseBindingDeletion, bindingConversationTitle(w.b.language(), entry))
 		}
-		prompt += fmt.Sprintf("\n\n%s · %s\n%s: %s", bindingSessionName(w.b.language(), entry, 0), bindingEntryStatus(w.b.language(), entry), w.tr(i18n.Msg.Workspace), bindingWorkspace(entry))
+		// ACP titles are best effort and do not identify the persisted file.
+		workspace := bindingWorkspace(entry)
+		if workspace == "" {
+			workspace = w.tr(i18n.Msg.Unknown)
+		}
+		prompt += fmt.Sprintf("\n\n%s\n%s: %s", bindingEntryStatus(w.b.language(), entry), w.tr(i18n.Msg.Workspace), askLiteral(workspace, 3*len(workspace)+16))
 		if id := bindingSessionID(entry); id != "" {
 			prompt += "\n" + w.tr(i18n.Msg.ID, id)
 		}
-		w.confirm(confirmation{action: "binding_delete", method: "confirm", user: c.user, epoch: c.epoch, bindingsOld: c.bindingsOld, page: c.page, ompArgs: w.b.selectedArgsSnapshot(), options: []string{"Binding", "Binding+Session", "Cancel"}, deleteBot: entry.Binding.Bot, deleteChat: entry.Binding.Chat, deleteThread: entry.Binding.Thread, deleteGeneration: entry.Binding.Generation, deleteRunning: entry.Binding.Running}, prompt, []string{w.tr(i18n.Msg.BindingOnly), w.tr(i18n.Msg.BindingAndSession), w.tr(i18n.Msg.Cancel)})
+		if entry.Binding.Session != "" {
+			file := entry.Binding.Session
+			prompt += "\n" + w.tr(i18n.Msg.BindingSessionFilePath, askLiteral(file, 3*len(file)+16))
+		}
+		owner := target{chat: entry.Binding.Chat, thread: entry.Binding.Thread}
+		w.confirm(confirmation{action: "binding_delete", method: "confirm", user: c.user, epoch: c.epoch, bindingsOld: c.bindingsOld, page: c.page, ompArgs: w.b.selectedArgsSnapshot(owner), options: []string{"Binding", "Binding+Session", "Cancel"}, deleteBot: entry.Binding.Bot, deleteChat: owner.chat, deleteThread: owner.thread, deleteGeneration: entry.Binding.Generation, deleteRunning: entry.Binding.Running}, prompt, []string{w.tr(i18n.Msg.BindingOnly), w.tr(i18n.Msg.BindingAndSession), w.tr(i18n.Msg.Cancel)})
 	}
 	return callbackDone
 }

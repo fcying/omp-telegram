@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -101,7 +102,7 @@ func persistTestSelection(t *testing.T, b *Bridge, index int) {
 
 func requireArgsSelection(t *testing.T, b *Bridge, want int) {
 	t.Helper()
-	index, _ := b.argsPresetSelection()
+	index, _ := b.argsPresetSelection(target{})
 	var stored int
 	if err := b.db.DB.QueryRow("SELECT preset_index FROM omp_args_selection").Scan(&stored); err != nil || index != want || stored != want {
 		t.Fatalf("preset selection: memory=%d stored=%d error=%v, want %d", index, stored, err, want)
@@ -117,13 +118,21 @@ func requireArgsBinding(t *testing.T, w *worker, before store.Binding) {
 }
 
 func TestIdleArgsSwitchResumesSameSessionAndLeavesPeersAlone(t *testing.T) {
-	for _, menu := range []bool{false, true} {
-		t.Run(fmt.Sprintf("menu=%t", menu), func(t *testing.T) {
+	for _, tc := range []struct{ menu, perTopic bool }{{}, {menu: true}, {menu: true, perTopic: true}} {
+		t.Run(fmt.Sprintf("menu=%t/per-topic=%t", tc.menu, tc.perTopic), func(t *testing.T) {
 			tracePath := filepath.Join(t.TempDir(), "argv.jsonl")
 			t.Setenv("OMP_TELEGRAM_FIXTURE_ARGV_TRACE", tracePath)
 			w, f, command := setupWorkspaceWorker(t)
 			one, two := testConfigOverlay(t), testConfigOverlay(t)
-			configureTestArgPresets(w.b, [][]string{{"--config", one}, {"--config", two}}, strings.Repeat("2", 64), 1)
+			presets := [][]string{{"--config", one}, {"--config", two}}
+			if tc.perTopic {
+				w.b.cfg.OMPArgsPerTopic = true
+				w.b.cfg.OMPArgs = presets
+				w.b.cfg.OMPArgsFingerprint = strings.Repeat("2", 64)
+				requireStoreOK(t, w.b.initializeArgsSelection())
+			} else {
+				configureTestArgPresets(w.b, presets, strings.Repeat("2", 64), 1)
+			}
 			w.b.slots = make(chan struct{}, 3)
 			command("/new " + t.TempDir())
 			oldClient, before := w.client, w.binding
@@ -132,7 +141,7 @@ func TestIdleArgsSwitchResumesSameSessionAndLeavesPeersAlone(t *testing.T) {
 				t.Fatal(failure)
 			}
 			peerClient, peerBefore := peer.client, peer.binding
-			if menu {
+			if tc.menu {
 				command("/args")
 				buttons := pickerButtons(t, f)
 				clickKeyboard(w, 7, buttons[1]["callback_data"].(string))
@@ -141,6 +150,13 @@ func TestIdleArgsSwitchResumesSameSessionAndLeavesPeersAlone(t *testing.T) {
 				command("/args 2")
 			}
 			requireArgsSelection(t, w.b, 2)
+			peerConfig := two
+			if tc.perTopic {
+				if !strings.Contains(w.statusArgsPreset(), "next start: 2") || !strings.Contains(peer.statusArgsPreset(), "next start: 1") {
+					t.Fatal("status did not report independent choices")
+				}
+				peerConfig = one
+			}
 			requireArgsBinding(t, w, before)
 			requireArgsBinding(t, peer, peerBefore)
 			if w.client == nil || w.client == oldClient || w.runtime != runtimeConnected || strings.Join(w.launchArgs, "\x00") != strings.Join([]string{"--config", two}, "\x00") {
@@ -164,14 +180,107 @@ func TestIdleArgsSwitchResumesSameSessionAndLeavesPeersAlone(t *testing.T) {
 				t.Fatal(failure)
 			}
 			if strings.Join(future.launchArgs, "\x00") != strings.Join([]string{"--config", two}, "\x00") {
-				t.Fatalf("future conversation used stale argv: %v", future.launchArgs)
+				t.Fatalf("new conversation did not inherit the latest global preset: %v", future.launchArgs)
 			}
 			trace := readStringArgvTrace(t, tracePath)
 			if len(trace) != 4 || !strings.Contains(strings.Join(trace[2], "\x00"), before.Session) || !strings.Contains(strings.Join(trace[2], "\x00"), two) || !strings.Contains(strings.Join(trace[3], "\x00"), two) {
 				t.Fatalf("switch did not resume the same session followed by a new selected-preset launch: %v", trace)
 			}
+			peer.releaseRuntimeWithReason(true, "idle")
+			_, err := peer.ensureRuntime()
+			requireStoreOK(t, err)
+			if strings.Join(peer.launchArgs, "\x00") != strings.Join([]string{"--config", peerConfig}, "\x00") {
+				t.Fatalf("peer lazy resume used wrong argv: %v", peer.launchArgs)
+			}
+			requireArgsBinding(t, peer, peerBefore)
+			if tc.perTopic {
+				unbound := newArgsTestPeer(t, w, 14)
+				unbound.handleArgsCommand("1", 7)
+				requireArgsSelection(t, w.b, 1)
+				var inherited int
+				err := w.b.db.DB.QueryRow("SELECT preset_index FROM omp_topic_args_selection WHERE bot=? AND chat=? AND thread=?", w.b.bot.ID, future.key.chat, future.key.thread).Scan(&inherited)
+				requireStoreOK(t, err)
+				if inherited != 2 {
+					t.Fatalf("first launch saved preset %d, want 2", inherited)
+				}
+				future.releaseRuntimeWithReason(true, "idle")
+				_, err = future.ensureRuntime()
+				requireStoreOK(t, err)
+				if strings.Join(future.launchArgs, "\x00") != strings.Join([]string{"--config", two}, "\x00") {
+					t.Fatalf("inherited preset followed a later global switch: %v", future.launchArgs)
+				}
+			}
 		})
 	}
+}
+
+func TestFirstUnboundStartPersistsLaunchedArgsPresetAfterGlobalSwitch(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "argv.jsonl")
+	started := filepath.Join(dir, "rpc-started")
+	release := filepath.Join(dir, "rpc-release")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_ARGV_TRACE", tracePath)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_START_MARKER", started)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_START_RELEASE", release)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+	w, _, _ := setupWorkspaceWorker(t)
+	w.b.cfg.OMPArgsPerTopic = true
+	w.b.cfg.OMPArgs = [][]string{{"--profile", "updated"}, {"--profile", "initial"}}
+	w.b.cfg.OMPArgsFingerprint = strings.Repeat("a", 64)
+	requireStoreOK(t, w.b.initializeArgsSelection())
+	peer := newArgsTestPeer(t, w, 12)
+	peer.handleArgsCommand("2", 7)
+	requireArgsSelection(t, w.b, 2)
+
+	workspace := t.TempDir()
+	done := make(chan struct{})
+	var failure string
+	t.Cleanup(func() {
+		// Reap a gated startup before tearing down the worker and its store.
+		w.cancel()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		failure = w.start(false, workspace, "", false)
+	}()
+
+	// The fixture writes this marker after recording argv and before sending ready.
+	waitFor(t, func() bool { _, err := os.Stat(started); return err == nil })
+	trace := readStringArgvTrace(t, tracePath)
+	if len(trace) != 1 {
+		t.Fatalf("expected one launch before the global switch, got %v", trace)
+	}
+	profile := slices.Index(trace[0], "--profile")
+	if profile < 0 || profile+1 >= len(trace[0]) || trace[0][profile+1] != "initial" {
+		t.Fatalf("first launch argv = %q, want --profile initial (preset 2)", trace[0])
+	}
+	peer.handleArgsCommand("1", 7)
+	requireArgsSelection(t, w.b, 1)
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if failure != "" {
+			t.Fatalf("first start failed: %s", failure)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first start did not complete after releasing the fixture")
+	}
+
+	binding, err := w.b.db.Binding(w.b.bot.ID, w.key.chat, w.key.thread)
+	requireStoreOK(t, err)
+	if !binding.Running || binding.Generation != 1 || binding.SessionID == "" {
+		t.Fatalf("first start did not save a running binding: %+v", binding)
+	}
+	var inherited int
+	err = w.b.db.DB.QueryRow("SELECT preset_index FROM omp_topic_args_selection WHERE bot=? AND chat=? AND thread=?", w.b.bot.ID, w.key.chat, w.key.thread).Scan(&inherited)
+	requireStoreOK(t, err)
+	if inherited != 2 {
+		t.Fatalf("saved inherited preset = %d, want preset 2 matching launch argv %q", inherited, trace[0])
+	}
+	requireArgsSelection(t, w.b, 1)
 }
 
 func TestArgsMenuRejectsSelectionIfConversationBecameBusy(t *testing.T) {
@@ -400,7 +509,7 @@ func TestArgsCommandMenuFallsBackToPresetNumbersAndPersistsSelection(t *testing.
 		Message: &telegram.Message{MessageID: messageID, MessageThreadID: w.key.thread, Chat: telegram.Chat{ID: w.key.chat}},
 		Data:    buttons[1]["callback_data"].(string),
 	})
-	if index, _ := w.b.argsPresetSelection(); index != 2 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 2 {
 		t.Fatalf("selected preset = %d, want 2", index)
 	}
 	requireFinishedSessionPicker(t, f, messageID, "Selected OMP argument preset 2.")
@@ -491,19 +600,19 @@ func TestArgsMenuKeepsOwnerGenerationRulesAcrossTopics(t *testing.T) {
 	messageID := int64(f.messageCount())
 	peer := newArgsTestPeer(t, w, 12)
 	peer.handleArgsCommand("2", 7)
-	if index, _ := w.b.argsPresetSelection(); index != 2 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 2 {
 		t.Fatalf("cross-topic selection = %d, want 2", index)
 	}
 	query := &telegram.CallbackQuery{ID: "wrong-owner", From: telegram.User{ID: 8}, Message: &telegram.Message{MessageID: messageID}, Data: data}
 	w.callback(query)
-	if index, _ := w.b.argsPresetSelection(); index != 2 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 2 {
 		t.Fatalf("wrong-owner callback changed selection to %d", index)
 	}
 	w.binding.Generation++
 	query.ID = "stale-generation"
 	query.From.ID = 7
 	w.callback(query)
-	if index, _ := w.b.argsPresetSelection(); index != 2 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 2 {
 		t.Fatalf("stale-generation callback changed selection to %d", index)
 	}
 	command("/args")
@@ -531,7 +640,7 @@ func TestArgsSelectionSerializesConcurrentTopics(t *testing.T) {
 		go func() { defer group.Done(); peer.handleArgsCommand("3", 7) }()
 	}
 	group.Wait()
-	index, _ := w.b.argsPresetSelection()
+	index, _ := w.b.argsPresetSelection(w.key)
 	var stored int
 	if err := w.b.db.DB.QueryRow("SELECT preset_index FROM omp_args_selection").Scan(&stored); err != nil || stored != index {
 		t.Fatalf("global preset=%d, stored=%d, error=%v", index, stored, err)
@@ -544,7 +653,7 @@ func TestArgsInvalidIndexAndFailedWriteDoNotChangeSelection(t *testing.T) {
 	persistTestSelection(t, w.b, 1)
 	for _, arg := range []string{"bad", "0", "3", "1 2"} {
 		command("/args " + arg)
-		if index, _ := w.b.argsPresetSelection(); index != 1 {
+		if index, _ := w.b.argsPresetSelection(w.key); index != 1 {
 			t.Fatalf("invalid /args %q changed selection to %d", arg, index)
 		}
 	}
@@ -552,7 +661,7 @@ func TestArgsInvalidIndexAndFailedWriteDoNotChangeSelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	command("/args 2")
-	if index, _ := w.b.argsPresetSelection(); index != 1 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 1 {
 		t.Fatalf("failed persistence changed memory to preset %d", index)
 	}
 	var stored int
@@ -572,22 +681,22 @@ func TestBridgeStartupLoadsDurableArgsSelectionAndResetsFingerprint(t *testing.T
 	if err := first.initializeArgsSelection(); err != nil {
 		t.Fatal(err)
 	}
-	if err := first.selectArgsPreset(2); err != nil {
+	if err := first.selectArgsPreset(target{}, 2); err != nil {
 		t.Fatal(err)
 	}
 	restarted := testBridge(t, &Bridge{cfg: firstConfig, db: db})
 	if err := restarted.initializeArgsSelection(); err != nil {
 		t.Fatal(err)
 	}
-	if index, count := restarted.argsPresetSelection(); index != 2 || count != 2 || strings.Join(restarted.selectedArgsSnapshot(), " ") != "--profile two" {
-		t.Fatalf("same-config restart selection = %d/%d, args %v", index, count, restarted.selectedArgsSnapshot())
+	if index, count := restarted.argsPresetSelection(target{}); index != 2 || count != 2 || strings.Join(restarted.selectedArgsSnapshot(target{}), " ") != "--profile two" {
+		t.Fatalf("same-config restart selection = %d/%d, args %v", index, count, restarted.selectedArgsSnapshot(target{}))
 	}
 	changed := testBridge(t, &Bridge{cfg: config.Config{OMPArgs: [][]string{{"--profile", "changed-one"}, {"--profile", "changed-two"}}, OMPArgsFingerprint: strings.Repeat("f", 64)}, db: db})
 	if err := changed.initializeArgsSelection(); err != nil {
 		t.Fatal(err)
 	}
-	if index, _ := changed.argsPresetSelection(); index != 1 || strings.Join(changed.selectedArgsSnapshot(), " ") != "--profile changed-one" {
-		t.Fatalf("changed-config recovery = preset %d, args %v", index, changed.selectedArgsSnapshot())
+	if index, _ := changed.argsPresetSelection(target{}); index != 1 || strings.Join(changed.selectedArgsSnapshot(target{}), " ") != "--profile changed-one" {
+		t.Fatalf("changed-config recovery = preset %d, args %v", index, changed.selectedArgsSnapshot(target{}))
 	}
 	var stored int
 	var fingerprint string
@@ -595,11 +704,69 @@ func TestBridgeStartupLoadsDurableArgsSelectionAndResetsFingerprint(t *testing.T
 		t.Fatalf("reset selection = %d, %q, error %v", stored, fingerprint, err)
 	}
 	empty := &Bridge{}
-	if args := empty.selectedArgsSnapshot(); len(args) != 0 {
+	if args := empty.selectedArgsSnapshot(target{}); len(args) != 0 {
 		t.Fatalf("empty direct config args = %v, want an empty singleton preset", args)
 	}
 	if presets := empty.argsPresetsSnapshot(); len(presets) != 1 || len(presets[0]) != 0 {
 		t.Fatalf("empty direct config presets = %#v", presets)
+	}
+}
+
+func TestBridgeTopicArgsSelectionAcrossGlobalModeRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		changeFingerprint bool
+		wantTopic         int
+		wantDormantRows   int
+	}{
+		{name: "changed_fingerprint", changeFingerprint: true, wantTopic: 1, wantDormantRows: 0},
+		{name: "unchanged_fingerprint", wantTopic: 2, wantDormantRows: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.Open(t.TempDir())
+			requireStoreOK(t, err)
+			defer db.Close()
+			bot := telegram.User{ID: 99}
+			chosen := target{chat: -10, thread: 11}
+			unseeded := target{chat: -10, thread: 12}
+			start := func(cfg config.Config) *Bridge {
+				t.Helper()
+				b := testBridge(t, &Bridge{cfg: cfg, db: db, bot: bot})
+				requireStoreOK(t, b.initializeArgsSelection())
+				return b
+			}
+			original := config.Config{
+				OMPArgs:            [][]string{{"--profile", "one"}, {"--profile", "two"}},
+				OMPArgsFingerprint: strings.Repeat("a", 64),
+				OMPArgsPerTopic:    true,
+			}
+			first := start(original)
+			requireStoreOK(t, first.selectArgsPreset(chosen, 2))
+			requireStoreOK(t, db.Save(store.Binding{Bot: bot.ID, Chat: unseeded.chat, Thread: unseeded.thread, Workspace: "/workspace", Session: "/session", Generation: 1}))
+
+			globalConfig := original
+			globalConfig.OMPArgsPerTopic = false
+			if tc.changeFingerprint {
+				globalConfig.OMPArgs = [][]string{{"--profile", "changed-one"}, {"--profile", "changed-two"}}
+				globalConfig.OMPArgsFingerprint = strings.Repeat("b", 64)
+			}
+			global := start(globalConfig)
+			// Keep the shared preset distinct from any remaining dormant choice.
+			requireStoreOK(t, global.selectArgsPreset(chosen, 1))
+			if index, _ := global.argsPresetSelection(chosen); index != 1 {
+				t.Errorf("global mode used topic preset %d, want shared preset 1", index)
+			}
+			var dormantRows int
+			requireStoreOK(t, db.DB.QueryRow("SELECT COUNT(*) FROM omp_topic_args_selection WHERE bot=?", bot.ID).Scan(&dormantRows))
+			if dormantRows != tc.wantDormantRows {
+				t.Errorf("global mode left %d topic rows, want %d without seeding any bindings", dormantRows, tc.wantDormantRows)
+			}
+
+			restarted := start(original)
+			if index, _ := restarted.argsPresetSelection(chosen); index != tc.wantTopic {
+				t.Errorf("reenabling per-topic mode restored preset %d, want %d", index, tc.wantTopic)
+			}
+		})
 	}
 }
 
@@ -640,7 +807,7 @@ func TestArgsLabelsFallbackWarnsWithoutBlockingStartup(t *testing.T) {
 			if strings.Contains(output.String(), "private-canary") {
 				t.Fatal("startup warning exposed raw arguments")
 			}
-			_, count, labels := b.argsMenuSnapshot()
+			_, count, labels := b.argsMenuSnapshot(target{})
 			if count != 2 || len(labels) != tc.wantLabels {
 				t.Fatalf("menu labels = %v for %d presets, want %d labels", labels, count, tc.wantLabels)
 			}
@@ -765,7 +932,7 @@ func TestBindingNameLookupKeepsItsStartingPreset(t *testing.T) {
 	entry := store.BindingListEntry{Binding: &store.Binding{Bot: w.b.bot.ID, Chat: w.key.chat, Thread: w.key.thread, Workspace: workspace, SessionID: sessionID, Generation: 1}}
 	w.lookupBindingNames([]store.BindingListEntry{entry}, 1)
 	waitFor(t, func() bool { _, err := os.Stat(gate); return err == nil })
-	if err := w.b.selectArgsPreset(2); err != nil {
+	if err := w.b.selectArgsPreset(w.key, 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(release, []byte("go"), 0600); err != nil {
@@ -777,7 +944,7 @@ func TestBindingNameLookupKeepsItsStartingPreset(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("binding-name lookup did not finish")
 	}
-	if result.names[sessionID] != "Old profile name" {
+	if result.names[0] != "Old profile name" {
 		t.Fatalf("binding-name metadata used the changed preset: %+v", result.names)
 	}
 }
@@ -796,7 +963,7 @@ func TestExportPickerUsesOriginatingPresetAfterGlobalSwitch(t *testing.T) {
 	})
 	command("/export")
 	w.resumeListed(finishResumeList(t, w))
-	if err := w.b.selectArgsPreset(2); err != nil {
+	if err := w.b.selectArgsPreset(w.key, 2); err != nil {
 		t.Fatal(err)
 	}
 	buttons := pickerButtons(t, f)
@@ -834,7 +1001,7 @@ func TestSessionDeleteUsesOriginatingPickerPreset(t *testing.T) {
 	w.resumeListed(finishResumeList(t, w))
 	deleteButton := deletePickerButton(t, f, 0)
 	pickerMessageID := int64(f.messageCount())
-	if err := w.b.selectArgsPreset(2); err != nil {
+	if err := w.b.selectArgsPreset(w.key, 2); err != nil {
 		t.Fatal(err)
 	}
 	w.callback(&telegram.CallbackQuery{ID: "old-delete-picker", From: telegram.User{ID: 7}, Message: &telegram.Message{MessageID: pickerMessageID}, Data: deleteButton["callback_data"].(string)})
@@ -895,7 +1062,7 @@ func TestResumePickerRejectsChangedPresetWithoutReplacingRuntime(t *testing.T) {
 
 	peer := newArgsTestPeer(t, w, 12)
 	peer.handleArgsCommand("2", 7)
-	if index, _ := w.b.argsPresetSelection(); index != 2 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 2 {
 		t.Fatalf("other topic selected preset %d, want 2", index)
 	}
 	clickResume(w, 7, buttons[0]["callback_data"].(string))
@@ -918,7 +1085,7 @@ func TestResumeStartUsesValidatedArgsSnapshotAfterGlobalSwitch(t *testing.T) {
 	configureTestArgPresets(w.b, [][]string{{"--profile", "old"}, {"--profile", "current"}}, fingerprint, 1)
 	command("/new " + t.TempDir())
 	before := w.binding
-	args, current := w.b.argsPresetSnapshotIfCurrent(1, fingerprint)
+	args, current := w.b.argsPresetSnapshotIfCurrent(w.key, 1, fingerprint)
 	if !current {
 		t.Fatal("initial resume preset was not current")
 	}
@@ -1023,7 +1190,7 @@ func TestArgsMenuPagesLargePresetSets(t *testing.T) {
 	}
 	messageID = int64(f.messageCount())
 	w.callback(&telegram.CallbackQuery{ID: "args-last-preset", From: telegram.User{ID: 7}, Message: &telegram.Message{MessageID: messageID}, Data: rows[0][0]["callback_data"].(string)})
-	if index, _ := w.b.argsPresetSelection(); index != 11 {
+	if index, _ := w.b.argsPresetSelection(w.key); index != 11 {
 		t.Fatalf("paged args selection = %d, want 11", index)
 	}
 }
@@ -1061,7 +1228,7 @@ func TestArgsCancelKeepsOperationContextAndSelection(t *testing.T) {
 	if after := assertFinishedMenu(t, f, messageID, "Cancel"); after != text {
 		t.Fatal("replayed selection changed the canceled receipt")
 	}
-	index, _ := w.b.argsPresetSelection()
+	index, _ := w.b.argsPresetSelection(w.key)
 	var stored int
 	if err := w.b.db.DB.QueryRow("SELECT preset_index FROM omp_args_selection").Scan(&stored); err != nil || index != 2 || stored != 2 || len(w.confirms) != 0 {
 		t.Fatalf("cancel changed or retained selection: memory=%d stored=%d error=%v", index, stored, err)

@@ -58,6 +58,9 @@ func prepareSub2API(raw Sub2API) (Sub2API, error) {
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(c.BaseURL, "?#\\") || strings.IndexFunc(c.BaseURL, unicode.IsSpace) >= 0 || strings.IndexFunc(c.BaseURL, unicode.IsControl) >= 0 {
 		return Sub2API{}, errors.New("sub2api.base_url must be an HTTP(S) URL without credentials, query or fragment")
 	}
+	if !strings.HasPrefix(u.Host, "[") && strings.Count(u.Host, ":") > 1 {
+		return Sub2API{}, errors.New("sub2api.base_url has an invalid host")
+	}
 	if strings.HasSuffix(u.Host, ":") {
 		return Sub2API{}, errors.New("sub2api.base_url has an invalid port")
 	}

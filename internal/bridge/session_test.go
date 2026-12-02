@@ -71,6 +71,68 @@ func TestSessionPrefixClaimDoesNotBypassOtherOwner(t *testing.T) {
 	}
 }
 
+func TestAliasedSessionPathClaimsAreExclusiveUntilRelease(t *testing.T) {
+	b := testBridge(t, &Bridge{})
+	first, second := &worker{b: b}, &worker{b: b}
+	claimed := first.claimSessionAt("saved", "native", "aaaaaaaa")
+	if !claimed {
+		t.Fatal("verified restore could not reserve both paths")
+	}
+	for _, path := range []string{"native", "saved"} {
+		claimed = second.claimSession(path, "bbbbbbbb")
+		if claimed {
+			t.Fatalf("another session acquired reserved path %q", path)
+		}
+	}
+	first.releaseSession()
+	claimed = second.claimSession("native", "bbbbbbbb")
+	if !claimed {
+		t.Fatal("native path was not released")
+	}
+	claimed = first.claimSessionAt("saved", "native", "aaaaaaaa")
+	if claimed {
+		t.Fatal("restore bypassed an existing native path claim")
+	}
+	claimed = second.claimSession("saved", "bbbbbbbb")
+	if !claimed {
+		t.Fatal("failed restore left a partial claim on the saved path")
+	}
+}
+
+func TestRetainedAliasSurvivesAnotherDeletionOfItsFormerPrimary(t *testing.T) {
+	b := testBridge(t, &Bridge{})
+	owner, competitor := &worker{b: b}, &worker{b: b}
+	const id = "aaaaaaaa"
+	const primary, alias = "/sessions/primary.jsonl", "/alias/primary.jsonl"
+	claimed := owner.claimSessionAt(primary, alias, id)
+	if !claimed {
+		t.Fatal("could not reserve the two paths")
+	}
+	if claims := b.snapshotSessionDeleteAuxClaims(t.Context(), id, []string{primary}, nil); claims[alias].owner != owner {
+		t.Fatal("linked runtime-only claim was not eligible for an absence probe")
+	}
+	// The alias was redirected while the primary was deleted. A second
+	// deletion of a restored primary no longer identifies that alias.
+	b.sessionMu.Lock()
+	b.releaseDeletedSessionClaimsLocked(id, []string{primary})
+	b.sessionMu.Unlock()
+	if claims := b.snapshotSessionDeleteAuxClaims(t.Context(), id, []string{primary}, nil); len(claims) != 0 {
+		t.Fatal("retained alias still follows the settled path")
+	}
+	b.sessionMu.Lock()
+	b.releaseDeletedSessionClaimsLocked(id, []string{primary})
+	b.sessionMu.Unlock()
+	claimed = competitor.claimSession(alias, "bbbbbbbb")
+	if claimed {
+		t.Fatal("deleting the restored primary released the unrelated alias")
+	}
+	owner.releaseSession()
+	claimed = competitor.claimSession(alias, "bbbbbbbb")
+	if !claimed {
+		t.Fatal("the owner could not release the retained alias")
+	}
+}
+
 func TestInvalidResumeIDPreservesSavedSession(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	command("/new test")

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -38,7 +40,8 @@ func requireNoActivityTable(t *testing.T, s *Store) {
 
 func restoreProgressSchema24(t *testing.T, s *Store) {
 	t.Helper()
-	_, err := s.DB.Exec(`ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
+	_, err := s.DB.Exec(`DROP TABLE omp_topic_args_selection;
+ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
 ALTER TABLE topic_names DROP COLUMN explicit;
 ALTER TABLE progress_messages DROP COLUMN retired;
 ALTER TABLE progress_messages DROP COLUMN first_outbox_id;
@@ -48,7 +51,8 @@ ALTER TABLE progress_messages DROP COLUMN last_outbox_id;`)
 
 func restoreLegacyProgressSchema(t *testing.T, s *Store) {
 	t.Helper()
-	_, err := s.DB.Exec(`ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
+	_, err := s.DB.Exec(`DROP TABLE omp_topic_args_selection;
+ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
 ALTER TABLE topic_names DROP COLUMN explicit;
 ALTER TABLE inbox ADD COLUMN progress_message_id INTEGER NOT NULL DEFAULT 0;
 UPDATE inbox SET progress_message_id=COALESCE((SELECT MAX(message_id) FROM progress_messages WHERE inbox_id=inbox.id),0);
@@ -103,6 +107,120 @@ func TestSchemaVersionSurvivesReopen(t *testing.T) {
 	}
 }
 
+func TestTopicArgsSelectionMigratesAndInheritsOnlyMissingChoices(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	_, err := s.DB.Exec("DROP TABLE omp_topic_args_selection; PRAGMA user_version=27")
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.SetOMPArgsSelection(2, "original", 3))
+	insertBinding := func(thread int64) {
+		t.Helper()
+		_, err := s.DB.Exec("INSERT INTO bindings(bot,chat,thread,workspace,session,generation) VALUES(99,-10,?,'/workspace','/session',1)", thread)
+		requireStoreOK(t, err)
+	}
+	insertBinding(11)
+	requireStoreOK(t, s.Close())
+	s = openTestStore(t, dir)
+	global, rows, err := s.LoadArgsSelections(99, "original", 3, true)
+	requireStoreOK(t, err)
+	if want := []TopicArgsSelection{{Chat: -10, Thread: 11, Index: 2}}; !slices.Equal(rows, want) {
+		t.Fatalf("first opt-in: selections = %+v, want %+v", rows, want)
+	}
+	requireStoreOK(t, s.SetTopicAndGlobalArgsSelection(99, -10, 12, 3, "original"))
+	_, err = s.DB.Exec(`CREATE TRIGGER reject_global_preset BEFORE INSERT ON omp_args_selection BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+	requireStoreOK(t, err)
+	if err := s.SetTopicAndGlobalArgsSelection(99, -10, 12, 1, "original"); err == nil {
+		t.Fatal("failed global update unexpectedly saved the topic selection")
+	}
+	_, err = s.DB.Exec("DROP TRIGGER reject_global_preset")
+	requireStoreOK(t, err)
+	insertBinding(13)
+	requireStoreOK(t, s.Close())
+	s = openTestStore(t, dir)
+	global, rows, err = s.LoadArgsSelections(99, "original", 3, true)
+	requireStoreOK(t, err)
+	if global != 3 || len(rows) != 3 {
+		t.Fatalf("restart: global=%d selections=%+v, want global=3 and three choices", global, rows)
+	}
+	for _, want := range []TopicArgsSelection{{Chat: -10, Thread: 11, Index: 2}, {Chat: -10, Thread: 12, Index: 3}, {Chat: -10, Thread: 13, Index: 3}} {
+		if !slices.Contains(rows, want) {
+			t.Fatalf("restart: missing %+v in %+v", want, rows)
+		}
+	}
+	global, rows, err = s.LoadArgsSelections(99, "changed", 3, true)
+	requireStoreOK(t, err)
+	first := TopicArgsSelection{Chat: -10, Thread: 11, Index: 1}
+	second := TopicArgsSelection{Chat: -10, Thread: 13, Index: 1}
+	if global != 1 || len(rows) != 2 || !slices.Contains(rows, first) || !slices.Contains(rows, second) {
+		t.Fatalf("changed presets: global=%d selections=%+v, want preset 1 for both bindings", global, rows)
+	}
+}
+
+func TestTopicArgsSelectionMigrationRejectsConflictingTable(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	const conflictingTable = "CREATE TABLE omp_topic_args_selection(bot INTEGER,chat INTEGER,thread INTEGER,preset_index INTEGER)"
+	_, err := s.DB.Exec("DROP TABLE omp_topic_args_selection; " + conflictingTable + `;
+INSERT INTO omp_topic_args_selection VALUES(99,-10,22,2);
+PRAGMA user_version=27;`)
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Close())
+	if migrated, err := Open(dir); err == nil {
+		migrated.Close()
+		t.Fatal("v27 migration accepted an incompatible topic preset table")
+	}
+	path := url.URL{Scheme: "file", Path: filepath.Join(dir, "omp-telegram.db"), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", path.String())
+	requireStoreOK(t, err)
+	defer db.Close()
+	var version, preset int
+	var schema string
+	requireStoreOK(t, db.QueryRow("PRAGMA user_version").Scan(&version))
+	requireStoreOK(t, db.QueryRow("SELECT sql FROM sqlite_schema WHERE name='omp_topic_args_selection'").Scan(&schema))
+	requireStoreOK(t, db.QueryRow("SELECT preset_index FROM omp_topic_args_selection WHERE bot=99 AND chat=-10 AND thread=22").Scan(&preset))
+	if version != 27 || schema != conflictingTable || preset != 2 {
+		t.Fatalf("rejected migration changed the database: version=%d table=%q preset=%d", version, schema, preset)
+	}
+}
+
+func TestLoadArgsSelectionsGlobalModePrunesInvalidTopicRows(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	_, err := s.DB.Exec(`INSERT INTO omp_topic_args_selection(bot,chat,thread,preset_index,args_fingerprint) VALUES
+(99,-10,11,2,'current'),(99,-10,12,3,'current'),(99,-10,13,'malformed','current'),(99,-10,14,1,'stale'),(100,-10,11,1,'stale')`)
+	requireStoreOK(t, err)
+	_, selections, err := s.LoadArgsSelections(99, "current", 2, false)
+	requireStoreOK(t, err)
+	if len(selections) != 0 {
+		t.Fatalf("global mode loaded topic choices: %+v", selections)
+	}
+	var total, retained int
+	requireStoreOK(t, s.DB.QueryRow(`SELECT COUNT(*), COUNT(CASE
+WHEN (bot=99 AND chat=-10 AND thread=11 AND preset_index=2 AND args_fingerprint='current')
+OR (bot=100 AND chat=-10 AND thread=11 AND preset_index=1 AND args_fingerprint='stale') THEN 1 END)
+FROM omp_topic_args_selection`).Scan(&total, &retained))
+	if total != 2 || retained != 2 {
+		t.Fatalf("topic rows after pruning: total=%d retained=%d, want only the valid choice and the other bot's choice", total, retained)
+	}
+}
+
+func TestLoadArgsSelectionsRollsBackOnTopicSeedFailure(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	requireStoreOK(t, s.Save(Binding{Bot: 99, Chat: -10, Thread: 11, Workspace: "/workspace", Session: "/session", Generation: 1}))
+	requireStoreOK(t, s.SetTopicAndGlobalArgsSelection(99, -10, 11, 2, "original"))
+	_, err := s.DB.Exec(`CREATE TRIGGER reject_topic_seed BEFORE INSERT ON omp_topic_args_selection BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+	requireStoreOK(t, err)
+	if _, _, err := s.LoadArgsSelections(99, "changed", 2, true); err == nil {
+		t.Fatal("topic seed unexpectedly succeeded")
+	}
+	var global, topic int
+	var globalFingerprint, topicFingerprint string
+	requireStoreOK(t, s.DB.QueryRow("SELECT preset_index,args_fingerprint FROM omp_args_selection").Scan(&global, &globalFingerprint))
+	requireStoreOK(t, s.DB.QueryRow("SELECT preset_index,args_fingerprint FROM omp_topic_args_selection WHERE bot=99 AND chat=-10 AND thread=11").Scan(&topic, &topicFingerprint))
+	if global != 2 || topic != 2 || globalFingerprint != "original" || topicFingerprint != "original" {
+		t.Fatalf("failed seed changed selections: global=(%d,%q) topic=(%d,%q)", global, globalFingerprint, topic, topicFingerprint)
+	}
+}
+
 func TestOMPArgsSelectionPersistenceAndReset(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	var columns []string
@@ -121,7 +239,7 @@ func TestOMPArgsSelectionPersistenceAndReset(t *testing.T) {
 		t.Fatalf("args selection columns = %v, want only preset_index and args_fingerprint", columns)
 	}
 
-	index, err := s.LoadOrResetOMPArgsSelection("fingerprint-a", 3)
+	index, _, err := s.LoadArgsSelections(99, "fingerprint-a", 3, false)
 	requireStoreOK(t, err)
 	if index != 1 {
 		t.Fatalf("initial preset index = %d, want 1", index)
@@ -130,26 +248,26 @@ func TestOMPArgsSelectionPersistenceAndReset(t *testing.T) {
 		t.Fatal("args selection table accepted a second row")
 	}
 	requireStoreOK(t, s.SetOMPArgsSelection(2, "fingerprint-a", 3))
-	index, err = s.LoadOrResetOMPArgsSelection("fingerprint-a", 3)
+	index, _, err = s.LoadArgsSelections(99, "fingerprint-a", 3, false)
 	requireStoreOK(t, err)
 	if index != 2 {
 		t.Fatalf("retained preset index = %d, want 2", index)
 	}
-	index, err = s.LoadOrResetOMPArgsSelection("fingerprint-b", 3)
+	index, _, err = s.LoadArgsSelections(99, "fingerprint-b", 3, false)
 	requireStoreOK(t, err)
 	if index != 1 {
 		t.Fatalf("changed fingerprint preset index = %d, want 1", index)
 	}
 	_, err = s.DB.Exec("UPDATE omp_args_selection SET preset_index=4")
 	requireStoreOK(t, err)
-	index, err = s.LoadOrResetOMPArgsSelection("fingerprint-b", 3)
+	index, _, err = s.LoadArgsSelections(99, "fingerprint-b", 3, false)
 	requireStoreOK(t, err)
 	if index != 1 {
 		t.Fatalf("out-of-range preset index = %d, want reset to 1", index)
 	}
 	_, err = s.DB.Exec("UPDATE omp_args_selection SET preset_index='malformed'")
 	requireStoreOK(t, err)
-	index, err = s.LoadOrResetOMPArgsSelection("fingerprint-b", 3)
+	index, _, err = s.LoadArgsSelections(99, "fingerprint-b", 3, false)
 	requireStoreOK(t, err)
 	if index != 1 {
 		t.Fatalf("malformed preset index = %d, want reset to 1", index)
@@ -160,10 +278,10 @@ func TestOMPArgsSelectionPersistenceAndReset(t *testing.T) {
 	if storedIndex != 1 || storedFingerprint != "fingerprint-b" {
 		t.Fatalf("reset selection = (%d, %q), want (1, fingerprint-b)", storedIndex, storedFingerprint)
 	}
-	if _, err := s.LoadOrResetOMPArgsSelection("", 3); err == nil {
+	if _, _, err := s.LoadArgsSelections(99, "", 3, false); err == nil {
 		t.Fatal("empty fingerprint was accepted")
 	}
-	if _, err := s.LoadOrResetOMPArgsSelection("fingerprint-b", 0); err == nil {
+	if _, _, err := s.LoadArgsSelections(99, "fingerprint-b", 0, false); err == nil {
 		t.Fatal("zero preset count was accepted")
 	}
 	if err := s.SetOMPArgsSelection(1, "", 3); err == nil {
@@ -194,7 +312,7 @@ func TestVersionSixteenMigratesOMPArgsSelection(t *testing.T) {
 	if version != schemaVersion || tableCount != 1 {
 		t.Fatalf("v16 migration version/table count = %d/%d, want %d/1", version, tableCount, schemaVersion)
 	}
-	index, err := s.LoadOrResetOMPArgsSelection("migration-fingerprint", 2)
+	index, _, err := s.LoadArgsSelections(99, "migration-fingerprint", 2, false)
 	requireStoreOK(t, err)
 	if index != 1 {
 		t.Fatalf("migrated preset index = %d, want 1", index)
@@ -1771,10 +1889,12 @@ func TestPinnedSessionsAreScopedAndIdempotent(t *testing.T) {
 func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	first := Binding{Bot: 1, Chat: 2, Thread: 3, Workspace: "/one", Session: "/sessions/abcd-session.jsonl", SessionID: "abcd-session", Generation: 1}
-	second := Binding{Bot: 1, Chat: 4, Thread: 5, Workspace: "/two", Session: "/sessions/abcd-session.jsonl", SessionID: "ABCD-SESSION", Generation: 2}
-	other := Binding{Bot: 1, Chat: 6, Thread: 7, Workspace: "/other", Session: "/sessions/other-session.jsonl", SessionID: "other-session", Generation: 3}
+	second := Binding{Bot: 1, Chat: 4, Thread: 5, Workspace: "/two", Session: "/alias/abcd-session.jsonl", SessionID: "ABCD-SESSION", Generation: 2}
+	other := Binding{Bot: 1, Chat: 6, Thread: 7, Workspace: "/other", Session: "/copies/abcd-session.jsonl", SessionID: "abcd-session", Generation: 3}
 	otherBot := Binding{Bot: 2, Chat: 2, Thread: 3, Workspace: "/bot-two", Session: "/sessions/abcd-session.jsonl", SessionID: "abcd-session", Generation: 1}
-	for _, binding := range []Binding{first, second, other, otherBot} {
+	otherID := Binding{Bot: 1, Chat: 2, Thread: 4, Workspace: "/one", Session: first.Session, SessionID: "different-id", Generation: 1}
+	historyOnly := "/history-alias/ABCD-SESSION.jsonl"
+	for _, binding := range []Binding{first, second, other, otherBot, otherID} {
 		requireStoreOK(t, s.Save(binding))
 	}
 	for _, row := range []struct {
@@ -1783,10 +1903,11 @@ func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T)
 		generation        int64
 	}{
 		{1, 2, 3, "/one", "/sessions/abcd-session.jsonl", 1},
-		{1, 4, 5, "/two", "/sessions/abcd-session.jsonl", 2},
+		{1, 4, 5, "/two", historyOnly, 1},
 		{1, 2, 3, "/one", "/sessions/previous.jsonl", 0},
-		{1, 6, 7, "/other", "/sessions/other-session.jsonl", 3},
+		{1, 6, 7, "/other", "/copies/abcd-session.jsonl", 3},
 		{2, 2, 3, "/bot-two", "/sessions/abcd-session.jsonl", 1},
+		{2, 4, 5, "/bot-two", "/other-bot/abcd-session.jsonl", 1},
 	} {
 		_, err := s.DB.Exec("INSERT INTO history(bot,chat,thread,workspace,session,generation) VALUES(?,?,?,?,?,?)", row.bot, row.chat, row.thread, row.workspace, row.path, row.generation)
 		requireStoreOK(t, err)
@@ -1805,20 +1926,31 @@ func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T)
 	_, err := s.DB.Exec("INSERT INTO session_favorites(bot,chat,thread,workspace,session_id) VALUES(?,?,?,?,?)", 1, 4, 5, "/two", "ABCD-SESSION")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.SetPinnedSession(1, 2, 3, "/one", "other-session", true))
-	deleted, err := s.DeleteSessionReferences(1, "AbCd-SeSsIoN")
+	candidates, err := s.SessionReferencePaths(context.Background(), 1, "AbCd-SeSsIoN", first.Session)
+	requireStoreOK(t, err)
+	wantCandidates := []string{first.Session, second.Session, other.Session, historyOnly}
+	slices.Sort(candidates)
+	slices.Sort(wantCandidates)
+	if !slices.Equal(candidates, wantCandidates) {
+		t.Fatalf("saved path candidates = %v, want %v", candidates, wantCandidates)
+	}
+	deleted, err := s.DeleteSessionReferences(1, "AbCd-SeSsIoN", []string{first.Session, second.Session, historyOnly})
 	requireStoreOK(t, err)
 	if deleted != 2 {
 		t.Fatalf("deleted bindings = %d, want 2", deleted)
 	}
-	if _, err := s.DeleteSessionReferences(1, ""); err == nil {
+	if _, err := s.DeleteSessionReferences(1, "", []string{first.Session}); err == nil {
 		t.Fatal("empty session ID accepted")
+	}
+	if _, err := s.DeleteSessionReferences(1, first.SessionID, []string{""}); err == nil {
+		t.Fatal("unknown file path accepted")
 	}
 	for _, binding := range []Binding{first, second} {
 		if _, err := s.Binding(binding.Bot, binding.Chat, binding.Thread); !errors.Is(err, sql.ErrNoRows) {
 			t.Fatalf("deleted binding %+v remained: %v", binding, err)
 		}
 	}
-	for _, binding := range []Binding{other, otherBot} {
+	for _, binding := range []Binding{other, otherBot, otherID} {
 		got, err := s.Binding(binding.Bot, binding.Chat, binding.Thread)
 		requireStoreOK(t, err)
 		if got != binding {
@@ -1829,8 +1961,8 @@ func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T)
 	if err := s.DB.QueryRow("SELECT COUNT(*) FROM session_favorites WHERE bot=1 AND session_id=? COLLATE NOCASE", "abcd-session").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != 0 {
-		t.Fatalf("deleted session pins remained: %d", count)
+	if count != 4 {
+		t.Fatalf("ID-only pins = %d, want all four to survive deletion", count)
 	}
 	if err := s.DB.QueryRow("SELECT COUNT(*) FROM session_favorites WHERE bot=2 AND session_id=? COLLATE NOCASE", "abcd-session").Scan(&count); err != nil {
 		t.Fatal(err)
@@ -1844,7 +1976,10 @@ func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T)
 		want int
 	}{
 		{1, "/sessions/abcd-session.jsonl", 0},
+		{1, second.Session, 0},
+		{1, historyOnly, 0},
 		{1, "/sessions/previous.jsonl", 1},
+		{1, "/copies/abcd-session.jsonl", 1},
 		{2, "/sessions/abcd-session.jsonl", 1},
 	} {
 		if err := s.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", check.bot, check.path).Scan(&count); err != nil {
@@ -1856,11 +1991,170 @@ func TestDeleteSessionReferencesRemovesReleasedBindingsAndMetadata(t *testing.T)
 	}
 	got, err := s.PinnedSessions(1, 2, 3, "/one")
 	requireStoreOK(t, err)
-	if len(got) != 1 {
-		t.Fatalf("unrelated pin was removed: %+v", got)
+	if len(got) != 2 {
+		t.Fatalf("native deletion changed ID-only pins: %+v", got)
 	}
 	if _, ok := got["other-session"]; !ok {
 		t.Fatalf("unrelated pin missing: %+v", got)
+	}
+}
+
+func TestDeleteSessionReferencesLargeBatchPreservesExactPaths(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	first := Binding{Bot: 1, Chat: 2, Thread: 3, Workspace: "/one", Session: "/sessions/quote\"-\\.jsonl", SessionID: "abcd1234", Generation: 1}
+	last := Binding{Bot: 1, Chat: 2, Thread: 4, Workspace: "/two", Session: "/sessions/byte-\xff.jsonl", SessionID: first.SessionID, Generation: 1}
+	other := Binding{Bot: 1, Chat: 2, Thread: 5, Workspace: "/two", Session: "/sessions/byte-\uFFFD.jsonl", SessionID: first.SessionID, Generation: 1}
+	for _, b := range []Binding{first, last, other} {
+		requireStoreOK(t, s.Save(b))
+		requireStoreOK(t, s.Save(b)) // Archive each path as well.
+	}
+	// Exceed SQLite's default variable limit; both ends of the batch must be considered.
+	paths := make([]string, 33_000)
+	for i := range paths {
+		paths[i] = "/other/" + strconv.Itoa(i)
+	}
+	paths[0], paths[1], paths[len(paths)-1] = first.Session, first.Session, last.Session
+	count, err := s.DeleteSessionReferences(first.Bot, first.SessionID, paths)
+	requireStoreOK(t, err)
+	if count != 2 {
+		t.Fatalf("removed %d bindings, want 2", count)
+	}
+	for _, b := range []Binding{first, last} {
+		if _, err := s.Binding(b.Bot, b.Chat, b.Thread); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("binding for %q remained: %v", b.Session, err)
+		}
+	}
+	got, err := s.Binding(other.Bot, other.Chat, other.Thread)
+	requireStoreOK(t, err)
+	if got != other {
+		t.Fatalf("unlisted binding changed: %+v", got)
+	}
+	var historyPath string
+	var historyCount int
+	requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*), MIN(session) FROM history").Scan(&historyCount, &historyPath))
+	if historyCount != 1 || historyPath != other.Session {
+		t.Fatalf("history = %d rows, first path %q; want only %q", historyCount, historyPath, other.Session)
+	}
+}
+
+func TestDeleteSessionReferencesRollsBackAcrossAliases(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	first := Binding{Bot: 1, Chat: 2, Thread: 3, Workspace: "/one", Session: "/native/abcd1234.jsonl", SessionID: "abcd1234", Generation: 1}
+	second := Binding{Bot: 1, Chat: 2, Thread: 4, Workspace: "/two", Session: "/alias/abcd1234.jsonl", SessionID: "abcd1234", Generation: 1}
+	for _, b := range []Binding{first, second} {
+		requireStoreOK(t, s.Save(b))
+		requireStoreOK(t, s.Save(b)) // Archive one previous binding for each path.
+		requireStoreOK(t, s.SetPinnedSession(b.Bot, b.Chat, b.Thread, b.Workspace, b.SessionID, true))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if count, err := s.DeleteMissingSessionReferences(ctx, first.Bot, first.SessionID, first.Session); count != 0 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled missing-file cleanup = %d, %v", count, err)
+	}
+	if count, err := s.DeleteMissingSessionReferences(context.Background(), first.Bot, first.SessionID, first.Session); count != 0 || !errors.Is(err, ErrSessionPathConflict) {
+		t.Fatalf("conflicting missing-file cleanup = %d, %v", count, err)
+	}
+	if count, err := s.DeleteBoundSessionReferences(first.Bot, first.SessionID, first.Session); count != 0 || !errors.Is(err, ErrSessionPathConflict) {
+		t.Fatalf("conflicting bound cleanup = %d, %v", count, err)
+	}
+	_, err := s.DB.Exec(`CREATE TRIGGER fail_alias_cleanup BEFORE DELETE ON bindings WHEN OLD.thread=4 BEGIN SELECT RAISE(ABORT, 'alias cleanup failed'); END`)
+	requireStoreOK(t, err)
+	if count, err := s.DeleteSessionReferences(1, first.SessionID, []string{first.Session, second.Session}); err == nil || count != 0 {
+		t.Fatalf("failed alias cleanup = %d, %v", count, err)
+	}
+	for _, b := range []Binding{first, second} {
+		got, err := s.Binding(b.Bot, b.Chat, b.Thread)
+		requireStoreOK(t, err)
+		if got != b {
+			t.Fatalf("binding changed when alias cleanup failed: %+v", got)
+		}
+		var history int
+		requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", b.Bot, b.Session).Scan(&history))
+		if history != 1 {
+			t.Fatalf("history for %q = %d, want 1", b.Session, history)
+		}
+		pins, err := s.PinnedSessions(b.Bot, b.Chat, b.Thread, b.Workspace)
+		requireStoreOK(t, err)
+		if _, ok := pins[b.SessionID]; !ok {
+			t.Fatalf("pin for %q lost across failed cleanup", b.Session)
+		}
+	}
+}
+
+func TestSettleSessionReferencesAcquiresSQLiteWriterBeforeVerification(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	b := Binding{Bot: 1, Chat: 2, Thread: 3, Workspace: dir, Session: filepath.Join(dir, "session"), SessionID: "abcd1234", Generation: 1}
+	requireStoreOK(t, s.Save(b))
+	// This is a different connection and file-level writer, not a checkout
+	// of the store's sole connection. A deferred BEGIN could still verify.
+	writer, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: filepath.Join(dir, "omp-telegram.db")}).String())
+	requireStoreOK(t, err)
+	defer writer.Close()
+	conn, err := writer.Conn(t.Context())
+	requireStoreOK(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(t.Context(), "BEGIN IMMEDIATE")
+	requireStoreOK(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	count, paths, err := s.SettleSessionReferences(ctx, b.Bot, b.SessionID, []string{b.Session}, true, func(string, bool) (bool, error) {
+		t.Error("accepted a filesystem verification while another connection was the SQLite writer")
+		return true, nil
+	}, func() error {
+		t.Error("attempted to publish reference cleanup without the write reservation")
+		return nil
+	})
+	if err == nil || count != 0 || len(paths) != 0 {
+		t.Fatalf("settlement without a write reservation returned %d, %v, %v", count, paths, err)
+	}
+	_, err = conn.ExecContext(t.Context(), "ROLLBACK")
+	requireStoreOK(t, err)
+	saved, err := s.Binding(b.Bot, b.Chat, b.Thread)
+	requireStoreOK(t, err)
+	if saved != b {
+		t.Fatalf("contended settlement changed the binding: %+v", saved)
+	}
+	count, paths, err = s.SettleSessionReferences(t.Context(), b.Bot, b.SessionID, []string{b.Session}, true, func(path string, primary bool) (bool, error) {
+		return path == b.Session && primary, nil
+	}, func() error { return nil })
+	requireStoreOK(t, err)
+	if count != 1 || !slices.Equal(paths, []string{b.Session}) {
+		t.Fatalf("settlement after writer released returned %d, %v", count, paths)
+	}
+}
+
+func TestSettleSessionReferencesConsumesEachProofBeforeContinuingAndRollsBack(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	files := []string{"/primary/session", "/alias/session", "/later/session"}
+	var bindings []Binding
+	for i, path := range files {
+		b := Binding{Bot: 1, Chat: 2, Thread: int64(i + 1), Workspace: "/workspace", Session: path, SessionID: "abcd1234", Generation: 1}
+		requireStoreOK(t, s.Save(b))
+		requireStoreOK(t, s.Save(b)) // Archive each path as well.
+		bindings = append(bindings, b)
+	}
+	_, err := s.DB.Exec(`CREATE TRIGGER fail_session_alias BEFORE DELETE ON bindings WHEN OLD.thread=2 BEGIN SELECT RAISE(ABORT, 'alias cleanup failed'); END`)
+	requireStoreOK(t, err)
+	var proved []string
+	count, settled, err := s.SettleSessionReferences(t.Context(), 1, bindings[0].SessionID, files, false, func(path string, _ bool) (bool, error) {
+		proved = append(proved, path)
+		return true, nil
+	}, func() error {
+		t.Error("attempted to publish reference cleanup after the alias DELETE failed")
+		return nil
+	})
+	if err == nil || count != 0 || len(settled) != 0 || !slices.Equal(proved, files[:2]) {
+		t.Fatalf("failed alias settlement returned %d, %v, %v after verifying %v", count, settled, err, proved)
+	}
+	for _, b := range bindings {
+		saved, err := s.Binding(b.Bot, b.Chat, b.Thread)
+		requireStoreOK(t, err)
+		var history int
+		requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM history WHERE bot=? AND session=?", b.Bot, b.Session).Scan(&history))
+		if saved != b || history != 1 {
+			t.Errorf("failed alias cleanup partly committed for %q: %+v, %d history rows", b.Session, saved, history)
+		}
 	}
 }
 

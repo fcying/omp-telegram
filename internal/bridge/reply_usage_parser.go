@@ -121,7 +121,7 @@ func replyUsageSample(text, provider string, observedAt time.Time) quotaSample {
 				continue
 			}
 		}
-		if eligible >= 0 && strings.HasPrefix(line, "  resets") {
+		if eligible >= 0 && (line == "  resets" || strings.HasPrefix(line, "  resets ")) {
 			window := &windows[eligible]
 			duration, precision, valid := replyUsageReset(line)
 			if window.resetSeen || !valid {

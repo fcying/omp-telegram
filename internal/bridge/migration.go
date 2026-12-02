@@ -614,7 +614,7 @@ func (w *worker) recoverMigration(inboxID int64, target string) {
 	w.migrationCancel = cancel
 	w.migrationClientID = 0
 	w.migrationAttempt++
-	args := w.b.selectedArgsSnapshot()
+	args := w.b.selectedArgsSnapshot(w.key)
 	w.migrationRun = &migrationRun{id: m.ID, ctx: ctx, inboxID: inboxID, recovery: true, old: target == "old", args: args}
 	cfg := omp.Config{Binary: w.b.cfg.OMP, CWD: m.Source.Workspace, Args: args, Environment: w.b.cfg.OMPEnvironment}
 	w.startMigrationJob("recover-resolve", 30*time.Second, func(ctx context.Context) migrationResult {

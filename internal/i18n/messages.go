@@ -166,6 +166,8 @@ var Msg = struct {
 	CannotDetermineAbsoluteUserHomeDirectory                                  Message
 	CannotDetermineWorkingDirectoryUseNewNameProjectPath                      Message
 	CannotExportInactiveSessionWhenOmpUsesCustomSession                       Message
+	CannotVerifyPickerExportInCustomSessionDir                                Message
+	ExportCommittedBindingOnly                                                Message
 	CannotObtainOmpSessionIdentityWorkingDirectoryInstanceClosed              Message
 	CannotQueryOmpThinkingConfigurationInstanceClosed                         Message
 	CannotReadOMPSCycleRolesConfigurationUseModel                             Message
@@ -345,10 +347,12 @@ var Msg = struct {
 	BindingAndSession                                                         Message
 	SavedBindingAndSessionDeleted                                             Message
 	BindingSessionDeleteFailed                                                Message
+	BindingSessionDeletePathConflict                                          Message
 	BindingSessionMissingReferencesCleared                                    Message
 	BindingSessionMissingPathConflict                                         Message
 	BindingSessionMissingUnconfirmed                                          Message
 	BindingSessionMissingCleanupFailed                                        Message
+	BindingSessionFilePath                                                    Message
 	BindingSessionIdentityUnavailable                                         Message
 	SavedBindingsPage                                                         Message
 	SavedBindingsOldestFirstPage                                              Message
@@ -365,7 +369,9 @@ var Msg = struct {
 	SendAutoresearchDirectlyUsingCurrentNativeExtensionCommandNot             Message
 	SessionHTMLExportFailed                                                   Message
 	SessionHTMLExportTimedOut                                                 Message
-	SessionDeletedButFailedClearSavedBindingsPins                             Message
+	SessionDeletedButFailedClearReferences                                    Message
+	SessionDeletedButAliasReferencesUnverified                                Message
+	SessionDeletionReportedButNotVerified                                     Message
 	SessionDeleted                                                            Message
 	SessionExportFailed                                                       Message
 	SessionExportTooLargeSendThroughTelegram                                  Message
@@ -716,6 +722,8 @@ var Msg = struct {
 	CannotDetermineAbsoluteUserHomeDirectory:                     message("Cannot determine an absolute user home directory.", "无法确定用户主目录的绝对路径."),
 	CannotDetermineWorkingDirectoryUseNewNameProjectPath:         message("Cannot determine the working directory. Use /new <name or project path>.", "无法确定工作目录. 使用 /new <名称或项目路径>."),
 	CannotExportInactiveSessionWhenOmpUsesCustomSession:          message("Cannot export an inactive session when omp uses a custom session directory.", "omp 使用自定义会话目录时, 无法导出未运行的会话."),
+	CannotVerifyPickerExportInCustomSessionDir:                   message("The picker cannot verify this file when omp uses a custom session directory.", "omp 使用自定义会话目录时, 选择器无法验证此文件."),
+	ExportCommittedBindingOnly:                                   message("Use this command only if you intend to export the bound file, not the picker entry:\n%s", "仅当你要导出绑定文件, 而不是选择器条目时, 使用此命令:\n%s"),
 	CannotObtainOmpSessionIdentityWorkingDirectoryInstanceClosed: message("Cannot obtain omp session identity and working directory. The instance has been closed.", "无法获取 omp 会话标识和工作目录. 实例已关闭."),
 	CannotQueryOmpThinkingConfigurationInstanceClosed:            message("Cannot query omp thinking configuration. The instance has been closed.", "无法查询 omp 思考配置. 实例已关闭."),
 	CannotReadOMPSCycleRolesConfigurationUseModel:                message("Cannot read OMP's cycle roles for this configuration. Use /model provider/model.", "无法读取此配置的 OMP 循环角色. 请使用 /model provider/model."),
@@ -733,7 +741,7 @@ var Msg = struct {
 	ClearAutoresearch:                                            message("Clear autoresearch", "清理自动研究"),
 	ClearAutoresearchNativeClearCanHardResetTrackedFiles:         message("Clear autoresearch? Native clear can hard-reset tracked files and delete untracked files, unless --keep-tree is supplied. This cannot be undone by the bridge.", "清理自动研究? 除非指定 --keep-tree, 原生清理可能硬重置已跟踪文件并删除未跟踪文件. 桥接器无法撤销此操作."),
 	Close:                        message("Close", "关闭"),
-	CloseChooseBindingDeletion:   message("Close and delete idle binding for %s?\nActive tasks and pending work cannot be deleted.\nBinding: remove only the binding; keep local session history.\nBinding+Session: permanently delete the associated OMP session and artifacts.\nDeleting the Session also removes other topics' bindings to the same Session.\nClosed/Released references do not block deletion. An in-use OMP runtime, active task, startup or migration does.\nWorkspace files will NOT be deleted.", "关闭并删除 %s 的空闲绑定?\n无法删除活动任务及待处理工作.\nBinding: 只删除绑定, 保留本地会话历史.\nBinding+Session: 永久删除关联的 OMP 会话及 artifacts.\n删除 Session 会同时清理其他 Topic 对同一 Session 的绑定.\nClosed/Released 引用不阻止删除; OMP Runtime 正在使用, 有活跃任务, 正在启动或迁移时拒绝.\n不会删除工作目录文件."),
+	CloseChooseBindingDeletion:   message("Close and delete idle binding for %s?\nActive tasks and pending work cannot be deleted.\nBinding: remove the selected conversation's binding, previous binding snapshots, and all its Pins; keep native session files.\nBinding+Session: permanently delete the associated OMP session and artifacts. It also removes bindings and history for the verified file, including in other topics.\nClosed/Released bindings with the same recorded path do not block deletion. A same-ID binding with a different or unknown path blocks deletion, as does an in-use OMP runtime, active task, startup or migration.\nWorkspace files will NOT be deleted.", "关闭并删除 %s 的空闲绑定?\n无法删除活动任务及待处理工作.\nBinding: 移除所选对话的绑定、历次绑定快照和全部 Pin, 保留原生会话文件.\nBinding+Session: 永久删除关联的 OMP 会话及 artifacts. 同时清理已验证文件的绑定和历史, 包括其他话题中的引用.\n记录相同路径的 Closed/Released 绑定不阻止删除. 同 ID 的绑定记录不同或未知路径, 或 OMP Runtime 正在使用、有活跃任务、正在启动或迁移时, 均阻止删除.\n不会删除工作目录文件."),
 	CloseOmpKeepWorkspaceSession: message("Close omp, keep workspace and session", "关闭 omp, 保留工作目录和会话"),
 	Closed:                       message("Closed", "已关闭"),
 	CommandsUnknownUnsupportedSourceNotSupportedBridgeNoCommand: message("Commands with an unknown or unsupported source are not supported by the bridge. No command was submitted.", "桥接器不支持来源未知或不受支持的命令. 未提交命令."),
@@ -793,7 +801,7 @@ var Msg = struct {
 	StartupTimeoutPendingUI:                                 message("OMP startup timed out; an unanswered Extension interaction request was detected. This Bridge does not support startup interactions.\nMake the Extension start without interaction, or move interaction to a user command after startup.", "OMP 启动超时, 检测到未应答的 Extension 交互请求. 当前 Bridge 不支持启动阶段交互.\n请让 Extension 无需交互即可启动, 或将交互移至启动后的用户命令."),
 	StartupOutcomeUnconfirmedUseClose:                       message("The startup outcome is unconfirmed; use /close before retrying.", "启动结果未确认, 请先使用 /close 再重试."),
 	FailedUpdatePinnedSessions:                              message("Failed to update pinned sessions.", "更新置顶会话失败."),
-	ChooseBindingDeletion:                                   message("Delete saved binding for %s?\nBinding: remove only the binding; keep local session history.\nBinding+Session: permanently delete the associated OMP session and artifacts.\nDeleting the Session also removes other topics' bindings to the same Session.\nClosed/Released references do not block deletion. An in-use OMP runtime, active task, startup or migration does.\nWorkspace files will NOT be deleted.", "删除 %s 的已保存绑定?\nBinding: 只删除绑定, 保留本地会话历史.\nBinding+Session: 永久删除关联的 OMP 会话及 artifacts.\n删除 Session 会同时清理其他 Topic 对同一 Session 的绑定.\nClosed/Released 引用不阻止删除; OMP Runtime 正在使用, 有活跃任务, 正在启动或迁移时拒绝.\n不会删除工作目录文件."),
+	ChooseBindingDeletion:                                   message("Delete saved binding for %s?\nBinding: remove the selected conversation's binding, previous binding snapshots, and all its Pins; keep native session files.\nBinding+Session: permanently delete the associated OMP session and artifacts. It also removes bindings and history for the verified file, including in other topics.\nClosed/Released bindings with the same recorded path do not block deletion. A same-ID binding with a different or unknown path blocks deletion, as does an in-use OMP runtime, active task, startup or migration.\nWorkspace files will NOT be deleted.", "删除 %s 的已保存绑定?\nBinding: 移除所选对话的绑定、历次绑定快照和全部 Pin, 保留原生会话文件.\nBinding+Session: 永久删除关联的 OMP 会话及 artifacts. 同时清理已验证文件的绑定和历史, 包括其他话题中的引用.\n记录相同路径的 Closed/Released 绑定不阻止删除. 同 ID 的绑定记录不同或未知路径, 或 OMP Runtime 正在使用、有活跃任务、正在启动或迁移时, 均阻止删除.\n不会删除工作目录文件."),
 	FormatLine:                                              message("Format: %s\n", "格式: %s\n"),
 	HandoffCanceledWithoutResultInstanceClosedWillResumeOn:  message("Handoff canceled without a result. The instance was closed and will resume on the next request.", "交接已取消且没有结果. 实例已关闭, 将在下次请求时恢复."),
 	HandoffCompleted:                                        message("Handoff completed.", "交接已完成."),
@@ -895,11 +903,13 @@ var Msg = struct {
 	BindingAndSession:                      message("Binding+Session", "Binding+Session"),
 	SavedBindingAndSessionDeleted:          message("Saved binding and native OMP session deleted. Workspace files were preserved.", "已删除保存的绑定及原生 OMP 会话. 工作目录文件已保留."),
 	BindingSessionDeleteFailed:             message("Native session deletion or temporary directory cleanup failed or was not confirmed. The saved binding was retained and may now be Closed; the session may already have been deleted. No automatic retry was made.", "原生会话删除或临时目录清理失败, 或结果未确认. 已保留绑定, 它可能已变为 Closed; 会话可能已经被删除. 未自动重试."),
-	BindingSessionMissingReferencesCleared: message("The native Session file does not exist. Related bindings and pins were cleared. Workspace files were preserved.", "原生 Session 文件不存在. 已清理相关绑定和 Pin, 工作目录文件已保留."),
-	BindingSessionMissingPathConflict:      message("The selected Session file does not exist, but another binding for the same Session ID records a different or unknown file path. No bindings or pins were cleared. Workspace files were preserved.", "选中的 Session 文件不存在, 但同一 Session ID 的其他绑定记录了不同或未知的文件路径. 未清理任何绑定或 Pin, 工作目录文件已保留."),
-	BindingSessionMissingUnconfirmed:       message("The Session file is present again, or its absence could not be verified. No bindings or pins were cleared. No native deletion was attempted.", "Session 文件已重新出现, 或无法确认它仍不存在. 未清理任何绑定或 Pin, 未执行原生删除."),
-	BindingSessionMissingCleanupFailed:     message("The native Session file does not exist, but its related bindings and pins could not be cleared. No native deletion was attempted.", "原生 Session 文件不存在, 但相关绑定和 Pin 清理失败. 未执行原生删除."),
-	BindingSessionIdentityUnavailable:      message("The binding does not identify a deletable native session. Choose Binding to keep local history.", "绑定未提供可删除的原生会话身份. 可选择 Binding, 保留本地历史."),
+	BindingSessionDeletePathConflict:       message("Another binding with the same Session ID records a different or unknown file path. No session was deleted. Binding would remove the selected conversation's binding, previous binding snapshots, and all its Pins, while keeping native session files.", "同一 Session ID 的其他绑定记录了不同或未知的文件路径. 未删除任何 Session. Binding 会移除所选对话的绑定、历次绑定快照和全部 Pin, 保留原生会话文件."),
+	BindingSessionMissingReferencesCleared: message("The native Session file does not exist. Related bindings and history references were cleared. Workspace files were preserved.", "原生 Session 文件不存在. 已清理相关绑定和历史引用, 工作目录文件已保留."),
+	BindingSessionMissingPathConflict:      message("The selected Session file does not exist, but another binding for the same Session ID records a different or unknown file path. No references were cleared. Workspace files were preserved.", "选中的 Session 文件不存在, 但同一 Session ID 的其他绑定记录了不同或未知的文件路径. 未清理任何引用, 工作目录文件已保留."),
+	BindingSessionMissingUnconfirmed:       message("The Session file is present again, or its absence could not be verified. No references were cleared. No native deletion was attempted.", "Session 文件已重新出现, 或无法确认它仍不存在. 未清理任何引用, 未执行原生删除."),
+	BindingSessionMissingCleanupFailed:     message("The native Session file does not exist, but its references could not be cleared. No native deletion was attempted.", "原生 Session 文件不存在, 但相关引用清理失败. 未执行原生删除."),
+	BindingSessionIdentityUnavailable:      message("The binding does not identify a deletable native session. Binding would remove the selected conversation's binding, previous binding snapshots, and all its Pins, while keeping native session files.", "绑定未提供可删除的原生会话身份. Binding 会移除所选对话的绑定、历次绑定快照和全部 Pin, 保留原生会话文件."),
+	BindingSessionFilePath:                 message("Session file: %s", "会话文件: %s"),
 	SavedBindingsPage:                      message("Saved bindings\nPage %d/%d", "已保存的绑定\n第 %d/%d 页"),
 	SavedBindingsOldestFirstPage:           message("Saved bindings (oldest first)\nPage %d/%d", "已保存的绑定 (最早使用优先)\n第 %d/%d 页"),
 	SavedOmpSessions:                       message("Saved omp sessions", "已保存的 omp 会话"),
@@ -915,7 +925,9 @@ var Msg = struct {
 	SendAutoresearchDirectlyUsingCurrentNativeExtensionCommandNot: message("Send /autoresearch directly using the current native extension command, not through a followup or attachment. No command was submitted.", "请直接使用当前原生扩展命令发送 /autoresearch, 不要通过后续消息或附件发送. 未提交命令."),
 	SessionHTMLExportFailed:                                               message("Session HTML export failed.", "会话 HTML 导出失败."),
 	SessionHTMLExportTimedOut:                                             message("Session HTML export timed out.", "会话 HTML 导出超时."),
-	SessionDeletedButFailedClearSavedBindingsPins:                         message("Session deleted, but failed to clear saved bindings and pins.", "会话已删除, 但清理保存的绑定和置顶状态失败."),
+	SessionDeletedButFailedClearReferences:                                message("Session deleted, but failed to clear saved references.", "会话已删除, 但清理保存的引用失败."),
+	SessionDeletedButAliasReferencesUnverified:                            message("Session deleted, but %d saved alias paths could not be verified for cleanup. Their references were kept.", "会话已删除, 但无法确认 %d 个已保存别名路径可安全清理. 已保留这些别名的引用."),
+	SessionDeletionReportedButNotVerified:                                 message("OMP reported deletion, but the result could not be verified. Saved references were kept. Refresh the picker and check the session before trying again.", "OMP 报告已删除, 但无法验证结果. 已保留保存的引用. 再次尝试前请刷新选择器并检查会话."),
 	SessionDeleted:                                                        message("Session deleted.", "会话已删除."),
 	SessionExportFailed:                                                   message("Session export failed.", "会话导出失败."),
 	SessionExportTooLargeSendThroughTelegram:                              message("Session export is too large to send through Telegram.", "会话导出文件过大, 无法通过 Telegram 发送."),

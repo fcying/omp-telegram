@@ -92,7 +92,9 @@ func runResumeListFixture() {
 				}
 			}
 		case "session/list":
-			if marker := os.Getenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_GATE"); marker != "" {
+			marker := os.Getenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_GATE")
+			gateProfile := os.Getenv("OMP_TELEGRAM_FIXTURE_SESSION_LIST_GATE_PROFILE")
+			if marker != "" && (gateProfile == "" || gateProfile == fixtureFlagValue("--profile")) {
 				if err := os.WriteFile(marker, []byte("waiting"), 0600); err != nil {
 					os.Exit(2)
 				}

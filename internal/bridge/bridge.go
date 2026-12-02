@@ -47,6 +47,7 @@ type Bridge struct {
 	argsPresets          [][]string
 	argsFingerprint      string
 	argsIndex            int
+	topicArgsIndices     map[target]int
 	wg                   sync.WaitGroup
 	fatal                chan error
 	mediaSlots           chan struct{}
@@ -2746,7 +2747,7 @@ func (w *worker) start(resume bool, target, expectedCWD string, replace bool) st
 	return w.reportStartFailure(w.startInternal(resume, target, expectedCWD, replace, 0, false, 0))
 }
 
-func (w *worker) startFencedWithArgs(resume bool, target, expectedCWD string, replace bool, generation int64, epoch uint64, args []string) {
+func (w *worker) startFencedWithArgs(resume bool, target, expectedCWD string, replace bool, generation int64, epoch uint64, args argsLaunch) {
 	w.reportStartFailure(w.startInternalWithArgs(resume, target, expectedCWD, replace, generation, true, epoch, &args))
 }
 
@@ -2873,7 +2874,7 @@ func (w *worker) startInternal(resume bool, target, expectedCWD string, replace 
 	return w.startInternalWithArgs(resume, target, expectedCWD, replace, expectedGeneration, fenced, expectedEpoch, nil)
 }
 
-func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, replace bool, expectedGeneration int64, fenced bool, expectedEpoch uint64, argsOverride *[]string) string {
+func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, replace bool, expectedGeneration int64, fenced bool, expectedEpoch uint64, argsOverride *argsLaunch) string {
 	if w.workspaceMove != nil {
 		return w.tr(i18n.Msg.SessionOperationStillLoading)
 	}
@@ -3014,13 +3015,13 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		return w.tr(i18n.Msg.SavedSessionDeletedUsedElsewhereNoOMPProcessStarted)
 	}
 	w.beginRuntimeStart()
-	var launchArgs []string
+	var launch argsLaunch
 	if argsOverride == nil {
-		launchArgs = w.b.selectedArgsSnapshot()
+		launch.index, _, launch.argv = w.b.selectedArgsPresetSnapshot(w.key)
 	} else {
-		launchArgs = *argsOverride
+		launch = *argsOverride
 	}
-	c, e := omp.Start(w.ctx, omp.Config{Binary: w.b.cfg.OMP, CWD: cwd, Resume: session, ResumeModelFallback: true, Args: launchArgs, Environment: w.b.cfg.OMPEnvironment}, w.b.rpcLog)
+	c, e := omp.Start(w.ctx, omp.Config{Binary: w.b.cfg.OMP, CWD: cwd, Resume: session, ResumeModelFallback: true, Args: launch.argv, Environment: w.b.cfg.OMPEnvironment}, w.b.rpcLog)
 	if e != nil {
 		reason := omp.ClassifyError(e)
 		if !errors.Is(w.ctx.Err(), context.Canceled) && reason != "cancelled" {
@@ -3043,7 +3044,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		}
 		return w.startupFailureMessage(reason, resume)
 	}
-	w.runtimeStarted(c, launchArgs)
+	w.runtimeStarted(c, launch.argv)
 	defer w.beginConsumerPhase("runtime", "initialize_runtime").end()
 	w.initMedia()
 	ctx, cancel := context.WithTimeout(w.ctx, 15*time.Second)
@@ -3073,7 +3074,11 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpSelectedDifferentWorkingDirectoryInstanceClosed)
 	}
-	if !w.claimSession(info.File, info.ID) {
+	claimFile := info.File
+	if w.runtimeResuming {
+		claimFile = old.Session
+	}
+	if !w.claimSessionAt(claimFile, info.File, info.ID) {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpSessionUnavailableAlreadyUseAnotherConversation)
 	}
@@ -3110,7 +3115,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	if w.runtimeResuming {
 		binding = old
 	} else {
-		e = w.b.db.CommitStart(binding)
+		e = w.b.commitStartWithArgs(w.key, binding, launch.index)
 	}
 	w.b.sessionMu.Unlock()
 	if e != nil {
@@ -5020,6 +5025,9 @@ func (w *worker) confirm(c confirmation, title string, options []string) {
 	var parts []string
 	if (c.action == "model" || c.action == "args") && len(c.uiPages) > 0 {
 		parts = []string{title}
+	} else if c.action == "binding_delete" {
+		// Leave room for the localized choice on the last confirmation part.
+		parts = telegram.SplitForTelegram(title, telegram.MaxMessageUTF16-256)
 	} else {
 		parts = split(title, 3800)
 	}
@@ -5439,6 +5447,10 @@ func (w *worker) finishNativeSelection(c confirmation, index int) {
 }
 
 func (w *worker) finishMenu(messageID int64, text string) bool {
+	return w.editFinishedMenu(messageID, truncateUTF8(text, 3700))
+}
+
+func (w *worker) editFinishedMenu(messageID int64, text string) bool {
 	defer w.beginConsumerPhase("telegram", "finish_menu").end()
 	if messageID == 0 {
 		return false
@@ -5446,7 +5458,8 @@ func (w *worker) finishMenu(messageID int64, text string) bool {
 	ctx, cancel := context.WithTimeout(w.ctx, 5*time.Second)
 	defer cancel()
 	keyboard := &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{}}
-	if w.b.tg.Edit(ctx, w.key.chat, messageID, truncateUTF8(text, 3700), keyboard) != nil {
+	err := w.b.tg.Edit(ctx, w.key.chat, messageID, text, keyboard)
+	if err != nil {
 		w.queueKeyboardCleanup(messageID)
 		return false
 	}

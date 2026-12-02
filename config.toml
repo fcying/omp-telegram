@@ -66,6 +66,8 @@ binary = "omp"
 args = ["${OMP_TELEGRAM_ARGS}"]
 # Picker labels are visible in Telegram; use non-secret names, one per args preset.
 args_labels = ["Default"]
+# Keep /args global by default. When enabled, topics save their choice and the latest /args is the default for new topics.
+args_per_topic = false
 # Load the bundled migration Extension for /migrate on every OMP startup.
 # OMP rejects --no-tools with either bundled Extension; do not use it in args presets.
 migration_extension = false
