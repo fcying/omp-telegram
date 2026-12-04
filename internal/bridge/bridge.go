@@ -358,6 +358,8 @@ type worker struct {
 	mediaPreparationSeq uint64
 	sendResults         chan sendResult
 	hostRequests        map[string]context.CancelFunc
+	hostBatch           *hostToolBatch
+	hostDeferred        map[string]rpcEvent
 	resumeResults       chan resumeListResult
 	resumeCancel        context.CancelFunc
 	resumeRequest       uint64
@@ -1546,6 +1548,7 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 }
 
 func (w *worker) runtimeStopped() {
+	w.cancelHostRequests()
 	w.cancelAutoSessionName()
 	w.autoSessionNameFence = nil
 	w.cancelDeferredSteers()
@@ -2140,8 +2143,9 @@ func (w *worker) operationFinished(result operationResult) {
 		w.finishMenuOrSay(messageID, message)
 	case "abort":
 		if result.err != nil || result.cancelled {
-			// Stop already revoked Ask input; a rejected abort cannot leave it waiting.
-			if w.ask != nil || uncertainOperationOutcome(result.err, result.cancelled) {
+			// Stop already revoked inputs; a rejected abort cannot leave them waiting.
+			revokedHostRequests, _ := result.meta.(bool)
+			if w.ask != nil || revokedHostRequests || uncertainOperationOutcome(result.err, result.cancelled) {
 				w.releaseRuntimeWithReason(true, "failure")
 				if w.active != 0 {
 					w.finishUncertain(w.tr(i18n.Msg.AbortOutcomeUncertainActiveTaskWillNotReplayedAutomatically))
@@ -2162,13 +2166,14 @@ func (w *worker) operationFinished(result operationResult) {
 			}
 		}
 		pending = pending || w.ask != nil || w.askSending != 0 || len(w.hostRequests) != 0 || w.client.BufferedOutput()
-		if result.err == nil && !result.cancelled && idle && settled && !pending && !w.taskActive() && !w.taskOrSessionBusy() && !w.compacting {
+		revokedHostRequests, _ := result.meta.(bool)
+		if result.err == nil && !result.cancelled && idle && settled && !pending && !revokedHostRequests && !w.taskActive() && !w.taskOrSessionBusy() && !w.compacting {
 			w.completeAbort(false, w.tr(i18n.Msg.NoActiveTaskQueuedPromptsCleared))
 		} else {
 			client := w.client
 			w.startOperation("abort", client, func(ctx context.Context) (json.RawMessage, error) {
 				return client.Call(ctx, "abort", nil)
-			}, 0, result.message)
+			}, 0, result.message, revokedHostRequests)
 		}
 	case "status":
 		w.endControlOperation()
@@ -2498,18 +2503,20 @@ func (w *worker) requestAbort(notice string) {
 		w.say(w.tr(i18n.Msg.AbortRequestFailed))
 		return
 	}
+	revokedHostRequests := len(w.hostRequests) != 0
+	w.cancelPendingHostRequests()
 	w.beginControlOperation(controlAbort)
 	if !w.taskActive() {
 		w.startOperation("abort_state", client, func(ctx context.Context) (json.RawMessage, error) {
 			probeCtx, cancel := context.WithTimeout(ctx, idleProbeTimeout)
 			defer cancel()
 			return client.Call(probeCtx, "get_state", nil)
-		}, 0, notice)
+		}, 0, notice, revokedHostRequests)
 		return
 	}
 	w.startOperation("abort", client, func(ctx context.Context) (json.RawMessage, error) {
 		return client.Call(ctx, "abort", nil)
-	}, 0, notice)
+	}, 0, notice, revokedHostRequests)
 }
 
 func (w *worker) completeAbort(retire bool, notice string) {
@@ -4349,6 +4356,7 @@ func (w *worker) event(raw []byte) {
 		if cancel, ok := w.hostRequests[e.TargetID]; ok {
 			cancel()
 			delete(w.hostRequests, e.TargetID)
+			delete(w.hostDeferred, e.TargetID)
 		}
 	case "tool_execution_start":
 		w.askCancelReceipt = false
@@ -4357,6 +4365,7 @@ func (w *worker) event(raw []byte) {
 	case "tool_execution_update":
 		w.recordProgressToolPayload(e.ToolCallID, e.Type, raw)
 	case "tool_execution_end":
+		w.finishBatchTool(e, raw)
 		w.recordProgressToolPayload(e.ToolCallID, e.Type, raw)
 		w.endProgressTool(e.ToolCallID, e.IsError)
 	case "message_start":
@@ -4413,6 +4422,7 @@ func (w *worker) event(raw []byte) {
 		}
 		var m message
 		if json.Unmarshal(e.Message, &m) == nil {
+			w.recordHostBatch(m)
 			if !w.acceptAssistantMessage(m, true, false) {
 				return
 			}

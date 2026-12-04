@@ -1020,6 +1020,8 @@ Schema 版本 26 增加 `topic_names.explicit`. 显式改名成功时, 与匹配
 
 `telegram_send` 是 essential host tool, 只在活跃 Telegram 请求期间可用. 参数包含 workspace 路径, 可选 `photo`/`document` 类型及 caption, 不包含 Telegram 目标. Bridge 固定发送到当前对话, 默认使用 `document`, 拒绝未知字段/类型, 对未完成 request ID 去重, 最多保留 16 个待处理 host request. 结果按来源 client 和 generation 加 fence.
 
+对于已观察到的 assistant 工具调用批次, worker 使用有序 call ID 而不是工具启动顺序, 让 `telegram_send` 等待同批较早的调用成功完成. 较早调用失败、取消或已观察批次无法安全关联时, 发送失败. 后续调用不会阻挡发送, 以避免依赖环. 等待期间 worker 继续消费 RPC 事件并处理控制; host 取消或 runtime 关闭会清除等待请求. 没有观察到批次的 host 调用保留旧版无关联行为, 因为单个 RPC 帧无法区分缺失的批次元数据.
+
 | 边界 | 强制契约 |
 | --- | --- |
 | 源文件访问 | 绝对或相对路径必须通过 `os.Root` 解析在当前 workspace 内; 拒绝逃逸 symlink, traversal, directory, FIFO 和其他非普通文件. 允许仍位于 workspace 内的 symlink. Nonblocking open 和打开后的 stat 防止文件类型替换. |

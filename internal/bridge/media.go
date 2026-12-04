@@ -113,11 +113,17 @@ func (w *worker) initMedia() {
 	}
 }
 
-func (w *worker) cancelHostRequests() {
+func (w *worker) cancelPendingHostRequests() {
 	for id, cancel := range w.hostRequests {
 		cancel()
 		delete(w.hostRequests, id)
 	}
+	w.hostDeferred = nil
+}
+
+func (w *worker) cancelHostRequests() {
+	w.cancelPendingHostRequests()
+	w.hostBatch = nil
 }
 func (w *worker) queueMedia(in incoming) {
 	w.initMedia()
@@ -746,6 +752,120 @@ func (w *worker) hostResultFailed(client *omp.Client, err error) {
 	w.clearFailedHostOperation()
 	w.releaseRuntimeWithReason(true, "failure")
 }
+
+// The assistant message defines order; execution start order does not.
+type hostToolBatch struct {
+	calls   []hostBatchCall
+	index   map[string]int
+	invalid bool
+}
+
+type hostBatchCall struct {
+	name  string
+	state uint8 // 0 pending, 1 succeeded, 2 failed or malformed
+}
+
+func (w *worker) recordHostBatch(m message) {
+	if m.Role != "assistant" {
+		return
+	}
+	if len(w.hostDeferred) != 0 && w.hostBatch != nil {
+		w.hostBatch.invalid = true
+		w.finishBatchTool(rpcEvent{}, nil)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	batch := &hostToolBatch{index: make(map[string]int)}
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		if m.StopReason == "toolUse" {
+			batch.invalid = true
+			w.hostBatch = batch
+		}
+		return
+	}
+	for _, block := range blocks {
+		if block.Type != "toolCall" {
+			continue
+		}
+		if block.ID == "" || block.Name == "" {
+			batch.invalid = true
+			continue
+		}
+		if _, exists := batch.index[block.ID]; exists {
+			batch.invalid = true
+			continue
+		}
+		batch.index[block.ID] = len(batch.calls)
+		batch.calls = append(batch.calls, hostBatchCall{name: block.Name})
+	}
+	if len(batch.calls) != 0 || batch.invalid || m.StopReason == "toolUse" {
+		if len(batch.calls) == 0 {
+			batch.invalid = true
+		}
+		w.hostBatch = batch
+	}
+}
+
+func (w *worker) batchHostReady(e rpcEvent) (ready, failed bool) {
+	batch := w.hostBatch
+	if batch == nil {
+		return true, false
+	}
+	index, ok := batch.index[e.ToolCallID]
+	if batch.invalid || !ok || e.ToolCallID == "" || batch.calls[index].name != e.ToolName || batch.calls[index].state != 0 {
+		return false, true
+	}
+	pending := false
+	for _, call := range batch.calls[:index] {
+		if call.state == 2 {
+			return false, true
+		}
+		if call.state == 0 {
+			pending = true
+		}
+	}
+	return !pending, false
+}
+
+func (w *worker) finishBatchTool(e rpcEvent, raw []byte) {
+	batch := w.hostBatch
+	if batch == nil {
+		return
+	}
+	index, ok := batch.index[e.ToolCallID]
+	if !ok {
+		batch.invalid = true
+	} else {
+		var fields struct {
+			IsError *bool `json:"isError"`
+		}
+		if json.Unmarshal(raw, &fields) != nil || fields.IsError == nil || e.ToolName != batch.calls[index].name || *fields.IsError || batch.calls[index].state != 0 {
+			batch.calls[index].state = 2
+		} else {
+			batch.calls[index].state = 1
+		}
+	}
+	for id, pending := range w.hostDeferred {
+		ready, failed := w.batchHostReady(pending)
+		if !ready && !failed {
+			continue
+		}
+		delete(w.hostDeferred, id)
+		if cancel, ok := w.hostRequests[id]; ok {
+			cancel()
+			delete(w.hostRequests, id)
+			if failed {
+				w.sendHostResult(w.client, id, "An earlier tool in this assistant message failed or was cancelled.", true)
+			} else {
+				w.hostSend(pending)
+			}
+		}
+	}
+}
+
 func (w *worker) hostSend(event rpcEvent) {
 	client, connected := w.runtimeClient()
 	if !connected {
@@ -759,12 +879,30 @@ func (w *worker) hostSend(event rpcEvent) {
 		w.sendHostResult(client, event.ID, "Attachments can only be sent during an active Telegram request.", true)
 		return
 	}
+	if w.controlOp == controlAbort {
+		w.sendHostResult(client, event.ID, "The current request is being cancelled.", true)
+		return
+	}
 	w.initMedia()
 	if _, exists := w.hostRequests[event.ID]; exists {
 		return
 	}
 	if len(w.hostRequests) >= 16 {
 		w.sendHostResult(client, event.ID, "Too many pending attachment requests.", true)
+		return
+	}
+	ready, failed := w.batchHostReady(event)
+	if failed {
+		w.sendHostResult(client, event.ID, "An earlier tool in this assistant message failed or was cancelled.", true)
+		return
+	}
+	if !ready {
+		_, cancel := context.WithCancel(w.ctx)
+		w.hostRequests[event.ID] = cancel
+		if w.hostDeferred == nil {
+			w.hostDeferred = make(map[string]rpcEvent)
+		}
+		w.hostDeferred[event.ID] = event
 		return
 	}
 	var request struct {
