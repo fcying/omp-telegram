@@ -34,6 +34,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		t.Fatal("explicit OMP binary is not an executable regular file")
 	}
+	t.Run("SameAssistantBatch", func(t *testing.T) { realOMPSameAssistantBatch(t, binary) })
 	root := t.TempDir()
 	for _, name := range []string{"home", "agent", "workspace", "sessions", "data", "tmp"} {
 		requireStoreOK(t, os.MkdirAll(filepath.Join(root, name), 0700))
@@ -62,7 +63,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local smoke model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
 	requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 	nativeConfig := filepath.Join(root, "native.yml")
-	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
+	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
 	args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"),
 		"--no-title", "--no-tools", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-ui"}
 	db, err := store.Open(filepath.Join(root, "data"))

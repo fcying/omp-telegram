@@ -1020,6 +1020,8 @@ Albums are worker-local collections keyed by media group and sender. The first m
 
 `telegram_send` is an essential host tool available only during an active Telegram request. Its arguments contain a workspace path, optional `photo`/`document` kind, and caption, never a Telegram destination. The bridge fixes the destination to the current conversation, defaults to `document`, rejects unknown fields/kinds, deduplicates outstanding request IDs, and bounds pending host requests to 16. Results are fenced by originating client and generation.
 
+For an observed assistant tool-call batch, the worker uses its ordered call IDs, not tool start order, to defer `telegram_send` until earlier calls finish successfully. It fails the send if an earlier call fails, is cancelled, or the observed batch cannot be safely correlated. Later calls never block the send, avoiding dependency cycles. The worker continues consuming RPC events and handling controls while a request waits; host cancellation and runtime teardown discard deferred requests. A host call without an observed batch retains the legacy unassociated behavior because the RPC frame alone cannot identify missing batch metadata.
+
 | Boundary | Enforced contract |
 | --- | --- |
 | Source access | Absolute or relative paths must resolve inside the current workspace through `os.Root`; escaping symlinks, traversal, directories, FIFOs, and other nonregular files are rejected. Symlinks staying inside the workspace may be used. Nonblocking open plus post-open stat protects against file-type substitution. |

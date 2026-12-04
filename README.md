@@ -521,6 +521,8 @@ Send photos or documents with Telegram's attachment button. Add a caption descri
 
 To receive a file, ask OMP directly, for example, "Send me the report as a file." OMP can return regular files from the current working directory. A message saying that an attachment was queued does not mean it has arrived; check the chat for the actual file.
 
+When OMP provides a tool-call batch, an attachment waits for earlier calls in that batch to succeed before its file is snapshotted. If an earlier call fails or is cancelled, the attachment is not queued. This does not turn Ask into an approval policy; an attachment already queued cannot be recalled by Stop.
+
 | Transfer | Limit |
 | --- | --- |
 | Download from Telegram | 20 MB |
