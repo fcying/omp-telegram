@@ -13,6 +13,7 @@
 - [原生命令与 Telegram 菜单](#原生命令与-telegram-菜单)
 - [Progress, status 与最终回复](#progress-status-与最终回复)
 - [中断与保守恢复](#中断与保守恢复)
+- [目标模式](#目标模式)
 - [受管理的 autoresearch](#受管理的-autoresearch)
 - [会话生命周期](#会话生命周期)
 - [会话发现与管理](#会话发现与管理)
@@ -536,6 +537,18 @@ Terminal 错误通过 [`ClassifyError`](../internal/omp/errors.go) 暴露固定 
 每个事件, 包括 unknown/malformed 输入, 以及普通 RPC 活动都会使 idle 证据失效. 结果检查 client/generation/turn/active-inbox/activity-revision 围栏, 已排队事件和缓冲输出优先. 显式 nonterminal `agent_end` 记录 `awaitingContinuation`, 抑制普通 watchdog 恢复, 直到新 `agent_start`, settlement, dispatch 或 teardown; 不为合法静默 native async continuation 虚构普通 root deadline. 托管研究不进入该 watchdog.
 
 Steer fence 是 nonterminal 抑制的例外. Streaming, compaction, tool, retry 和 UI 仍阻止恢复. 明确 idle snapshot 若报告 native async/queued work, 从首次连续 idle-pending 确认开始给予五分钟, 重复确认不持续重置计时. 活动, 非 idle/不合格证据或 pending work 消失会重置. 达到期限后的当前 idle-pending 确认会终止进程, 将 root/未解决 steer 标记 uncertain, 同时保留桥接 followup. 这限制卡住的原生队列, 但也可能中断完全静默且 pending 满五分钟的合法工作.
+
+## 目标模式
+
+OMP 的 goal 模式会让 agent 持续工作, 直到它自己把目标标记为完成. Bridge 以 `/goal <objective>` 暴露该能力, 并负责其周边的任务生命周期.
+
+- **创建绑定在已运行的轮次上.** 目标作为普通 prompt 提交; bridge 在该 prompt 的 `agent_start` 到达时才发送 RPC `goal` 的 `create`, 此时 session 正在 streaming, goal 模式以 steer 方式注入. 若在轮次开始前创建, runtime 会自行调度一个轮次, 而 worker 没有 root task 可以把投递, 进度和恢复归到它上面.
+- **goal 让任务跨轮次继续.** goal 活动时, 终结性的 `agent_end` 记录续跑等待而不是结算; 下一个续跑轮次落在同一 inbox 下, 已确认回复, 进度和 steer 的栅栏保持不变. 结算发生在目标结束之后, 而不是某个轮次结束时.
+- **`goal_updated` 是权威状态.** worker 跟踪 runtime 的 `goal_updated`, 不自行猜测: 目标完成, 丢弃或暂停都会清除等待并只结算一次. runtime 若选择不再续跑, 也不会让对话一直处于忙碌状态.
+- **边界.** `maxGoalTurns` (50) 限制 runtime 不断产出轮次却不结束目标的情况; 达到上限后的终结 `agent_end` 正常结算. `/stop` 清除 bridge 的视图, runtime 在同一次 abort 中暂停 goal.
+- **不存在第二份 context.** bridge 不保存 goal 的副本; 目标与状态来自 runtime 事件和 RPC 结果, goal tool 仍由 OMP 拥有.
+
+用户需要在 OMP 自身设置中为 RPC host 启用续跑 (`goal.continuationModes: [interactive, rpc]`); bridge 不修改 OMP 配置.
 
 ## 受管理的 autoresearch
 

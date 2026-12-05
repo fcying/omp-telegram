@@ -224,6 +224,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/migrate` | 在同一 workspace 中将 handoff 上下文迁入新 session. 先启用 `omp.migration_extension`. |
 | `/review [arguments]` | 作为排队任务运行 OMP 原生 `/review` 命令. |
 | `/autoresearch [goal\|off\|clear]` | 当前 OMP 公布支持时控制原生 autoresearch. 安全边界和停止行为见下文. |
+| `/goal <objective>` | 启动一个由 OMP 持续驱动的任务, 直到目标完成. `/goal status` 查看状态, `/goal off` 丢弃目标. 需要 `goal.continuationModes` 包含 `rpc`. 见[目标模式](#目标模式). |
 | `/lang [en\|zh]` | 查看全局 Bridge 界面语言, 或将所有私聊和 topic 统一切换为英文或中文. |
 | `/help` | 查看帮助和当前 bridge 版本 (与 `-v` 一致). |
 
@@ -287,6 +288,19 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 研究循环由原生 OMP 管理, 参见[原生模式说明](https://github.com/can1357/oh-my-pi/blob/v18.10.3/packages/coding-agent/src/autoresearch/prompt-setup.md). 它可能创建分支, 修改文件, 提交保留的实验, 回滚丢弃的实验并多次调用模型. 请使用合适的 workspace, 并考虑费用和文件变更.
 
 Bridge 不会在不同对话之间锁定或隔离 workspace. 使用同一 workspace 的 OMP session 可能修改相同文件; 请使用不同 workspace, 或避免同时运行会修改文件的任务. 服务重启后不会自动重放研究任务; 决定是否重发不确定的任务前, 检查 `/status` 和 workspace.
+
+### 目标模式
+
+OMP 的 goal 模式会让 agent 持续工作, 直到它自己把目标标记为完成. `/goal <objective>` 将目标作为普通任务提交; 该任务第一轮开始运行后, bridge 才创建 goal, 使 goal 模式注入这一轮而不是另起一轮. goal 活动期间, 一轮结束不会结算任务: OMP 的续跑轮次在同一任务下投递, 进度, steer 和恢复方式与第一轮相同. `/goal status` 显示目标, 状态和自动轮次数. `/goal off` 丢弃目标并让当前轮正常结束; `/stop` 照常中止.
+
+需要在 OMP 自身设置中为 RPC host 启用续跑, 否则 goal 无法生效:
+
+```yaml
+goal:
+  continuationModes: [interactive, rpc]
+```
+
+goal 在 50 个自动轮次后停止. `omp.args` 中的限制仍然生效 (`--max-cost`, `--max-time`). 如果目标在一秒内就完成, 可能在创建 goal 之前结束, 此时它与普通 prompt 相同.
 
 ### 删除已保存的 session
 
