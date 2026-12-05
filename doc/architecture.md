@@ -13,6 +13,7 @@ This is a reference for the current implementation: ownership, state transitions
 - [Native commands and Telegram menus](#native-commands-and-telegram-menus)
 - [Progress, status and final replies](#progress-status-and-final-replies)
 - [Interruption and conservative recovery](#interruption-and-conservative-recovery)
+- [Goal mode](#goal-mode)
 - [Managed autoresearch](#managed-autoresearch)
 - [Session lifecycle](#session-lifecycle)
 - [Session discovery and management](#session-discovery-and-management)
@@ -536,6 +537,32 @@ Ordinary root submission failure/unconfirmed acceptance, unexpected process exit
 Every event, including unknown/malformed input, and ordinary RPC activity invalidates idle evidence. Results carry client/generation/turn/active-inbox/activity-revision fences and yield to queued events and buffered output. Explicit nonterminal `agent_end` records `awaitingContinuation` and suppresses ordinary watchdog recovery until a new `agent_start`, settlement, dispatch or teardown; a legitimately silent native async continuation has no invented ordinary-root deadline. Managed research is excluded from this watchdog.
 
 The steer fence is the exception to nonterminal suppression. Streaming, compaction, tools, retry and UI still prevent recovery. Repeated explicit idle snapshots with reported native async/queued work receive five minutes from the first continuous idle-pending confirmation; they do not continually reset the timer. Activity, non-idle/ineligible evidence or disappearance of pending work resets it. A current idle-pending confirmation at/after the limit terminates the process and marks the root/unresolved steers uncertain while preserving bridge followups. This bounds a stuck native queue but can interrupt legitimate work that stays wholly silent and pending for five minutes.
+
+## Goal mode
+
+OMP's goal mode keeps an agent working until it marks the goal complete. The bridge exposes it as
+`/goal <objective>` and owns the task lifecycle around it.
+
+- **Creation is tied to a running turn.** The objective is submitted as an ordinary prompt; the
+  bridge sends the RPC `goal` `create` when that prompt's `agent_start` arrives, while the session is
+  streaming, so goal mode delivers its context as a steer. Creating before the turn starts would
+  make the runtime schedule a turn of its own, which has no root task for the worker to attribute
+  delivery, progress or recovery to.
+- **A goal extends the task across turns.** With an active goal, a terminal `agent_end` records a
+  continuation wait instead of settling; the next continuation turn arrives under the same inbox, so
+  confirmed replies, progress and steers keep their fence. Settlement happens when the goal ends,
+  not when a turn ends.
+- **`goal_updated` is the authority.** The worker tracks the runtime's `goal_updated` state rather
+  than guessing: a goal that completes, drops or pauses clears the wait and settles the task once.
+  A runtime that chooses not to continue cannot leave the conversation busy.
+- **Bounds.** `maxGoalTurns` (50) stops a goal whose runtime keeps yielding turns without finishing;
+  the terminal `agent_end` after the limit settles normally. `/stop` clears the bridge's view, and
+  the runtime pauses the goal on the same abort.
+- **No second context.** The bridge stores no goal transcript; the objective and state come from the
+  runtime's events and the RPC result, and the goal tool stays owned by OMP.
+
+Users enable continuation for RPC hosts in OMP's own settings
+(`goal.continuationModes: [interactive, rpc]`); the bridge does not change OMP configuration.
 
 ## Managed autoresearch
 

@@ -298,6 +298,7 @@ type worker struct {
 	rootRequestID               string
 	nativeCatalog               nativeCommandCatalog
 	research                    autoresearchState
+	goal                        goalState
 	nativeControl               *nativeControlRequest
 	workspaceMove               *workspaceMoveRequest
 	autoSessionName             *autoSessionNameRequest
@@ -531,6 +532,8 @@ type rpcEvent struct {
 	AssistantMessageEvent struct{ Type, Delta string } `json:"assistantMessageEvent"`
 	Messages              []message                    `json:"messages"`
 	MessageCount          *int                         `json:"messageCount"`
+	Goal                  json.RawMessage              `json:"goal"`
+	State                 json.RawMessage              `json:"state"`
 }
 
 type message struct {
@@ -591,6 +594,7 @@ var botCommands = []struct {
 	{Command: "fast", Description: i18n.Msg.ToggleNativeFastMode},
 	{Command: "move", Description: i18n.Msg.MoveCurrentSessionWorkspace},
 	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle},
+	{Command: "goal", Description: i18n.Msg.GoalCommandDescription},
 	{Command: "handoff", Description: i18n.Msg.RunNativeHandoffHandoffInstructions},
 	{Command: "migrate", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile},
 	{Command: "lang", Description: i18n.Msg.Language.CommandDescription},
@@ -3360,6 +3364,10 @@ func (w *worker) handleSlash(in incoming, text string) {
 		w.enqueueReviewPrompt(in, prompt)
 		return
 	}
+	if cmd == "/goal" {
+		w.handleGoalCommand(in, arg)
+		return
+	}
 	if cmd == "/followup" {
 		if arg == "" {
 			w.say(w.tr(i18n.Msg.UsageFollowupMessage))
@@ -3426,6 +3434,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		}
 		w.say(w.tr(i18n.Msg.InstanceClosedSessionPreserved))
 	case "/stop":
+		w.goal = goalState{}
 		w.stop()
 	case "/queue":
 		if arg != "" {
@@ -4391,6 +4400,8 @@ func (w *worker) event(raw []byte) {
 		w.progress.Retrying = true
 	case "auto_retry_end":
 		w.progress.Retrying = false
+	case "goal_updated":
+		w.goalUpdated(e)
 	case "agent_start":
 		w.askCancelReceipt = false
 		if w.research.root || !w.taskActive() {
@@ -4409,6 +4420,7 @@ func (w *worker) event(raw []byte) {
 		w.activeInputKind = queuedPrompt
 		w.clearAwaitingContinuation()
 		w.busy = true
+		w.startPendingGoal()
 		w.progress.ActiveTools = make(map[string]progressTool)
 		w.lastAssistant = nil
 		w.assistantDelivery.messages = 0
@@ -4450,6 +4462,10 @@ func (w *worker) event(raw []byte) {
 		w.clearAwaitingContinuation()
 		if w.steerFence.active {
 			w.deferSteeredTerminal(e)
+			return
+		}
+		if w.goalDefersTerminal() {
+			w.awaitTaskContinuation()
 			return
 		}
 		w.finishTerminal(e)

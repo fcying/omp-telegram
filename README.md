@@ -224,6 +224,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/migrate` | Move handoff context to a fresh session in the same workspace. Enable `omp.migration_extension` first. |
 | `/review [arguments]` | Run OMP's native `/review` command as a queued task. |
 | `/autoresearch [goal\|off\|clear]` | Control native autoresearch when advertised by OMP. See the safety and stopping behavior below. |
+| `/goal <objective>` | Start a task that OMP keeps driving until its goal is complete. `/goal status` reports it; `/goal off` drops it. Requires `goal.continuationModes` to include `rpc`. See [Goal mode](#goal-mode). |
 | `/lang [en\|zh]` | Show the global Bridge interface language, or switch it to English or Chinese for all chats and topics. |
 | `/help` | Show help and the running bridge version (the same version as `-v`). |
 
@@ -287,6 +288,27 @@ Reduce this project's startup time without changing its public behavior.
 Native OMP owns the research loop; see the [native mode instructions](https://github.com/can1357/oh-my-pi/blob/v18.10.3/packages/coding-agent/src/autoresearch/prompt-setup.md). It may create branches, edit files, commit kept experiments, revert discarded experiments, and make repeated model calls. Use a suitable workspace and account for cost and file changes.
 
 The bridge does not lock or isolate workspaces across conversations. OMP sessions using the same workspace can affect the same files; choose separate workspaces or avoid concurrent file-changing tasks. Research is not automatically replayed after a restart; check `/status` and the workspace before resending uncertain work.
+
+### Goal mode
+
+OMP's goal mode keeps an agent working until it marks the goal complete. `/goal <objective>`
+submits the objective as an ordinary task; once its first turn is running, the bridge creates the
+goal, so goal mode attaches to that turn instead of starting one of its own. While the goal is
+active a finished turn does not settle the task: OMP's continuation turns are delivered under the
+same task, with the same progress, steering and recovery as the first one. `/goal status` reports
+the objective, state and automatic turn count. `/goal off` drops the goal and lets the current turn
+finish normally; `/stop` aborts as usual.
+
+Enable continuation for RPC hosts in OMP's own settings, or the bridge cannot create a useful goal:
+
+```yaml
+goal:
+  continuationModes: [interactive, rpc]
+```
+
+A goal stops after 50 automatic turns. Limits in `omp.args` still apply (`--max-cost`,
+`--max-time`). An objective that completes in well under a second may finish before the goal is
+created; it then behaves like an ordinary prompt.
 
 ### Delete a saved session
 

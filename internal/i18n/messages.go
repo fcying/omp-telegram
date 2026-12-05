@@ -38,6 +38,14 @@ type deliveryMessages struct {
 
 // Msg is the complete typed catalog. Each entry keeps both languages together.
 var Msg = struct {
+	GoalCommandDescription    Message
+	GoalCreateFailed          Message
+	GoalDropped               Message
+	GoalIdleRequired          Message
+	GoalStatus                Message
+	GoalStatusNone            Message
+	GoalTurnLimit             Message
+	GoalUsage                 Message
 	Task                      taskMessages
 	Session                   sessionMessages
 	Queue                     queueMessages
@@ -561,6 +569,15 @@ var Msg = struct {
 	TextInputClosed                                                           Message
 	ActionUnavailable                                                         Message
 }{
+
+	GoalCommandDescription:    message("Keep working until a goal is complete (/goal <objective>)", "持续工作直到目标完成 (/goal <目标>)"),
+	GoalCreateFailed:          message("Goal setup failed: %s. The task continues without automatic continuation.", "目标设置失败: %s. 任务将继续但不会自动续跑."),
+	GoalDropped:               message("Goal dropped. The current turn finishes normally.", "目标已停止. 当前轮次将正常结束."),
+	GoalIdleRequired:          message("Finish the current task before starting a goal.", "请先完成当前任务再开始目标."),
+	GoalStatus:                message("Goal: %s\nStatus: %s\nTurns: %d", "目标: %s\n状态: %s\n轮次: %d"),
+	GoalStatusNone:            message("No goal is active.", "当前没有活动目标."),
+	GoalTurnLimit:             message("Goal stopped after %d automatic turns. Send /goal to continue or /stop to cancel.", "目标在 %d 个自动轮次后停止. 发送 /goal 继续或 /stop 取消."),
+	GoalUsage:                 message("Usage: /goal <objective> starts a task that keeps running until the goal is complete. /goal status, /goal off to stop it.", "用法: /goal <目标> 开始一个持续到目标完成的任务. /goal status 查看, /goal off 停止."),
 	AskCustom:                 message("Custom answer", "自定义答案"),
 	AskConfirm:                message("Confirm selection", "确认选择"),
 	AskBack:                   message("Back to options", "返回选项"),
