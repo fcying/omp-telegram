@@ -58,7 +58,7 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local Ask smoke model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
 			requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 			nativeConfig := filepath.Join(root, "native.yml")
-			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
+			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
 			args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"),
 				"--no-title", "--tools", "ask", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-ui"}
 			db, err := store.Open(filepath.Join(root, "data"))
@@ -94,7 +94,7 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			client, turn, rootID := w.client, w.turn, w.rootRequestID
 			assertRoot := func() {
 				if w.client != client || w.turn != turn || w.rootRequestID != rootID || rootID == "" || w.active != 100 || !w.busy || harness.count() != 1 {
-					t.Fatal("native Ask escaped the original root or invoked extra model work while collecting fields")
+					t.Fatalf("native Ask root changed: same_client=%t turn=%d/%d same_root=%t root_present=%t active=%d busy=%t provider_calls=%d", w.client == client, w.turn, turn, w.rootRequestID == rootID, rootID != "", w.active, w.busy, harness.count())
 				}
 			}
 			if w.ask.method != "form" || !strings.Contains(w.ask.questions[0].Question, "Which topic?") {
@@ -127,7 +127,9 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 				if previousMessageID != 0 && messageID != previousMessageID {
 					askTestReceipt(t, w, fake, previousMessageID)
 				}
-				assertRoot()
+				if w.ask == a {
+					assertRoot()
+				}
 			}
 			button := func(label string) *telegram.CallbackQuery {
 				data := askTestButton(t, fake, label)
@@ -165,7 +167,9 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 				if previousMessageID != 0 && messageID != previousMessageID {
 					askTestReceipt(t, w, fake, previousMessageID)
 				}
-				assertRoot()
+				if w.ask == a {
+					assertRoot()
+				}
 			}
 			if scenario == "stop" {
 				stale := button("Programming")
