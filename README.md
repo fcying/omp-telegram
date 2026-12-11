@@ -42,7 +42,7 @@ Development builds are published as the [Development build](https://github.com/f
 
 ### Build from source
 
-Requires Go 1.27.4 or later (see [go.mod](go.mod)) and [just](https://github.com/casey/just):
+Requires Go 1.27.5 or later (see [go.mod](go.mod)) and [just](https://github.com/casey/just):
 
 ```sh
 git clone https://github.com/fcying/omp-telegram.git
@@ -223,6 +223,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/handoff [instructions]` | Run OMP's native handoff while idle with an empty queue, with a 180-second deadline. |
 | `/migrate` | Move handoff context to a fresh session in the same workspace. Enable `omp.migration_extension` first. |
 | `/review [arguments]` | Run OMP's native `/review` command as a queued task. |
+| `/goal <objective>` | Start an OMP goal. Use `/goal status`, `/goal resume`, or `/goal off` to inspect, resume, or remove it. |
 | `/autoresearch [goal\|off\|clear]` | Control native autoresearch when advertised by OMP. See the safety and stopping behavior below. |
 | `/lang [en\|zh]` | Show the global Bridge interface language, or switch it to English or Chinese for all chats and topics. |
 | `/help` | Show help and the running bridge version (the same version as `-v`). |
@@ -267,6 +268,18 @@ Workspace-specific commands appear after their session connects. Names and descr
 `/lang en` and `/lang zh` set the Bridge interface language globally for all private chats and topics. Any authorized user can change it, and the setting survives restarts. New Bridge messages use the new language; command menus may take longer to update. Existing messages, OMP replies, native dialogs and descriptions, and user content are not translated. Prompts may use any language.
 
 In a group topic, all allowed users share that topic's OMP session and workspace, including its context and command effects. Telegram group membership is not restricted by the bot's user allowlist: other members who can view the topic can also see bot replies and exported files. Use a trusted group topic for sensitive work.
+
+### Goal mode
+
+Use OMP with native goal RPC support and set `goal.enabled: true` and `goal.continuationModes: [rpc]` in your OMP settings. The Bridge does not change these settings. Send `/goal <objective>` directly in an idle conversation with an empty queue and autoresearch off. All native goal rounds reply to that Telegram task.
+
+Goals use the selected OMP preset as-is, including its tools and extensions. No goal-specific preset is required.
+
+- `/goal` or `/goal status` reads the current goal, including while it runs.
+- `/stop` interrupts the running goal, clears the Telegram queue, and withdraws steering that OMP has not acted on. `/goal resume` resumes a paused goal; `/goal off` (or `/goal drop`) removes the currently visible goal while idle. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
+- OMP may stop running without completing the objective. The Bridge reports that distinction and pauses a still-active goal before allowing queued work to run, so an unrelated prompt cannot restart it.
+- If the agent drops the goal, the Bridge keeps the reply and reports that the objective was not completed.
+- If OMP refuses to start a goal because `goal.enabled` is off, plan mode is active, or the session uses `--no-tools`, the Bridge explains why without closing the instance.
 
 ### Autoresearch
 

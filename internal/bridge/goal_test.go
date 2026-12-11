@@ -1,0 +1,867 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"omp-telegram/internal/config"
+	"omp-telegram/internal/omp"
+	"omp-telegram/internal/store"
+	"omp-telegram/internal/telegram"
+)
+
+func TestGoalLostAcknowledgmentDoesNotReplay(t *testing.T) {
+	_, trace := fixtureRPCControlFiles(t, "")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_EXIT", "1")
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 4
+	command("/new " + t.TempDir())
+	client, binding := w.client, w.binding
+	nativeInput(t, w, 100, "/goal verify output", false)
+	w.operationReturned(waitOperation(t, w)) // Idle preflight.
+	if queueState(t, w, 100) != "submitted" {
+		t.Fatal("goal was not durably submitted before execution")
+	}
+	nativeInput(t, w, 101, "/followup independent work", false)
+	result := waitOperation(t, w)
+	if result.kind != "goal_start" || !uncertainOperationOutcome(result.err, result.cancelled) {
+		t.Fatalf("goal result = %s, %v; want missing acknowledgment", result.kind, result.err)
+	}
+	w.operationReturned(result)
+	assertRetiredOperationClient(t, w, client, binding)
+	if queueState(t, w, 100) != "uncertain" || queueState(t, w, 101) != "pending" {
+		t.Fatal("goal failure did not preserve the queued task and settle the submitted goal as uncertain")
+	}
+	w.dispatch()
+	w.operationReturned(waitOperation(t, w))
+	if researchTraceCount(trace, "goal", "create") != 1 || researchTraceCount(trace, "prompt", "independent work") != 1 {
+		t.Fatal("replacement runtime replayed the goal or did not admit queued work")
+	}
+}
+
+func goalFixture(t *testing.T, mode string) (*worker, string) {
+	t.Helper()
+	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL", mode)
+	w, _, trace := nativeWorker(t, "goal")
+	nativeCatalogReady(t, w)
+	return w, trace
+}
+
+func fixtureStartGoal(t *testing.T, w *worker) {
+	t.Helper()
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	nativeUntil(t, w, func() bool {
+		goal := w.steerFence.goal
+		return goal != nil && goal.accepted && goal.started && !w.rpcOperationActive
+	})
+}
+
+func TestGoalStopSettlesOutputAndSteerBeforeAck(t *testing.T) {
+	w, trace := goalFixture(t, "abort-complete")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "queued steer to withdraw", false)
+	nativeUntil(t, w, func() bool { return len(w.steers) == 1 && !w.rpcOperationActive })
+	nativeInput(t, w, 102, "/stop", false)
+	// Deliberately apply the ACK first. The worker must consume the prefix itself.
+	w.operationReturned(waitOperation(t, w))
+	nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+	if queueState(t, w, 100) != "done" || queueState(t, w, 101) != "cancelled" || researchBody(t, w, 100) != "finished before stop" {
+		t.Fatal("Stop lost a confirmed reply or did not settle the withdrawn steer")
+	}
+	if researchTraceCount(trace, "abort_and_restore_queue", "") != 1 || researchTraceCount(trace, "abort", "") != 0 {
+		t.Fatal("Stop used an RPC that can dispatch the retained steer")
+	}
+}
+
+func TestGoalStopCancelsBlockingControl(t *testing.T) {
+	for _, control := range []string{"/goal status", "/status", "/fast"} {
+		t.Run(control, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_FAST_MODE", "hold")
+			w, trace := goalFixture(t, "running")
+			fixtureStartGoal(t, w)
+			waiting, payload := "fast_waiting", control
+			if control != "/fast" {
+				nativeRPC(t, w, "fixture_goal_state_action", map[string]any{"action": "hold"})
+				waiting, payload = "goal_state_waiting", ""
+			}
+			nativeInput(t, w, 101, control, false)
+			waitFixtureRPCTrace(t, trace, waiting, payload)
+			nativeInput(t, w, 102, "/stop", false)
+			nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+			if queueState(t, w, 100) != "cancelled" || researchTraceCount(trace, "abort_and_restore_queue", "") != 1 {
+				t.Fatal("Stop waited behind a read/control ACK or did not abort the goal safely")
+			}
+		})
+	}
+}
+
+func TestGoalStopWhileNamePending(t *testing.T) {
+	for _, mode := range []string{"ack", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME", "1")
+			w, trace := goalFixture(t, "running")
+			fixtureStartGoal(t, w)
+			nativeInput(t, w, 101, "/followup independent work", false)
+			nativeInput(t, w, 102, "/name pending title", false)
+			waitFixtureRPCTrace(t, trace, "goal_name_waiting", "")
+			nativeInput(t, w, 103, "/stop", false)
+			goal := w.steerFence.goal
+			if goal == nil || goal.stopDeadline.IsZero() || w.controlOp != controlAbort || queueState(t, w, 101) != "cancelled" {
+				t.Fatal("Stop did not claim the goal and clear waiting work while naming was pending")
+			}
+			if mode == "timeout" {
+				w.goalStopTimedOut(goal.stopDeadline)
+				if w.client != nil || queueState(t, w, 100) != "uncertain" {
+					t.Fatal("Stop did not retire a runtime still blocked by naming at the deadline")
+				}
+				return
+			}
+			nativeRPC(t, w, "fixture_goal_release_name", nil)
+			w.operationReturned(waitOperation(t, w))
+			if w.controlOp != controlAbort {
+				t.Fatal("A naming ACK released the pending Stop")
+			}
+			nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+			if queueState(t, w, 100) != "cancelled" || researchTraceCount(trace, "abort_and_restore_queue", "") != 1 {
+				t.Fatal("Stop did not abort the goal after naming completed")
+			}
+		})
+	}
+}
+
+func TestGoalRecoveryDoesNotReadmitPendingWork(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	requireStoreOK(t, err)
+	t.Cleanup(func() { requireStoreOK(t, db.Close()) })
+	b := testBridge(t, &Bridge{db: db, bot: telegram.User{Username: "fixture_bot"}})
+	for i, text := range []string{"/goal review output", "/goal@fixture_bot:ReSuMe", "/goal status", "/goal", "/goal off", "/goal@another_bot resume"} {
+		id := int64(i + 1)
+		raw, err := json.Marshal(update(id, 11, text))
+		requireStoreOK(t, err)
+		requireStoreOK(t, db.Accept(id, raw))
+	}
+	requireStoreOK(t, b.cancelPendingPrompts("restore"))
+	for i, want := range []string{"cancelled", "cancelled", "pending", "pending", "pending", "pending"} {
+		var got string
+		requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=?", i+1).Scan(&got))
+		if got != want {
+			t.Errorf("inbox %d = %q, want %q", i+1, got, want)
+		}
+	}
+}
+
+func TestGoalOutputStartsAtNativeActivation(t *testing.T) {
+	w, _ := goalFixture(t, "foreign")
+	nativeRPC(t, w, "fixture_goal_state_action", map[string]any{"action": "old-output"})
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	w.operationReturned(waitOperation(t, w)) // Old events are in the reader, not in the actor.
+	if queueState(t, w, 100) != "submitted" {
+		t.Fatal("settled old turn prevented goal admission")
+	}
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	if queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "goal answer" {
+		t.Fatal("preflight or pre-activation output was attributed to the new goal")
+	}
+}
+
+func TestGoalSessionRoundTripInvalidatesOwner(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	nativeRPC(t, w, "fixture_goal_session_roundtrip", nil)
+	if w.client.CommandCatalog().SessionID != w.sessionID {
+		t.Fatal("fixture did not return to the original session before actor delivery")
+	}
+	nativeUntil(t, w, func() bool { return w.client == nil })
+	if queueState(t, w, 100) != "uncertain" || strings.Contains(nativeOutputs(t, w), "foreign session text") {
+		t.Fatal("goal retained ownership across a native session round trip")
+	}
+}
+
+func TestGoalRejectedAfterMutationRetiresRuntime(t *testing.T) {
+	w, _ := goalFixture(t, "rejected")
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+	if queueState(t, w, 100) != "uncertain" || w.client != nil {
+		t.Fatal("failed goal acknowledgment after mutation reused the runtime")
+	}
+}
+
+func TestGoalAdmissionRejectionKeepsRuntime(t *testing.T) {
+	for _, tc := range []struct{ mode, notice string }{
+		{"disabled", "Enable goal.enabled"},
+		{"plan-mode", "Exit plan mode"},
+		{"no-tools", "unavailable in a --no-tools session"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			w, _ := goalFixture(t, tc.mode)
+			client := w.client
+			nativeInput(t, w, 100, "/goal run this goal", false)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+			if queueState(t, w, 100) != "cancelled" || w.client != client || !strings.Contains(nativeOutputs(t, w), tc.notice) {
+				t.Fatal("Known pre-write rejection did not preserve the runtime or explain the reason")
+			}
+		})
+	}
+}
+
+func TestGoalBudgetLimitedResumeKeepsRuntime(t *testing.T) {
+	w, _ := goalFixture(t, "budget")
+	client := w.client
+	nativeInput(t, w, 100, "/goal resume", false)
+	nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+	if queueState(t, w, 100) != "done" || w.client != client || !strings.Contains(nativeOutputs(t, w), "budget-limited") {
+		t.Fatal("legal budget-limited resume was not reported as confirmed")
+	}
+}
+
+func TestGoalPreflightExcludesRestoredAutoresearch(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL", "running")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_AUTORESEARCH_MODE", "on")
+	w, _, trace := researchWorker(t, "autoresearch")
+	client := w.client
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	nativeInput(t, w, 101, "/autoresearch off", false)
+	nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+	if queueState(t, w, 100) != "cancelled" || queueState(t, w, 101) != "cancelled" || w.client != client ||
+		researchTraceCount(trace, "goal", "create") != 0 || researchTraceCount(trace, "prompt", "/autoresearch off") != 0 {
+		t.Fatal("goal preflight did not prove that research was off, or research control interrupted preflight")
+	}
+}
+
+func TestGoalPreflightPreservesRootlessAsk(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL", "running")
+	w, _, trace := askTestWorker(t)
+	nativeRPC(t, w, "fixture_finish_root", nil)
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	askTestEvent(t, w, map[string]any{"id": "rootless-editor", "method": "editor", "title": "Idle question"})
+	if w.ask == nil || w.taskActive() {
+		t.Fatal("fixture did not open a rootless Ask")
+	}
+	nativeInput(t, w, 101, "/goal run this goal", false)
+	if w.ask == nil || queueState(t, w, 101) != "cancelled" || researchTraceCount(trace, "goal", "create") != 0 {
+		t.Fatal("goal displaced the pending Ask")
+	}
+}
+
+func TestGoalPreflightLeavesUnavailableShortcutRetryable(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	configureFinalActionFixture(w)
+	w.b.cfg.FinalActions[0].Command = "/goal resume"
+	nativeInput(t, w, 100, "make a reply", false)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+	deliverReplies(t, w)
+	messageID, actions := readFinalActionFixture(t, w)
+	for _, id := range []int64{101, 102} {
+		w.handleFinalAction(finalActionIncoming(t, w, id, messageID, actions[0].Token))
+		nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+		if queueState(t, w, id) != "cancelled" {
+			t.Fatalf("click %d did not reach the no-paused-goal check", id)
+		}
+	}
+	nativeInput(t, w, 103, "/goal off", false)
+	nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+	if queueState(t, w, 103) != "cancelled" || researchTraceCount(trace, "goal", "drop") != 0 || !strings.Contains(nativeOutputs(t, w), "No native goal is visible") {
+		t.Fatal("drop reported removal without a visible goal")
+	}
+}
+
+func TestGoalFinalPauseRoutesNewInputToIndependentTask(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	nativeRPC(t, w, "fixture_goal_state_action", map[string]any{"action": "hold-pause"})
+	nativeRPC(t, w, "fixture_finish_root", nil)
+	nativeUntil(t, w, func() bool { return w.steerFence.goal != nil && w.steerFence.goal.pausing })
+	waitFixtureRPCTrace(t, trace, "goal_pause_waiting", "")
+	nativeInput(t, w, 101, "independent after pause", false)
+	if len(w.deferredSteers) != 0 || len(w.queue) != 1 || w.queue[0].id != 101 {
+		t.Fatal("input after final pause entered the goal's steer queue")
+	}
+	nativeRPC(t, w, "fixture_goal_release_pause", nil)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+	if queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "root completed" || researchBody(t, w, 101) != "answer: independent after pause" {
+		t.Fatal("goal and independent input did not settle with separate replies")
+	}
+}
+
+func TestGoalCompletionRacingPause(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{{"pause-completion", "done"}, {"pause-null", "uncertain"}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			w, _ := goalFixture(t, tc.mode)
+			fixtureStartGoal(t, w)
+			client := w.client
+			nativeRPC(t, w, "fixture_finish_root", nil)
+			nativeUntil(t, w, func() bool { return w.steerFence.goal != nil && w.steerFence.goal.pausing })
+			// Apply the ACK ahead of the completion frames already on the wire.
+			w.operationReturned(waitOperation(t, w))
+			nativeUntil(t, w, func() bool { return !w.taskActive() })
+			if queueState(t, w, 100) != tc.want || (w.client == client) != (tc.want == "done") {
+				t.Fatal("A null pause ACK did not require matching native completion evidence")
+			}
+			if tc.want == "done" && researchBody(t, w, 100) != "root completed\n\nextension completed the goal before pause" {
+				t.Fatal("The completing wake did not retain the goal's reply owner")
+			}
+		})
+	}
+}
+
+func TestGoalPauseRechecksAfterBlockedMutationLane(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME", "1")
+	w, trace := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "/name pending title", false)
+	waitFixtureRPCTrace(t, trace, "goal_name_waiting", "")
+	nativeRPC(t, w, "fixture_finish_root", nil)
+	nativeUntil(t, w, func() bool { return w.steerFence.goal.pausing })
+	nativeRPC(t, w, "fixture_goal_begin_completing_wake", nil)
+	nativeRPC(t, w, "fixture_goal_release_name", nil)
+	w.operationReturned(waitOperation(t, w)) // Naming releases the mutation lane.
+	w.operationReturned(waitOperation(t, w)) // Revalidation sees the still-open completing wake.
+	if queueState(t, w, 100) != "submitted" || researchTraceCount(trace, "goal", "pause") != 0 {
+		t.Fatal("The stale idle snapshot paused or finalized the completing native wake")
+	}
+	nativeRPC(t, w, "fixture_goal_end_completing_wake", nil)
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	if queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "root completed\n\ncompleted in the wake" || researchTraceCount(trace, "goal", "pause") != 0 {
+		t.Fatal("The completing wake did not finish normally without a pause")
+	}
+}
+
+func TestGoalFinalStatusYieldsToQueuedNativeWake(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	client := w.client
+	nativeRPC(t, w, "fixture_goal_complete_live_run", nil)
+	if !w.consumeRPCPrefix(client, client.QueuedEventSequence()) || !w.steerFence.terminalSeen {
+		t.Fatal("fixture did not deliver the initial terminal turn")
+	}
+	w.finishReplyWithStatus(false)
+	oldSample := receiveReplyStatus(t, w)
+	nativeRPC(t, w, "fixture_goal_status_wake", nil)
+	// The operation channel wins even though the wake is already queued.
+	w.operationReturned(oldSample)
+	if w.replyStatus.pending != nil || queueState(t, w, 100) != "submitted" {
+		t.Fatal("The stale sample committed the goal before the wake settled")
+	}
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	if w.client != client || queueState(t, w, 100) != "done" ||
+		researchBody(t, w, 100) != "goal completed despite lost receipt\n\nextension wake during final status" {
+		t.Fatal("The wake lost task ownership while the final status was being sampled")
+	}
+}
+
+func TestGoalSettlementWaitsForNativeConfirmation(t *testing.T) {
+	for _, timing := range []string{"before-pause", "during-final-status"} {
+		t.Run(timing, func(t *testing.T) {
+			w, trace := goalFixture(t, "running")
+			fixtureStartGoal(t, w)
+			client := w.client
+			if timing == "before-pause" {
+				nativeRPC(t, w, "fixture_goal_confirm", nil)
+				nativeRPC(t, w, "fixture_finish_root", nil)
+				consumed := w.consumeRPCPrefix(client, client.QueuedEventSequence())
+				if !consumed || !w.steerFence.terminalSeen {
+					t.Fatal("fixture did not deliver the terminal turn")
+				}
+				w.steeredTick(time.Now())
+				if w.steerFence.probeCancel != nil || researchTraceCount(trace, "goal", "pause") != 0 {
+					t.Fatal("The goal proceeded toward pause with a pending confirmation")
+				}
+			} else {
+				nativeRPC(t, w, "fixture_goal_complete_live_run", nil)
+				consumed := w.consumeRPCPrefix(client, client.QueuedEventSequence())
+				if !consumed || !w.steerFence.terminalSeen {
+					t.Fatal("fixture did not deliver the terminal turn")
+				}
+				w.finishReplyWithStatus(false)
+				oldSample := receiveReplyStatus(t, w)
+				nativeRPC(t, w, "fixture_goal_confirm", nil)
+				w.operationReturned(oldSample) // The dialog is already queued on the wire.
+			}
+			if queueState(t, w, 100) != "submitted" || !w.pendingNativeUI() || w.replyStatus.pending != nil {
+				t.Fatal("Goal settlement did not yield to the native confirmation")
+			}
+			var button string
+			for token, confirmation := range w.confirms {
+				if confirmation.uiID == "goal-confirm" {
+					button = token + ":0"
+				}
+			}
+			if button == "" {
+				t.Fatal("The extension's confirmation lost its Telegram button")
+			}
+			askTestCallback(w, w.owner, button)
+			nativeUntil(t, w, func() bool { return !w.taskActive() })
+			if w.client != client || queueState(t, w, 100) != "done" || !strings.Contains(researchBody(t, w, 100), "confirmed extension wake") {
+				t.Fatal("Answering the confirmation did not resume the original goal task")
+			}
+		})
+	}
+}
+
+func TestGoalExitDuringFinalStatusPreservesIndependentQueue(t *testing.T) {
+	for _, mode := range []string{"idle-lane", "busy-lane"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME", "1")
+			w, trace := goalFixture(t, "running")
+			fixtureStartGoal(t, w)
+			client := w.client
+			nativeRPC(t, w, "fixture_goal_complete_live_run", nil)
+			consumed := w.consumeRPCPrefix(client, client.QueuedEventSequence())
+			if !consumed || !w.steerFence.terminalSeen {
+				t.Fatal("fixture did not deliver the terminal turn")
+			}
+			w.finishReplyWithStatus(false)
+			oldSample := receiveReplyStatus(t, w)
+			nativeInput(t, w, 101, "/followup independent after exit", false)
+			if mode == "busy-lane" {
+				nativeInput(t, w, 102, "/name pending title", false)
+				waitFixtureRPCTrace(t, trace, "goal_name_waiting", "")
+			}
+			requireStoreOK(t, client.TerminateNow())
+			w.failed()
+			w.operationReturned(oldSample)
+			if mode == "busy-lane" {
+				w.operationReturned(waitOperation(t, w))
+			}
+			if w.client != nil || queueState(t, w, 100) != "done" || queueState(t, w, 101) != "pending" {
+				t.Fatal("Runtime exit lost the confirmed answer or cancelled the independent queue")
+			}
+			w.dispatch()
+			nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+			if researchBody(t, w, 101) != "answer: independent after exit" {
+				t.Fatal("Preserved work did not run as independent work after reconnecting")
+			}
+		})
+	}
+}
+
+func TestGoalAcceptsSameSessionWakeWithoutContinuationMarker(t *testing.T) {
+	w, _ := goalFixture(t, "extension-wake")
+	client := w.client
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	nativeUntil(t, w, func() bool { return !w.taskActive() && !w.controlInProgress() })
+	if w.client != client || queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "back from native extension wake" {
+		t.Fatal("a same-session extension wake lost its goal owner")
+	}
+}
+
+func TestGoalStopRejectsLaterWireEventsBeforeActorHandlesAck(t *testing.T) {
+	w, _ := goalFixture(t, "abort-complete")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "/stop", false)
+	result := waitOperation(t, w)
+	// Consume beyond the ACK first, deliberately inverting the actor's ordering.
+	if !w.consumeRPCPrefix(w.client, result.events+3) {
+		t.Fatal("fixture did not keep the transport open for the post-ACK turn")
+	}
+	w.operationReturned(result)
+	if queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "finished before stop" {
+		t.Fatal("post-ACK frames changed a confirmed goal result")
+	}
+}
+
+func TestGoalStopPreservesAlreadyObservedError(t *testing.T) {
+	w, _ := goalFixture(t, "abort-error")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "/stop", false)
+	w.operationReturned(waitOperation(t, w))
+	if queueState(t, w, 100) != "uncertain" || !strings.Contains(nativeOutputs(t, w), "finished before stop") {
+		t.Fatal("Stop replaced a confirmed provider failure with cancellation")
+	}
+}
+
+func TestGoalStopRetiresBlockedNativeLane(t *testing.T) {
+	w, trace := goalFixture(t, "hold-abort")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "/stop", false)
+	waitFixtureRPCTrace(t, trace, "abort_and_restore_queue", "")
+	w.goalStopTimedOut(w.steerFence.goal.stopDeadline)
+	if w.client != nil || queueState(t, w, 100) != "uncertain" {
+		t.Fatal("blocked native Stop did not retire its runtime at the deadline")
+	}
+}
+
+func TestGoalConfirmedOffRequiresDroppedEvent(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{{"budget", "done"}, {"drop-no-op", "uncertain"}} {
+		t.Run(tc.mode, func(t *testing.T) {
+			w, _ := goalFixture(t, tc.mode)
+			nativeInput(t, w, 100, "/goal off", false)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			if queueState(t, w, 100) != tc.want || (w.client != nil) != (tc.want == "done") {
+				t.Fatal("drop outcome did not require an event for the expected goal")
+			}
+		})
+	}
+}
+
+func TestGoalNativeDropReportsIncompleteAndKeepsReply(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	client := w.client
+	nativeRPC(t, w, "fixture_goal_drop_live_run", nil)
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	if w.client != client || queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "partial result before dropping the goal" {
+		t.Fatal("Dropping the goal lost its confirmed reply or closed the runtime")
+	}
+	const notice = "OMP stopped running this goal (status: dropped). The goal has not been reported complete."
+	if !strings.Contains(nativeOutputs(t, w), notice) {
+		t.Fatal("Dropping the goal did not report the incomplete objective")
+	}
+}
+
+func TestGoalMissingSteerReceiptDoesNotBlockConfirmedAnswer(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_PENDING_STEER", "hold")
+	w, _ := goalFixture(t, "running")
+	fixtureStartGoal(t, w)
+	nativeInput(t, w, 101, "queued guidance", false)
+	nativeUntil(t, w, func() bool { return len(w.steers) == 1 && !w.rpcOperationActive })
+	nativeRPC(t, w, "fixture_goal_complete_live_run", nil)
+	nativeUntil(t, w, func() bool { return !w.steerFence.receiptDeadline.IsZero() })
+	if queueState(t, w, 101) != "submitted" {
+		t.Fatal("steer settled before its receipt grace expired")
+	}
+	nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+	if queueState(t, w, 101) != "uncertain" || queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "goal completed despite lost receipt" {
+		t.Fatal("a missing steer receipt blocked or invalidated the confirmed goal answer")
+	}
+}
+
+func TestGoalNeverInheritsStaleResearchOwner(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	w.research.enabled = true
+	fixtureStartGoal(t, w)
+	if w.research.root {
+		t.Fatal("goal has two owners because of stale research state")
+	}
+}
+
+func TestGoalPreflightPreservesNativeConfirmation(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	w.owner = 7
+	askTestEvent(t, w, map[string]any{"id": "old-confirm", "method": "confirm", "title": "Keep this confirmation?"})
+	if !w.pendingNativeUI() {
+		t.Fatal("fixture did not open the native confirmation")
+	}
+	nativeInput(t, w, 100, "/goal run this goal", false)
+	if queueState(t, w, 100) != "cancelled" || !w.pendingNativeUI() || researchTraceCount(trace, "goal", "create") != 0 {
+		t.Fatal("goal displaced the pending native confirmation")
+	}
+}
+
+func TestRealOMPGoalCompatibility(t *testing.T) {
+	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
+	if binary == "" {
+		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
+	}
+	binary, err := filepath.Abs(binary)
+	requireStoreOK(t, err)
+	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "stop-resume", "extension-wake", "disabled", "no-tools"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, err := filepath.Abs(t.TempDir())
+			requireStoreOK(t, err)
+			for _, name := range []string{"home", "agent", "workspace", "sessions", "data", "tmp"} {
+				requireStoreOK(t, os.MkdirAll(filepath.Join(root, name), 0700))
+			}
+			t.Setenv("HOME", filepath.Join(root, "home"))
+			t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "agent"))
+			t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
+			t.Setenv("PATH", "/usr/local/bin:/usr/bin:/bin")
+			environment, err := omp.NewEnvironment("allowlist", []string{"HOME", "PI_CODING_AGENT_DIR", "TMPDIR", "PATH"}, nil)
+			requireStoreOK(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			harness := &realOMPProvider{changed: make(chan struct{}, 1), errors: make(chan string, 1)}
+			secondRound := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serveGoalSmoke(w, r, harness, scenario, secondRound, ctx)
+			}))
+			t.Cleanup(server.Close)
+			models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Goal smoke","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096}]}}}`, server.URL+"/v1")
+			requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
+			modes := `["rpc"]`
+			if scenario == "no-continuation" {
+				modes = `[]`
+			}
+			nativeConfig := filepath.Join(root, "native.yml")
+			configText := fmt.Sprintf(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"goal":{"enabled":%t,"continuationModes":%s},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`, scenario != "disabled", modes)
+			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(configText), 0600))
+			workspace := filepath.Join(root, "workspace")
+			args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"), "--no-title", "--no-lsp", "--no-skills", "--no-rules"}
+			switch scenario {
+			case "disabled":
+				args = append(args, "--tools", "write")
+			case "no-tools":
+				args = append(args, "--no-tools")
+			default:
+				args = append(args, "--tools", "goal,write")
+			}
+			if scenario == "extension-wake" {
+				extension := filepath.Join(root, "goal-wake.ts")
+				requireStoreOK(t, os.WriteFile(extension, []byte(`export default function (pi) {
+	let sent = false;
+	pi.on("agent_end", () => {
+		if (sent) return;
+		sent = true;
+		pi.sendMessage({ customType: "bridge-goal-wake", content: "native extension wake", display: false },
+			{ deliverAs: "nextTurn", triggerTurn: true });
+	});
+}
+`), 0600))
+				args = append(args, "-e", extension)
+			} else {
+				args = append(args, "--no-extensions")
+			}
+			db, err := store.Open(filepath.Join(root, "data"))
+			requireStoreOK(t, err)
+			oldTransport := http.DefaultTransport
+			http.DefaultTransport = &fakeHTTP{}
+			w := testWorker(t, &worker{
+				b: testBridge(t, &Bridge{ctx: ctx, cfg: config.Config{
+					OMP: binary, OMPArgs: [][]string{args}, OMPEnvironment: environment,
+					DataDir: filepath.Join(root, "data"), WorkspaceRoot: workspace, QueueCapacity: 4, ProgressMode: "off",
+				}, db: db, tg: newTestTelegram(t), bot: telegram.User{ID: 99}, slots: make(chan struct{}, 1)}),
+				key: target{chat: -10, thread: 11}, ctx: ctx, cancel: cancel, confirms: make(map[string]confirmation),
+			})
+			t.Cleanup(func() {
+				w.teardownWorker(true)
+				w.background.Wait()
+				http.DefaultTransport = oldTransport
+				requireStoreOK(t, db.Close())
+			})
+			input := func(id int64, text string) { nativeInput(t, w, id, text, false) }
+			until := func(ready func() bool) { realOMPUntil(t, w, harness, ready) }
+			done := func(id int64) bool {
+				t.Helper()
+				switch state := queueState(t, w, id); state {
+				case "done":
+					return true
+				case "pending", "submitted":
+					return false
+				default:
+					t.Fatalf("inbox %d settled as %s; runtime connected=%t", id, state, w.client != nil)
+					return false
+				}
+			}
+			input(1, "/new "+workspace)
+			until(func() bool { return w.nativeCatalog.cancel == nil })
+			if w.client == nil {
+				t.Fatalf("isolated native OMP did not start: %s", nativeOutputs(t, w))
+			}
+			input(100, "/goal inspect the sample output")
+			switch scenario {
+			case "disabled", "no-tools":
+				client := w.client
+				until(func() bool { return !w.controlInProgress() && !w.taskActive() })
+				wantNotice := "Enable goal.enabled"
+				if scenario == "no-tools" {
+					wantNotice = "unavailable in a --no-tools session"
+				}
+				state, output := queueState(t, w, 100), nativeOutputs(t, w)
+				if state != "cancelled" || w.client != client || harness.count() != 0 || !strings.Contains(output, wantNotice) {
+					t.Fatalf("refused goal: inbox=%s same_runtime=%t provider_calls=%d replies=%q", state, w.client == client, harness.count(), output)
+				}
+				return
+			case "extension-wake":
+				client := w.client
+				until(func() bool { return done(100) })
+				if w.client != client || harness.count() != 4 || researchBody(t, w, 100) != "initial goal answer\n\nextension goal answer" {
+					t.Fatalf("extension wake lost its goal owner: calls=%d reply=%q", harness.count(), researchBody(t, w, 100))
+				}
+				written, err := os.ReadFile(filepath.Join(workspace, "goal-output.txt"))
+				requireStoreOK(t, err)
+				if string(written) != "written by OMP" {
+					t.Fatalf("goal did not use configured write tool: %q", written)
+				}
+				return
+			case "no-continuation":
+				until(func() bool { return done(100) })
+				if harness.count() != 0 || w.client == nil {
+					t.Fatal("goal with continuation disabled ran a model turn or lost its session")
+				}
+				raw, err := w.client.Call(ctx, "get_state", nil)
+				requireStoreOK(t, err)
+				if _, native, supported := readGoalState(raw); !supported || native == nil || native.Status != "paused" {
+					t.Fatal("goal without a turn was not paused before releasing the queue")
+				}
+			case "continuation":
+				until(func() bool { return harness.count() == 3 })
+				input(101, "/followup independent message")
+				if queueState(t, w, 100) != "submitted" || queueState(t, w, 101) != "pending" {
+					t.Fatal("first goal yield released the root or let a followup overtake it")
+				}
+				close(secondRound)
+				until(func() bool { return done(100) && done(101) })
+				if got := researchBody(t, w, 100); got != "first goal round\n\nsecond goal round" {
+					t.Fatalf("goal root body = %q", got)
+				}
+				if got := researchBody(t, w, 101); got != "independent reply" || harness.count() != 4 {
+					t.Fatalf("queued work = %q, calls = %d", got, harness.count())
+				}
+			case "completed", "dropped":
+				client := w.client
+				until(func() bool { return done(100) })
+				wantBody := "goal finished"
+				if scenario == "dropped" {
+					wantBody = "partial result before dropping the goal"
+				}
+				if w.client != client || harness.count() != 2 || researchBody(t, w, 100) != wantBody {
+					t.Fatal("native goal did not settle on its original runtime and root")
+				}
+				output := nativeOutputs(t, w)
+				if strings.Contains(output, "The goal has not been reported complete.") != (scenario == "dropped") ||
+					scenario == "dropped" && !strings.Contains(output, "status: dropped") {
+					t.Fatalf("wrong goal outcome notice after %s: %q", scenario, output)
+				}
+				raw, err := w.client.Call(ctx, "get_state", nil)
+				requireStoreOK(t, err)
+				if _, native, supported := readGoalState(raw); !supported || native != nil {
+					t.Fatalf("native goal was not cleared after %s", scenario)
+				}
+				return
+			case "stop-resume":
+				until(func() bool { return harness.count() == 1 && w.steerFence.goal != nil && w.steerFence.goal.accepted })
+				input(109, "guidance to withdraw on stop")
+				until(func() bool { return len(w.steers) == 1 && !w.rpcOperationActive })
+				id := w.sessionID
+				input(110, "/stop")
+				until(func() bool { return w.client == nil && !w.controlInProgress() })
+				if queueState(t, w, 100) != "cancelled" || queueState(t, w, 109) != "cancelled" || harness.count() != 1 {
+					t.Fatalf("Stop: goal=%s steer=%s provider_calls=%d", queueState(t, w, 100), queueState(t, w, 109), harness.count())
+				}
+				input(111, "/goal status")
+				until(func() bool { return done(111) })
+				if w.sessionID != id || harness.count() != 1 {
+					t.Fatal("status switched session or resumed the goal")
+				}
+				input(112, "/goal resume")
+				until(func() bool { return done(112) })
+				if got := researchBody(t, w, 112); got != "resumed goal reply" || harness.count() != 2 {
+					t.Fatalf("resumed work = %q, calls = %d", got, harness.count())
+				}
+			}
+			input(120, "/goal off")
+			until(func() bool { return done(120) })
+			raw, err := w.client.Call(ctx, "get_state", nil)
+			requireStoreOK(t, err)
+			if _, native, supported := readGoalState(raw); !supported || native != nil {
+				t.Fatal("goal off did not remove the saved goal")
+			}
+		})
+	}
+}
+
+func serveGoalSmoke(w http.ResponseWriter, r *http.Request, h *realOMPProvider, scenario string, secondRound <-chan struct{}, ctx context.Context) {
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+		_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-5","object":"model"}]}`)
+		return
+	}
+	var req struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+		Stream bool `json:"stream"`
+	}
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&req) != nil || !req.Stream {
+		h.reject(w, "unexpected goal provider request")
+		return
+	}
+	h.mu.Lock()
+	h.calls++
+	stage := h.calls
+	h.mu.Unlock()
+	select {
+	case h.changed <- struct{}{}:
+	default:
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	emit := func(delta map[string]any, finish any) {
+		chunk, _ := json.Marshal(map[string]any{"id": "goal-smoke", "object": "chat.completion.chunk", "model": "gpt-5", "created": 1,
+			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+		w.(http.Flusher).Flush()
+	}
+	emitTool := func(name, arguments string) {
+		emit(map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": fmt.Sprintf("call-goal-%d", stage), "type": "function", "function": map[string]any{"name": name, "arguments": arguments}}}}, nil)
+		emit(map[string]any{}, "tool_calls")
+	}
+	text := ""
+	switch {
+	case scenario == "extension-wake" && stage == 1:
+		text = "initial goal answer"
+	case scenario == "extension-wake" && stage == 2:
+		woke := false
+		for _, msg := range req.Messages {
+			if strings.Contains(realOMPContentText(msg.Content), "native extension wake") {
+				woke = true
+				break
+			}
+		}
+		if !woke {
+			h.reject(w, "next goal turn did not come from the native extension")
+			return
+		}
+		emitTool("write", `{"path":"goal-output.txt","content":"written by OMP"}`)
+	case scenario == "extension-wake" && stage == 3:
+		emitTool("goal", `{"op":"complete"}`)
+	case scenario == "extension-wake" && stage == 4:
+		text = "extension goal answer"
+	case scenario == "stop-resume" && stage == 1:
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
+		return
+	case scenario == "stop-resume" && stage == 2:
+		text = "resumed goal reply"
+	case (scenario == "continuation" || scenario == "completed" || scenario == "dropped") && stage == 1:
+		arguments := `{"op":"get"}`
+		if scenario == "completed" {
+			arguments = `{"op":"complete"}`
+		} else if scenario == "dropped" {
+			arguments = `{"op":"drop"}`
+		}
+		emitTool("goal", arguments)
+	case scenario == "completed" && stage == 2:
+		text = "goal finished"
+	case scenario == "dropped" && stage == 2:
+		text = "partial result before dropping the goal"
+	case scenario == "continuation" && stage == 2:
+		text = "first goal round"
+	case scenario == "continuation" && stage == 3:
+		select {
+		case <-secondRound:
+		case <-r.Context().Done():
+			return
+		case <-ctx.Done():
+			return
+		}
+		text = "second goal round"
+	case scenario == "continuation" && stage == 4:
+		for _, m := range req.Messages {
+			if strings.Contains(realOMPContentText(m.Content), "independent message") {
+				text = "independent reply"
+				break
+			}
+		}
+		if text == "" {
+			h.reject(w, "unfinished goal was restarted instead of admitting the independent message")
+			return
+		}
+	default:
+		h.reject(w, "goal ran an unexpected provider turn")
+		return
+	}
+	if text != "" {
+		emit(map[string]any{"content": text}, nil)
+		emit(map[string]any{}, "stop")
+	}
+	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+}

@@ -196,6 +196,21 @@ func (w *worker) replyStatusFinished(result operationResult) {
 		return
 	}
 	request := sample.request
+	if !request.round && w.steerFence.goal != nil && w.replyStatusMatches(request) && request.client != nil {
+		if w.controlOp == controlAbort || request.client.Stopping() {
+			return
+		}
+		// Operation results can overtake already queued native events. Let a
+		// new turn invalidate the final sample before committing the old turn.
+		consumed := w.consumeRPCPrefix(request.client, request.client.QueuedEventSequence())
+		if !consumed || w.replyStatus.pending != request {
+			return
+		}
+		if w.pendingNativeUI() {
+			w.invalidateGoalSettlementForUI()
+			return
+		}
+	}
 	request.cancel()
 	w.replyStatus.pending = nil
 	if !w.replyStatusMatches(request) {
@@ -273,6 +288,13 @@ func (w *worker) replyStatusEvent(e rpcEvent) bool {
 	}
 	if w.replyStatus.pending == nil {
 		return false
+	}
+	if w.steerFence.goal != nil && !w.replyStatus.pending.round {
+		if e.Type == "agent_start" {
+			w.replyStatus.pending.cancel()
+			w.replyStatus.pending = nil
+		}
+		return e.Type == "agent_end"
 	}
 	switch e.Type {
 	case "agent_end":

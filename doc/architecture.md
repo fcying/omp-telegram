@@ -196,6 +196,12 @@ Terminal metadata takes precedence over cached `message_end` metadata for the cu
 
 Any later correlated `sessionSettled:false` invalidates earlier true evidence regardless of admission order. Only the latest admission's true result can establish settlement directly. Unkeyed `session_settled` requests a bounded `get_state.isSettled` probe, never releases the fence itself. Probe results are fenced by client/generation/root/turn/revision and yield to queued events or buffered RPC output. A new `agent_start` discards a deferred old terminal.
 
+Goal roots reuse the steer settlement fence and run with the selected OMP preset unchanged. Admission checks for pending native UI and confirms autoresearch is off when advertised. The worker consumes the event prefix preceding the idle `get_state` response and rechecks observed session scope at send time. After the matching `goal_updated` activation, the root accepts turns in the observed native session, including extension and background wakes. A drop requires a `dropped` event for the expected goal before its ACK. Unconfirmed mutations retire the runtime and are never replayed. OMP 19.4.11 provides neither atomic session-scoped goal writes nor run ownership metadata; the bridge cannot fence an unannounced native session switch or identify every turn's origin.
+
+Each yield waits for current-session `get_state.isSettled`. Completion closes steer admission; an active goal is paused before independent work is dispatched. The reader publishes the `abort_and_restore_queue` ACK cutoff before delivering any subsequent frame, so the worker never commits later output even if the RPC result is handled after the events. It collects only correlated steer receipts after the cutoff. Stop interrupts pending read waits and retires a blocked native runtime at a bounded deadline.
+
+The bridge checks again before automatically pausing a goal. With OMP 19.4.11, the check and pause are not atomic: a goal that starts completing between them can remain visible as `complete` in `/goal status` instead of being cleared. The bridge does not abort or restart OMP to avoid this race, because either could interrupt a newly started native turn.
+
 ### Resource and privacy boundaries
 
 | Resource | Bound and failure behavior |
@@ -1090,7 +1096,7 @@ Log call sites project approved metadata; the handler is not a general secret sc
 
 ### Verification boundaries
 
-The minimum Go toolchain is Go 1.27.4, declared in [go.mod](../go.mod). CI and `just fmt` select that version from the module file. Use the repository's [justfile](../justfile):
+The minimum Go toolchain is Go 1.27.5, declared in [go.mod](../go.mod). CI and `just fmt` select that version from the module file. Use the repository's [justfile](../justfile):
 
 | Command | Effect |
 | --- | --- |

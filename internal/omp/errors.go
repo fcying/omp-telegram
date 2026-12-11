@@ -2,8 +2,33 @@ package omp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 )
+
+// These exact native goal diagnostics are emitted before admission writes state.
+var (
+	ErrGoalDisabled = errors.New("omp: goal mode disabled")
+	ErrGoalPlanMode = errors.New("omp: goal blocked by plan mode")
+	ErrGoalNoTools  = errors.New("omp: goal blocked by --no-tools")
+)
+
+func goalAdmissionRejection(raw json.RawMessage) error {
+	var reason string
+	if json.Unmarshal(raw, &reason) != nil {
+		return nil
+	}
+	switch reason {
+	case "Goal mode is disabled (goal.enabled).":
+		return ErrGoalDisabled
+	case "Exit plan mode before starting a goal.":
+		return ErrGoalPlanMode
+	case "Goal mode is unavailable in a --no-tools session.":
+		return ErrGoalNoTools
+	default:
+		return nil
+	}
+}
 
 // classifiedError preserves the existing error while exposing safe diagnostic metadata.
 type classifiedError struct {

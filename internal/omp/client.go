@@ -124,14 +124,34 @@ type Config struct {
 	// ResumeModelFallback retries only native saved-model restoration failures.
 	ResumeModelFallback bool
 }
+
+// EventCutoff publishes the number of Events preceding one RPC response.
+// Its zero value is ready to use. A cutoff is for one call and must not be
+// copied after first use.
+type EventCutoff struct {
+	sequence uint64
+	ready    atomic.Bool
+}
+
+// Sequence reports the published count and whether the response was seen.
+// A nil cutoff reports (0, false), as does an unpublished cutoff.
+func (c *EventCutoff) Sequence() (uint64, bool) {
+	if c == nil || !c.ready.Load() {
+		return 0, false
+	}
+	return c.sequence, true
+}
+
 type result struct {
-	data json.RawMessage
-	err  error
+	data   json.RawMessage
+	err    error
+	events uint64
 }
 type request struct {
 	command string
 	result  chan result
 	catalog *commandCatalogQuery
+	cutoff  *EventCutoff
 }
 
 // Client owns a process group. Raw events can contain sensitive content and must not be logged.
@@ -146,6 +166,7 @@ type Client struct {
 	startupUI                 atomic.Pointer[startupUITracker]
 	events                    chan json.RawMessage
 	queuedEvents              chan json.RawMessage
+	queuedEventSequence       atomic.Uint64
 	bytes                     byteBudget
 	consumerMu                sync.Mutex
 	consumerPhase             ConsumerPhaseState
@@ -367,6 +388,9 @@ func (c *Client) startupFailure(ctx context.Context) error {
 func (c *Client) Events() <-chan json.RawMessage { return c.events }
 func (c *Client) Done() <-chan struct{}          { return c.done }
 func (c *Client) ID() uint64                     { return c.id }
+
+// QueuedEventSequence reports the event prefix published by the RPC reader.
+func (c *Client) QueuedEventSequence() uint64 { return c.queuedEventSequence.Load() }
 
 // UsedDefaultModelFallback reports a successful saved-model startup recovery.
 func (c *Client) UsedDefaultModelFallback() bool { return c.usedDefaultModelFallback }
@@ -637,14 +661,34 @@ func (c *Client) Call(ctx context.Context, typeName string, fields map[string]an
 
 // CallWithID registers its correlation ID before writing the RPC request.
 func (c *Client) CallWithID(ctx context.Context, id, typeName string, fields map[string]any) (json.RawMessage, error) {
+	got := c.call(ctx, id, typeName, fields, nil)
+	return got.data, got.err
+}
+
+// CallWithEventBoundary also returns the number of Events preceding the response
+// on the wire. The sole Events consumer can process exactly that prefix before
+// acting on the acknowledgment, even when the forwarder is behind the reader.
+func (c *Client) CallWithEventBoundary(ctx context.Context, typeName string, fields map[string]any) (json.RawMessage, uint64, error) {
+	return c.CallWithEventCutoff(ctx, typeName, fields, nil)
+}
+
+// CallWithEventCutoff is like CallWithEventBoundary, but also publishes the
+// count to cutoff before the result or any subsequent Event becomes visible.
+// cutoff may be nil.
+func (c *Client) CallWithEventCutoff(ctx context.Context, typeName string, fields map[string]any, cutoff *EventCutoff) (json.RawMessage, uint64, error) {
+	got := c.call(ctx, c.ReserveRequestID(), typeName, fields, cutoff)
+	return got.data, got.events, got.err
+}
+
+func (c *Client) call(ctx context.Context, id, typeName string, fields map[string]any, cutoff *EventCutoff) result {
 	if id == "" {
-		return nil, errors.New("omp: empty RPC request ID")
+		return result{err: errors.New("omp: empty RPC request ID")}
 	}
-	r := request{command: typeName, result: make(chan result, 1)}
+	r := request{command: typeName, result: make(chan result, 1), cutoff: cutoff}
 	c.mu.Lock()
 	if _, found := c.pending[id]; found {
 		c.mu.Unlock()
-		return nil, errors.New("omp: duplicate pending RPC request ID")
+		return result{err: errors.New("omp: duplicate pending RPC request ID")}
 	}
 	c.pending[id] = r
 	c.mu.Unlock()
@@ -662,17 +706,17 @@ func (c *Client) CallWithID(ctx context.Context, id, typeName string, fields map
 	frame["type"] = typeName
 	frame["id"] = id
 	if err := c.Send(ctx, frame); err != nil {
-		return nil, err
+		return result{err: err}
 	}
 	select {
 	case got := <-r.result:
-		return got.data, got.err
+		return got
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return result{err: ctx.Err()}
 	case <-c.stop:
-		return nil, c.failure()
+		return result{err: c.failure()}
 	case <-c.done:
-		return nil, c.failure()
+		return result{err: c.failure()}
 	}
 }
 
@@ -848,6 +892,7 @@ func (c *Client) readLoop() {
 	defer c.bytes.setReadAhead(false)
 	decoder := frameDecoder{physical: maxFrame, logical: maxLogical, budget: &c.bytes}
 	ready := false
+	var events uint64
 	var readFailure byteBudgetFailure
 	for {
 		data, err := readLineBudget(reader, decoder.physical, &c.bytes, &readFailure)
@@ -956,6 +1001,10 @@ func (c *Client) readLoop() {
 					c.protocolFailure(errors.New("omp: RPC response command mismatch"))
 					return
 				}
+				if r.cutoff != nil {
+					r.cutoff.sequence = events
+					r.cutoff.ready.Store(true)
+				}
 				if r.catalog != nil {
 					err := c.receiveCommandCatalogResponse(r.catalog, env)
 					if errors.Is(err, errProtocol) {
@@ -972,7 +1021,7 @@ func (c *Client) readLoop() {
 					c.receiveCommandCatalogSession(env.Data)
 				}
 				c.receiveUsageResponse(env)
-				response := result{data: env.Data}
+				response := result{data: env.Data, events: events}
 				if !*env.Success {
 					var rejection error
 					if env.Command == "set_ask_dialog" {
@@ -980,6 +1029,8 @@ func (c *Client) readLoop() {
 						if json.Unmarshal(env.Error, &reason) == nil && reason == "Unknown command: set_ask_dialog" {
 							rejection = errAskDialogUnsupported
 						}
+					} else if env.Command == "goal" {
+						rejection = goalAdmissionRejection(env.Error)
 					}
 					if rejection == nil {
 						rejection = errors.New("omp: RPC command rejected")
@@ -1023,6 +1074,8 @@ func (c *Client) readLoop() {
 		}
 		select {
 		case c.queuedEvents <- json.RawMessage(frame):
+			events++
+			c.queuedEventSequence.Store(events)
 			// The receiver, not this buffered send, releases byte credit.
 			c.logLifecycle(env, "event_queued")
 		default:

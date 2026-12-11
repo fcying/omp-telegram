@@ -190,6 +190,21 @@ var Msg = struct {
 	Closed                                                                    Message
 	CommandsUnknownUnsupportedSourceNotSupportedBridgeNoCommand               Message
 	CompactContextWhileIdle                                                   Message
+	GoalCommand                                                               Message
+	GoalIdleRequired                                                          Message
+	GoalUnavailable                                                           Message
+	GoalRejected                                                              Message
+	GoalDisabled                                                              Message
+	GoalPlanMode                                                              Message
+	GoalNoTools                                                               Message
+	GoalScopeChanged                                                          Message
+	GoalOutcomeUncertain                                                      Message
+	GoalNone                                                                  Message
+	GoalStatus                                                                Message
+	GoalDropped                                                               Message
+	GoalNotPaused                                                             Message
+	GoalNoRun                                                                 Message
+	GoalStoppedContinuing                                                     Message
 	CompactingContext                                                         Message
 	Compacting                                                                Message
 	CompactionCompletedContext                                                Message
@@ -746,6 +761,21 @@ var Msg = struct {
 	Closed:                       message("Closed", "已关闭"),
 	CommandsUnknownUnsupportedSourceNotSupportedBridgeNoCommand: message("Commands with an unknown or unsupported source are not supported by the bridge. No command was submitted.", "桥接器不支持来源未知或不受支持的命令. 未提交命令."),
 	CompactContextWhileIdle:    message("Compact context while idle", "空闲时压缩上下文"),
+	GoalCommand:                message("Start or manage an OMP goal", "启动或管理 OMP 目标"),
+	GoalIdleRequired:           message("Start, resume, or remove a goal only in an idle session with an empty queue and autoresearch off. Use /stop to interrupt a running goal.", "仅在会话空闲、队列为空且 autoresearch 关闭时启动、恢复或移除目标. 要中断运行中的目标, 请用 /stop."),
+	GoalUnavailable:            message("Could not read native goal state. Check that OMP supports the goal RPC and retry.", "无法读取原生目标状态. 请确认 OMP 支持 goal RPC 后重试."),
+	GoalRejected:               message("OMP refused the goal command. Check goal.enabled, plan mode, tool settings, and /goal status.", "OMP 拒绝了目标命令. 请检查 goal.enabled、计划模式、工具设置和 /goal status."),
+	GoalDisabled:               message("OMP did not start the goal. Enable goal.enabled in OMP settings.", "OMP 未启动目标. 请在 OMP 设置中开启 goal.enabled."),
+	GoalPlanMode:               message("OMP did not start the goal. Exit plan mode and retry.", "OMP 未启动目标. 请退出计划模式后重试."),
+	GoalNoTools:                message("OMP did not start the goal. Goal mode is unavailable in a --no-tools session.", "OMP 未启动目标. --no-tools 会话不支持目标模式."),
+	GoalScopeChanged:           message("The native session changed before the goal command was sent. No goal command was submitted.", "发送目标命令前原生会话已切换. 未提交目标命令."),
+	GoalOutcomeUncertain:       message("Goal outcome is uncertain. The OMP instance was closed; the command will not be replayed. Use /goal status to inspect the saved state.", "目标执行结果不确定. 已关闭 OMP 实例, 不会重放命令. 用 /goal status 检查已保存状态."),
+	GoalNone:                   message("No native goal is visible in this OMP session.", "当前 OMP 会话没有可见的原生目标."),
+	GoalStatus:                 message("OMP goal (%s):\n%s", "OMP 目标 (%s):\n%s"),
+	GoalDropped:                message("OMP goal removed.", "已移除 OMP 目标."),
+	GoalNotPaused:              message("There is no paused goal to resume. Check /goal status.", "没有可恢复的已暂停目标. 请检查 /goal status."),
+	GoalNoRun:                  message("OMP accepted the goal command but did not start a turn. Check that goal.continuationModes includes rpc, and use /goal status to inspect the goal.", "OMP 接受了目标命令但未启动新一轮. 请检查 goal.continuationModes 是否包含 rpc, 并用 /goal status 查看目标."),
+	GoalStoppedContinuing:      message("OMP stopped running this goal (status: %s). The goal has not been reported complete.", "OMP 已停止继续运行此目标 (状态: %s). 目标未报告完成."),
 	CompactingContext:          message("Compacting context...", "正在压缩上下文..."),
 	Compacting:                 message("Compacting...", "正在压缩..."),
 	CompactionCompletedContext: message("Compaction completed.\nContext: %s", "压缩已完成.\n上下文: %s"),

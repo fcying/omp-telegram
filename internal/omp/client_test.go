@@ -119,6 +119,9 @@ func TestMain(m *testing.M) {
 				encoded, _ = json.Marshal(deferredResponse)
 				fmt.Println(string(encoded))
 				deferredResponse = nil
+			case "event_cutoff":
+				fmt.Printf("{\"type\":\"response\",\"command\":\"event_cutoff\",\"id\":%q,\"success\":true}\n", command["id"])
+				fmt.Println(`{"type":"agent_start"}`)
 			case "shutdown_probe":
 				fmt.Printf("{\"type\":\"response\",\"command\":\"shutdown_probe\",\"id\":%q,\"success\":true}\n", command["id"])
 				release, _ := command["release"].(string)
@@ -678,6 +681,60 @@ func TestCallWithIDCorrelatesOutOfOrderResponsesAndRejectsPendingCollision(t *te
 	client.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("requests left pending after responses: %d", remaining)
+	}
+}
+
+func TestEventCutoffVisibleBeforePostResponseEventIsHandled(t *testing.T) {
+	client := fixtureClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var cutoff EventCutoff
+	if seq, ok := cutoff.Sequence(); seq != 0 || ok {
+		t.Fatalf("unpublished cutoff = (%d, %t), want (0, false)", seq, ok)
+	}
+	// Send through the transport but leave the RPC result unread, so the event
+	// consumer cannot rely on the RPC caller running to publish the cutoff.
+	id := client.ReserveRequestID()
+	r := request{command: "event_cutoff", result: make(chan result, 1), cutoff: &cutoff}
+	client.mu.Lock()
+	client.pending[id] = r
+	client.mu.Unlock()
+	if err := client.Send(ctx, map[string]any{"type": r.command, "id": id}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-client.Events():
+		if string(event) != `{"type":"agent_start"}` {
+			t.Fatalf("unexpected post-response event: %s", event)
+		}
+		if seq, ok := cutoff.Sequence(); seq != 0 || !ok {
+			t.Fatalf("cutoff at first post-response event = (%d, %t), want (0, true)", seq, ok)
+		}
+	case <-ctx.Done():
+		t.Fatal("post-response event did not arrive")
+	}
+	select {
+	case got := <-r.result:
+		if got.events != 0 || got.err != nil {
+			t.Fatalf("response boundary = %d, error = %v, want 0 and nil", got.events, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("RPC result did not arrive")
+	}
+
+	// The next response must include the earlier event even if it rejects the
+	// command. It must not change the cutoff of the first request.
+	var nextCutoff EventCutoff
+	_, boundary, err := client.CallWithEventCutoff(ctx, "rejected", nil, &nextCutoff)
+	if boundary != 1 || ClassifyError(err) != "rejected" {
+		t.Fatalf("rejected response boundary = %d, error = %v, want 1 and rejection", boundary, err)
+	}
+	if seq, ok := nextCutoff.Sequence(); seq != boundary || !ok {
+		t.Fatalf("rejected response cutoff = (%d, %t), want (%d, true)", seq, ok, boundary)
+	}
+	if seq, ok := cutoff.Sequence(); seq != 0 || !ok {
+		t.Fatalf("original cutoff changed to (%d, %t)", seq, ok)
 	}
 }
 

@@ -57,6 +57,15 @@ func (w *worker) researchModeFailure() {
 
 // pendingIndex is -1 for new input; the result reports an in-place queue conversion.
 func (w *worker) routeResearchInput(in incoming, text string, client *omp.Client, pendingIndex int) bool {
+	if w.goalBlocksResearch() {
+		if pendingIndex >= 0 {
+			w.cancelQueuedTask(in.id)
+		} else {
+			w.mark(in.id, store.InboxCancelled)
+		}
+		w.say(w.tr(i18n.Msg.GoalIdleRequired))
+		return false
+	}
 	args, _ := autoresearchArguments(text, w.b.bot.Username)
 	if args == "off" {
 		if pendingIndex >= 0 {
@@ -305,11 +314,20 @@ func (w *worker) retireResearch(notice string) {
 	w.clearSteerFence()
 }
 
+func (w *worker) goalBlocksResearch() bool {
+	return w.steerFence.goal != nil || w.goalCommand != nil && w.goalCommand.op != "get"
+}
+
 // routeResearchOff handles explicit off directly only when the connected catalog is settled.
 func (w *worker) routeResearchOff(in incoming, text string) bool {
 	args, command := autoresearchArguments(text, w.b.bot.Username)
 	if !command || args != "off" {
 		return false
+	}
+	if w.goalBlocksResearch() {
+		w.mark(in.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalIdleRequired))
+		return true
 	}
 	if client, connected := w.runtimeClient(); connected && client.CommandCatalog().State == omp.CatalogUnknown {
 		return false

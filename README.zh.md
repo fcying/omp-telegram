@@ -42,7 +42,7 @@ arm64 使用 `omp-telegram-linux-arm64.txz`. 压缩包包含二进制和 LICENSE
 
 ### 从源码构建
 
-需要 Go 1.27.4 或更新版本 (见 [go.mod](go.mod)) 及 [just](https://github.com/casey/just):
+需要 Go 1.27.5 或更新版本 (见 [go.mod](go.mod)) 及 [just](https://github.com/casey/just):
 
 ```sh
 git clone https://github.com/fcying/omp-telegram.git
@@ -223,6 +223,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/handoff [补充要求]` | 空闲且队列为空时运行 OMP 原生 handoff, deadline 为 180 秒. |
 | `/migrate` | 在同一 workspace 中将 handoff 上下文迁入新 session. 先启用 `omp.migration_extension`. |
 | `/review [arguments]` | 作为排队任务运行 OMP 原生 `/review` 命令. |
+| `/goal <目标>` | 启动 OMP 原生目标. 用 `/goal status`、`/goal resume` 或 `/goal off` 查看、恢复或移除目标. |
 | `/autoresearch [goal\|off\|clear]` | 当前 OMP 公布支持时控制原生 autoresearch. 安全边界和停止行为见下文. |
 | `/lang [en\|zh]` | 查看全局 Bridge 界面语言, 或将所有私聊和 topic 统一切换为英文或中文. |
 | `/help` | 查看帮助和当前 bridge 版本 (与 `-v` 一致). |
@@ -267,6 +268,18 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 `/lang en` 和 `/lang zh` 为所有私聊及 topic 统一设置 Bridge 界面语言. 任意已授权用户都能修改, 设置跨重启保留. 新 Bridge 消息使用新语言, 命令菜单可能稍后更新. 不翻译已有消息, OMP 回复, 原生交互及简介或用户内容. 可以用任意语言提问.
 
 在群组 topic 中, 所有获准使用 bot 的用户共享该 topic 的 OMP session 和 workspace, 包括上下文及命令效果. bot 的用户白名单不限制 Telegram 群成员查看消息: 能查看该 topic 的其他成员也能看到 bot 回复和导出文件. 敏感任务只应在可信的群组 topic 中运行.
+
+### 目标模式
+
+需要支持原生 goal RPC 的 OMP. 在 OMP 设置中配置 `goal.enabled: true` 和 `goal.continuationModes: [rpc]`, Bridge 不会替你修改. 在对话空闲、队列为空且 autoresearch 关闭时直接发送 `/goal <目标>`. OMP 的各轮回复都归属于同一个 Telegram 任务.
+
+目标直接使用当前 OMP 预设的工具和扩展, 不需要单独的 goal 预设.
+
+- `/goal` 或 `/goal status` 查看当前目标, 运行期间也可使用.
+- `/stop` 中断目标, 清空 Telegram 队列, 并撤回 OMP 尚未执行的引导输入. `/goal resume` 恢复已暂停的目标; `/goal off` (或 `/goal drop`) 在空闲时移除当前可见的目标. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
+- OMP 可能在目标未达成时停止续跑. Bridge 会说明状态, 并先暂停仍为 active 的目标再放行队列, 避免无关提示重新触发目标.
+- 如果 Agent 移除当前目标, Bridge 会保留回复, 并提示目标未完成.
+- 如果 `goal.enabled` 未开启、当前处于计划模式或会话使用 `--no-tools`, Bridge 会说明 OMP 拒绝启动目标的原因, 不会关闭实例.
 
 ### Autoresearch
 
