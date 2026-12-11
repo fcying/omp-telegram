@@ -429,7 +429,7 @@ func (w *worker) resolveSlashInputs() {
 			w.say(w.tr(i18n.Msg.ActionUnavailable))
 			continue
 		}
-		if w.controlOp != controlAbort && w.taskActive() && w.activeInputKind != queuedNativeCommand {
+		if w.canSteer() {
 			in := incoming{id: q.id, msg: q.reply}
 			text := q.text
 			w.queue = append(w.queue[:i], w.queue[i+1:]...)

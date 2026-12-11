@@ -196,6 +196,12 @@ Terminal metadata 优先于当前 agent run 的 `message_end` metadata 缓存. �
 
 任何较晚收到的关联 `sessionSettled:false` 都会使先前 true 证据失效, 不受 admission 顺序影响. 只有最新 admission 的 true 结果能直接建立 settlement. 无请求键的 `session_settled` 只触发有超时限制的 `get_state.isSettled` 探测, 本身不释放围栏. 探测结果检查 client/generation/root/turn/revision, 并让已排队事件或缓冲 RPC 输出先处理. 新 `agent_start` 会丢弃延迟的旧 terminal.
 
+Goal root 复用 steer 结算围栏, 不改变当前 OMP 预设. 接纳前检查待答原生 UI, 并在 autoresearch 可用时确认其关闭. Worker 消费空闲 `get_state` 响应之前的事件, 在发送写入时再校验已观测到的会话范围. `goal_updated` 激活事件匹配后, 当前原生会话的各轮输出归属该任务, 包括扩展和后台唤醒的轮次. 移除目标必须在 ACK 前看到预期目标的 `dropped` 事件. 未确认的写入会退役 runtime 且不会重放. OMP 19.4.11 不支持按会话原子校验目标写入, 也不提供轮次归属元数据; Bridge 无法隔离未上报的原生会话切换或区分每轮的来源.
+
+每轮 yield 后仍须等待同一会话的 `get_state.isSettled`. 目标完成后停止接纳 steer; 仍为 active 的目标先暂停, 再派发独立任务. Reader 先公布 `abort_and_restore_queue` ACK 在线序中的位置, 再投递其后的帧; 即使 worker 先处理后续事件, 也不会提交其正文, 只接收关联 steer 结果. Stop 会中断待处理的只读等待, 并在原生通道阻塞超过期限时退役 runtime.
+
+Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停不是原子操作: 如果目标恰好在两者之间开始完成, `/goal status` 仍可能显示本应清除的 `complete` 目标. Bridge 不通过中断或重启 OMP 来规避这个竞态, 因为两者都可能打断刚启动的原生轮次.
+
 ### 资源与隐私边界
 
 | 资源 | 上限及失败行为 |
@@ -1090,7 +1096,7 @@ Actor handler 与高风险同步 store/Telegram helper 仅在 span 至少耗时�
 
 ### 验证边界
 
-最低 Go 工具链为 Go 1.27.4, 由 [go.mod](../go.mod) 指定. CI 和 `just fmt` 从该模块文件选择版本. 使用仓库 [justfile](../justfile):
+最低 Go 工具链为 Go 1.27.5, 由 [go.mod](../go.mod) 指定. CI 和 `just fmt` 从该模块文件选择版本. 使用仓库 [justfile](../justfile):
 
 | 命令 | 效果 |
 | --- | --- |

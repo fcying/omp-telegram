@@ -572,6 +572,25 @@ func TestMain(m *testing.M) {
 		var heldNativeDiscovery map[string]any
 		var heldNativeLocalID string
 		fastMode := os.Getenv("OMP_TELEGRAM_FIXTURE_FAST_MODE")
+		goalMode := os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL")
+		var fixtureGoal map[string]any
+		var goalSteerID any
+		var heldGoalPause map[string]any
+		var heldSessionName map[string]any
+		goalStateAction := ""
+		if goalMode == "budget" || goalMode == "drop-no-op" {
+			fixtureGoal = map[string]any{"id": "fixture-goal", "status": "paused", "objective": "budgeted task"}
+		}
+		goalUpdate := func(status string) {
+			fixtureGoal["status"] = status
+			emit(map[string]any{"type": "goal_updated", "goal": fixtureGoal})
+		}
+		goalRound := func(text string) {
+			msg := map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": text}}}
+			emit(map[string]any{"type": "agent_start"})
+			emit(map[string]any{"type": "message_end", "message": msg})
+			emit(map[string]any{"type": "agent_end", "isTerminal": true, "messages": []any{msg}})
+		}
 		var heldFastAck map[string]any
 		autoNameStateMode, autoNameMode, autoNameBarrierMode := "", "", ""
 		var heldAutoNameAck map[string]any
@@ -986,6 +1005,9 @@ func TestMain(m *testing.M) {
 				uiValue, _ = cmd["value"].(string)
 				uiResponses = append(uiResponses, cmd)
 				recordFixtureRPCTrace("extension_ui_response", string(scan.Bytes()))
+				if cmd["id"] == "goal-confirm" && cmd["confirmed"] == true {
+					goalRound("confirmed extension wake")
+				}
 				continue
 			case "host_tool_result":
 				text := "attachment accepted"
@@ -995,7 +1017,136 @@ func TestMain(m *testing.M) {
 				streaming.Store(false)
 				emit(map[string]any{"type": "agent_end", "messages": []any{map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}}}})
 				continue
+			case "fixture_goal_state_action":
+				goalStateAction, _ = cmd["action"].(string)
+			case "fixture_goal_release_name":
+				emit(heldSessionName)
+				heldSessionName = nil
+			case "fixture_goal_status_wake":
+				emit(map[string]any{"type": "session_info_update", "sessionId": sessionID})
+				goalRound("extension wake during final status")
+			case "fixture_goal_confirm":
+				emit(map[string]any{"type": "extension_ui_request", "id": "goal-confirm", "method": "confirm", "title": "Continue the goal?"})
+			case "fixture_goal_begin_completing_wake":
+				streaming.Store(true)
+				emit(map[string]any{"type": "agent_start"})
+				goalUpdate("complete")
+			case "fixture_goal_end_completing_wake":
+				streaming.Store(false)
+				msg := map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": "completed in the wake"}}}
+				emit(map[string]any{"type": "message_end", "message": msg})
+				emit(map[string]any{"type": "agent_end", "isTerminal": true, "messages": []any{msg}})
+				fixtureGoal = nil
+			case "fixture_goal_release_pause":
+				emit(heldGoalPause)
+				heldGoalPause = nil
+			case "fixture_goal_session_roundtrip":
+				emit(map[string]any{"type": "session_info_update", "sessionId": "session-b"})
+				goalRound("foreign session text")
+				emit(map[string]any{"type": "session_info_update", "sessionId": sessionID})
+			case "fixture_goal_complete_live_run", "fixture_goal_drop_live_run":
+				streaming.Store(false)
+				text := "goal completed despite lost receipt"
+				if typ == "fixture_goal_drop_live_run" {
+					goalUpdate("dropped")
+					fixtureGoal = nil
+					text = "partial result before dropping the goal"
+				} else {
+					goalUpdate("complete")
+				}
+				msg := map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": text}}}
+				emit(map[string]any{"type": "message_end", "message": msg})
+				emit(map[string]any{"type": "agent_end", "isTerminal": true, "messages": []any{msg}})
+			case "goal":
+				if os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL_EXIT") == "1" {
+					op, _ := cmd["op"].(string)
+					recordFixtureRPCTrace("goal", op)
+					os.Exit(2)
+				}
+				if goalMode != "" {
+					op, _ := cmd["op"].(string)
+					recordFixtureRPCTrace("goal", op)
+					switch op {
+					case "create":
+						if goalMode == "disabled" || goalMode == "plan-mode" || goalMode == "no-tools" {
+							resp["success"] = false
+							switch goalMode {
+							case "disabled":
+								resp["error"] = "Goal mode is disabled (goal.enabled)."
+							case "plan-mode":
+								resp["error"] = "Exit plan mode before starting a goal."
+							case "no-tools":
+								resp["error"] = "Goal mode is unavailable in a --no-tools session."
+							}
+							break
+						}
+						if goalMode == "foreign" {
+							goalRound("turn before activation")
+						}
+						fixtureGoal = map[string]any{"id": "fixture-goal", "objective": cmd["objective"]}
+						goalUpdate("active")
+						if goalMode == "rejected" {
+							resp["success"], resp["error"] = false, "Goal mode is disabled (goal.enabled)."
+							break
+						}
+						resp["data"] = map[string]any{"goal": fixtureGoal}
+						if goalMode == "extension-wake" {
+							emit(resp)
+							goalRound("back from native extension wake")
+							goalUpdate("complete")
+							continue
+						}
+						if goalMode == "foreign" {
+							emit(resp)
+							goalRound("goal answer")
+							goalUpdate("complete")
+							continue
+						}
+						streaming.Store(true)
+						emit(map[string]any{"type": "agent_start"})
+					case "resume":
+						goalUpdate("budget-limited")
+						resp["data"] = map[string]any{"goal": fixtureGoal}
+					case "pause":
+						if goalMode == "pause-completion" || goalMode == "pause-null" {
+							if goalMode == "pause-completion" {
+								goalRound("extension completed the goal before pause")
+								goalUpdate("complete")
+							}
+							fixtureGoal = nil
+							resp["data"] = map[string]any{"goal": nil}
+							break
+						}
+						goalUpdate("paused")
+						resp["data"] = map[string]any{"goal": fixtureGoal}
+						if goalStateAction == "hold-pause" {
+							goalStateAction = ""
+							heldGoalPause = resp
+							recordFixtureRPCTrace("goal_pause_waiting", "")
+							continue
+						}
+					case "drop":
+						if goalMode != "drop-no-op" && fixtureGoal != nil {
+							goalUpdate("dropped")
+						}
+						fixtureGoal = nil
+						resp["data"] = map[string]any{"goal": nil}
+					}
+					break
+				}
+				resp["success"], resp["error"] = false, "goal unsupported"
+				emit(resp)
+				continue
 			case "get_state":
+				switch goalStateAction {
+				case "hold":
+					goalStateAction = ""
+					recordFixtureRPCTrace("goal_state_waiting", "")
+					continue
+				case "old-output":
+					goalStateAction = ""
+					goalRound("turn before preflight")
+				}
 				if os.Getenv("OMP_TELEGRAM_FIXTURE_INIT_OVERFLOW") == "1" {
 					for range 256 {
 						emit(map[string]any{"type": "message_update", "text": "PRIVATE_CONSUMER_RPC_PAYLOAD"})
@@ -1037,6 +1188,16 @@ func TestMain(m *testing.M) {
 				resp["data"].(map[string]any)["isSettled"] = !streaming.Load()
 				resp["data"].(map[string]any)["hasPendingAsyncWork"] = false
 				resp["data"].(map[string]any)["queuedMessageCount"] = 0
+				if os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL_EXIT") == "1" {
+					resp["data"].(map[string]any)["goal"] = nil
+				}
+				if goalMode != "" {
+					var state any
+					if fixtureGoal != nil {
+						state = map[string]any{"goal": fixtureGoal}
+					}
+					resp["data"].(map[string]any)["goal"] = state
+				}
 				if autoresearchFixture {
 					resp["data"].(map[string]any)["hasPendingAsyncWork"] = researchPending
 					if researchStateIncomplete {
@@ -1060,6 +1221,11 @@ func TestMain(m *testing.M) {
 					resp["success"] = false
 				} else {
 					sessionName = strings.TrimSpace(name)
+				}
+				if os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME") == "1" {
+					heldSessionName = resp
+					recordFixtureRPCTrace("goal_name_waiting", "")
+					continue
 				}
 			case "handoff":
 				if streaming.Load() {
@@ -1121,6 +1287,33 @@ func TestMain(m *testing.M) {
 						recordFixtureRPCOrder(typ)
 						continue
 					}
+				}
+			case "abort_and_restore_queue":
+				recordFixtureRPCTrace(typ, "")
+				if goalMode == "hold-abort" {
+					continue
+				}
+				streaming.Store(false)
+				if goalMode == "abort-complete" || goalMode == "abort-error" {
+					goalUpdate("complete")
+					msg := map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": "finished before stop"}}}
+					if goalMode == "abort-error" {
+						msg["stopReason"], msg["errorMessage"] = "error", "provider unavailable"
+					}
+					emit(map[string]any{"type": "message_end", "message": msg})
+					emit(map[string]any{"type": "agent_end", "isTerminal": true, "messages": []any{msg}})
+				} else {
+					goalUpdate("paused")
+					emit(map[string]any{"type": "agent_end", "messages": []any{map[string]any{"role": "assistant", "stopReason": "aborted"}}})
+				}
+				if goalSteerID != nil {
+					emit(map[string]any{"type": "prompt_result", "id": goalSteerID, "status": "aborted", "agentInvoked": true})
+				}
+				resp["data"] = map[string]any{"steering": []any{}, "followUp": []any{}}
+				if goalMode == "abort-complete" {
+					emit(resp)
+					goalRound("unowned tail after Stop")
+					continue
 				}
 			case "abort":
 				recordFixtureRPCOrder("abort")
@@ -1397,6 +1590,11 @@ func TestMain(m *testing.M) {
 						}
 					}
 					resp["data"] = map[string]any{"agentInvoked": true}
+					if goalMode == "abort-complete" {
+						goalSteerID = cmd["id"]
+						emit(resp)
+						continue
+					}
 					if mode := os.Getenv("OMP_TELEGRAM_FIXTURE_PENDING_STEER"); mode != "" {
 						if mode != "hold" {
 							emit(map[string]any{"type": "agent_end", "isTerminal": false})

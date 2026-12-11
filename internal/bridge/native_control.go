@@ -158,6 +158,11 @@ func (w *worker) nativeControlFinished(result operationResult) {
 }
 
 func (w *worker) stopNativeControl(notice string) {
+	if w.steerFence.goal != nil {
+		w.cancelNativeControl()
+		w.requestAbort(notice)
+		return
+	}
 	// Preserve autonomous and steered owners' existing shutdown boundaries.
 	if w.research.control != nil || w.research.root || w.research.enabled || w.research.disablePending {
 		w.handleResearchStop()

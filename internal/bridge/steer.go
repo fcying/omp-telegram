@@ -3,13 +3,17 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 )
+
+const goalSteerReceiptGrace = time.Second
 
 type steerRequest struct {
 	inboxID, rootID, generation int64
@@ -19,6 +23,7 @@ type steerRequest struct {
 type deferredSteer struct {
 	input   incoming
 	prompt  string
+	text    string
 	owner   steerRequest
 	epoch   uint64
 	session string
@@ -26,28 +31,45 @@ type deferredSteer struct {
 
 type steerFence struct {
 	active, settled, terminalSeen bool
+	goal                          *goalRoot
 	revision, admission           uint64
 	terminal                      terminalResult
 	notice                        string
 	probeCancel                   context.CancelFunc
 	probeResults                  chan steerProbeResult
 	nextProbe                     time.Time
+	receiptDeadline               time.Time
 }
 
 type steerProbeResult struct {
-	client             *omp.Client
-	generation, rootID int64
-	turn, revision     uint64
-	settled            bool
-	err                error
+	client                  *omp.Client
+	generation, rootID      int64
+	turn, revision          uint64
+	settled                 bool
+	goalSession, goalStatus string
+	goalSupported           bool
+	goalCompleted           bool
+	err                     error
 }
 
 func (w *worker) pendingInputFull() bool {
 	return len(w.queue)+len(w.steers)+len(w.deferredSteers) >= w.b.cfg.QueueCapacity
 }
 
+func (w *worker) canSteer() bool {
+	goal := w.steerFence.goal
+	return w.controlOp != controlAbort && w.taskActive() && w.activeInputKind != queuedNativeCommand &&
+		w.runtime == runtimeConnected && w.client != nil &&
+		(goal == nil || goal.started && !w.steerFence.goalSteeringClosed())
+}
+
+func (f *steerFence) goalSteeringClosed() bool {
+	return f.goal != nil && (f.goal.completedAt != 0 || f.goal.runEnded || f.goal.pausing || f.goal.steeringClosed || !f.receiptDeadline.IsZero())
+}
+
 func (w *worker) routePrompt(in incoming, text string) {
-	if w.controlOp != controlAbort && w.taskActive() && w.activeInputKind != queuedNativeCommand && w.runtime == runtimeConnected && w.client != nil {
+	w.requeueClosedGoalSteers()
+	if w.canSteer() {
 		w.steer(in, text)
 		return
 	}
@@ -74,7 +96,7 @@ func (w *worker) steer(in incoming, text string) {
 	if w.steeringBlocked() || len(w.deferredSteers) != 0 {
 		catalog := client.CommandCatalog()
 		w.deferredSteers = append(w.deferredSteers, deferredSteer{
-			input: in, prompt: prompt, epoch: catalog.Epoch, session: w.sessionID,
+			input: in, prompt: prompt, text: text, epoch: catalog.Epoch, session: w.sessionID,
 			owner: steerRequest{rootID: w.active, generation: w.binding.Generation, turn: w.turn, clientID: client.ID()},
 		})
 		return
@@ -96,6 +118,10 @@ func (w *worker) submitSteer(in incoming, prompt string) {
 	w.steerFence.revision++
 	w.steerFence.admission++
 	w.cancelSteerProbe()
+	w.steerFence.receiptDeadline = time.Time{}
+	if w.steerFence.goal != nil {
+		w.steerFence.nextProbe = time.Time{}
+	}
 	if w.steers == nil {
 		w.steers = make(map[string]steerRequest)
 	}
@@ -127,7 +153,36 @@ func (w *worker) askBlocksSteering() bool {
 	return false
 }
 
+func (w *worker) requeueClosedGoalSteers() {
+	if len(w.deferredSteers) == 0 || !w.steerFence.goalSteeringClosed() {
+		return
+	}
+	for _, request := range w.deferredSteers {
+		if !w.currentSteer(request.owner) {
+			w.mark(request.input.id, store.InboxCancelled)
+			continue
+		}
+		in := request.input
+		// The inbox ID orders admission across both queues, including explicit
+		// follow-ups queued while this text was waiting to steer. It is still
+		// pending, so do not check capacity again or format the reply twice.
+		at := len(w.queue)
+		for i, q := range w.queue {
+			if q.id > in.id {
+				at = i
+				break
+			}
+		}
+		w.queue = slices.Insert(w.queue, at, queued{
+			id: in.id, user: in.msg.From.ID, replyTo: in.msg.MessageID,
+			text: request.prompt, displayText: request.text,
+		})
+	}
+	w.deferredSteers = nil
+}
+
 func (w *worker) cancelDeferredSteers() {
+	w.requeueClosedGoalSteers()
 	for _, request := range w.deferredSteers {
 		w.mark(request.input.id, store.InboxCancelled)
 	}
@@ -135,6 +190,7 @@ func (w *worker) cancelDeferredSteers() {
 }
 
 func (w *worker) dispatchDeferredSteers() {
+	w.requeueClosedGoalSteers()
 	for len(w.deferredSteers) != 0 {
 		request := w.deferredSteers[0]
 		ownerCurrent := w.currentSteer(request.owner)
@@ -182,6 +238,9 @@ func (w *worker) finishSteer(id string, state store.InboxState) bool {
 		return false
 	}
 	delete(w.steers, id)
+	if len(w.steers) == 0 && !w.steerFence.receiptDeadline.IsZero() {
+		w.steerFence.nextProbe = time.Time{}
+	}
 	w.log.LogAttrs(context.Background(), slog.LevelInfo, "steer completed", slog.String("event", "steer_complete"), slog.String("result", string(state)), slog.Int64("inbox_id", r.inboxID), slog.Int64("root_inbox_id", r.rootID), slog.Int64("generation", r.generation), slog.Uint64("turn", r.turn), slog.Uint64("client_id", r.clientID))
 	return true
 }
@@ -216,6 +275,12 @@ func (w *worker) steerOperationFinished(result operationResult) {
 			w.probeSteeredQuiescence()
 			w.maybeFinishSteeredRoot()
 		}
+		return
+	}
+	if w.steerFence.goal != nil {
+		// Acknowledging a steer does not resolve its ticket, but it does let
+		// a settlement probe safely run after the steer has reached native.
+		w.maybeFinishSteeredRoot()
 	}
 }
 
@@ -239,8 +304,8 @@ func (w *worker) steerResult(e rpcEvent) bool {
 	if !w.finishSteer(e.ID, state) {
 		return true
 	}
-	// A later false is current session evidence, regardless of admission order.
-	if r.admission == w.steerFence.admission || e.SessionSettled != nil && !*e.SessionSettled {
+	// Goal roots need a fresh native goal snapshot, even if the steer yielded settled.
+	if w.steerFence.goal == nil && (r.admission == w.steerFence.admission || e.SessionSettled != nil && !*e.SessionSettled) {
 		w.steerFence.settled = e.SessionSettled != nil && *e.SessionSettled
 	}
 	if state == store.InboxFailed {
@@ -261,10 +326,21 @@ func (w *worker) newSteeredRun() {
 	w.steerFence.settled = false
 	w.steerFence.terminalSeen = false
 	w.steerFence.notice = ""
+	if w.steerFence.goal != nil {
+		w.steerFence.nextProbe = time.Time{}
+		w.steerFence.receiptDeadline = time.Time{}
+	}
 	w.cancelSteerProbe()
 }
 
 func (w *worker) deferSteeredTerminal(e rpcEvent) {
+	if w.steerFence.goal != nil {
+		w.steerFence.revision++
+		w.steerFence.settled = false
+		w.steerFence.nextProbe = time.Time{}
+		w.steerFence.receiptDeadline = time.Time{}
+		w.cancelSteerProbe()
+	}
 	w.steerFence.terminalSeen = true
 	w.steerFence.terminal = w.terminalState(e)
 	w.steerFence.notice = ""
@@ -279,12 +355,44 @@ func (w *worker) maybeFinishSteeredRoot() {
 		return
 	}
 	fence := &w.steerFence
-	if !fence.active || len(w.steers) != 0 || !fence.terminalSeen {
+	w.requeueClosedGoalSteers()
+	if goal := fence.goal; goal != nil && (!goal.accepted || w.controlOp == controlAbort || w.replyStatus.pending != nil || w.pendingNativeUI()) {
 		return
 	}
-	if !fence.settled {
+	if !fence.active || !fence.terminalSeen {
+		return
+	}
+	if !fence.settled || len(w.steers) != 0 {
 		w.probeSteeredQuiescence()
 		return
+	}
+	if goal := fence.goal; goal != nil {
+		if goal.pausing {
+			return
+		}
+		if goal.status == "active" {
+			w.pauseQuiescentGoal(goal)
+			return
+		}
+		goal.steeringClosed = true
+		w.requeueClosedGoalSteers()
+		if !goal.started {
+			w.finishLocalCommandSubmission()
+			if goal.status == "budget-limited" {
+				w.say(w.tr(i18n.Msg.GoalStoppedContinuing, goal.status))
+			} else {
+				w.say(w.tr(i18n.Msg.GoalNoRun))
+			}
+			return
+		}
+		status := goal.status
+		if goal.dropped {
+			// Native clears the goal snapshot after publishing its drop event.
+			status = "dropped"
+		}
+		if fence.terminal == terminalDone && status != "" && status != "complete" {
+			w.say(w.tr(i18n.Msg.GoalStoppedContinuing, menuText(status, 40)))
+		}
 	}
 	switch fence.terminal {
 	case terminalDone:
@@ -316,22 +424,41 @@ func (w *worker) clearSteerFence() {
 }
 
 func (w *worker) probeSteeredQuiescence() {
+	w.probeSteeredQuiescenceAt(time.Now())
+}
+
+func (w *worker) steeredProbeReady(now time.Time) bool {
 	if w.research.root {
+		return false
+	}
+	fence := &w.steerFence
+	if goal := fence.goal; goal != nil && (!goal.accepted || goal.pausing || w.controlOp == controlAbort || w.pendingNativeUI()) {
+		return false
+	}
+	if !fence.active || w.client == nil || fence.settled || fence.probeCancel != nil || !fence.terminalSeen || w.replyStatus.pending != nil {
+		return false
+	}
+	if len(w.steers) != 0 && (fence.goal == nil || w.rpcOperationActive || len(w.rpcOperations) != 0 || now.Before(fence.receiptDeadline)) {
+		return false
+	}
+	return !now.Before(fence.nextProbe)
+}
+
+func (w *worker) probeSteeredQuiescenceAt(now time.Time) {
+	if !w.steeredProbeReady(now) {
 		return
 	}
 	fence := &w.steerFence
-	if !fence.active || w.client == nil || fence.settled || fence.probeCancel != nil || len(w.steers) != 0 || !fence.terminalSeen {
-		return
-	}
-	if time.Now().Before(fence.nextProbe) {
-		return
-	}
 	if fence.probeResults == nil {
 		fence.probeResults = make(chan steerProbeResult, 1)
 	}
 	ctx, cancel := context.WithTimeout(w.ctx, idleProbeTimeout)
 	fence.probeCancel = cancel
 	result := steerProbeResult{client: w.client, generation: w.binding.Generation, rootID: w.active, turn: w.turn, revision: fence.revision}
+	goalProbe := fence.goal != nil
+	if goalProbe {
+		result.goalCompleted = fence.goal.completedAt != 0
+	}
 	results := fence.probeResults
 	w.background.Add(1)
 	go func() {
@@ -340,10 +467,20 @@ func (w *worker) probeSteeredQuiescence() {
 		raw, err := result.client.Call(ctx, "get_state", nil)
 		result.err = err
 		if err == nil {
-			var state struct {
-				Settled *bool `json:"isSettled"`
+			if goalProbe {
+				idle, settled, pending := rpcIdleState(raw)
+				result.settled = idle && settled && !pending
+				session, goal, supported := readGoalState(raw)
+				result.goalSession, result.goalSupported = session, supported
+				if goal != nil {
+					result.goalStatus = goal.Status
+				}
+			} else {
+				var state struct {
+					Settled *bool `json:"isSettled"`
+				}
+				result.settled = json.Unmarshal(raw, &state) == nil && state.Settled != nil && *state.Settled
 			}
-			result.settled = json.Unmarshal(raw, &state) == nil && state.Settled != nil && *state.Settled
 		}
 		select {
 		case results <- result:
@@ -374,6 +511,43 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 		return
 	}
 	w.cancelSteerProbe()
+	now := time.Now()
+	if goal := fence.goal; goal != nil {
+		if w.controlOp == controlAbort || w.pendingNativeUI() || (goal.completedAt != 0) != result.goalCompleted {
+			return
+		}
+		if !w.goalSessionCurrent(goal.session, goal.epoch) || result.err == nil && (!result.goalSupported || result.goalSession != goal.session) {
+			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+			return
+		}
+		// A timed-out read can mean native is still busy. It cannot start
+		// or satisfy the ticket receipt grace period.
+		if errors.Is(result.err, context.DeadlineExceeded) {
+			fence.receiptDeadline = time.Time{}
+			fence.nextProbe = now.Add(stuckTaskQuietPeriod)
+			return
+		}
+		if result.err != nil {
+			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+			return
+		}
+		goal.status = result.goalStatus
+		if !result.settled {
+			fence.receiptDeadline = time.Time{}
+		} else if len(w.steers) != 0 {
+			if !fence.goalSteerReceiptsExpired(now) {
+				w.requeueClosedGoalSteers()
+				return
+			}
+			// Retire the source of any late tickets before dispatching another
+			// root. Native idle and a completed goal can still confirm the
+			// answer independently of the missing guidance receipts.
+			keepAnswer := goal.started && (goal.completedAt != 0 || goal.status == "complete") &&
+				fence.terminal == terminalDone && w.hasAssistantBody()
+			w.retireSteeredRuntime(w.tr(i18n.Msg.SteeringOutcomeUncertainWillNotReplayedAutomatically), keepAnswer)
+			return
+		}
+	}
 	if result.err != nil {
 		w.retireTaskRuntime(w.tr(i18n.Msg.SteeringStateCouldNotConfirmedTaskOutcomeUncertainWill))
 		return
@@ -382,8 +556,17 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 		fence.settled = true
 		w.maybeFinishSteeredRoot()
 	} else {
-		fence.nextProbe = time.Now().Add(stuckTaskQuietPeriod)
+		fence.nextProbe = now.Add(stuckTaskQuietPeriod)
 	}
+}
+
+// Advance the grace period only on a fresh, valid native idle snapshot. The
+// next probe cannot start before the deadline while receipts are outstanding.
+func (f *steerFence) goalSteerReceiptsExpired(now time.Time) bool {
+	if f.receiptDeadline.IsZero() {
+		f.receiptDeadline = now.Add(goalSteerReceiptGrace)
+	}
+	return !now.Before(f.receiptDeadline)
 }
 
 func (w *worker) settleOutstandingSteers() bool {
@@ -404,6 +587,10 @@ func (w *worker) stopSteeredRoot() {
 }
 
 func (w *worker) retireTaskRuntime(notice string) {
+	w.retireSteeredRuntime(notice, false)
+}
+
+func (w *worker) retireSteeredRuntime(notice string, keepGoalAnswer bool) {
 	if w.research.root {
 		w.retireResearch(notice)
 		return
@@ -415,6 +602,11 @@ func (w *worker) retireTaskRuntime(notice string) {
 		return
 	}
 	if w.taskActive() {
+		if keepGoalAnswer {
+			w.finishReplyWithStatus(false)
+			w.say(notice)
+			return
+		}
 		if !w.finishUncertain(notice) {
 			return
 		}
@@ -427,14 +619,10 @@ func (w *worker) retireTaskRuntime(notice string) {
 }
 
 func (w *worker) steeredTick(now time.Time) {
-	fence := &w.steerFence
-	if !fence.active || w.client == nil || fence.settled || fence.probeCancel != nil {
+	// A goal can yield before native is idle and the receipt grace can
+	// elapse without another event. Retry by probe deadline, not activity.
+	if w.steerFence.goal == nil && (w.lastActivity.IsZero() || now.Sub(w.lastActivity) < stuckTaskQuietPeriod) {
 		return
 	}
-	if !fence.terminalSeen || len(w.steers) != 0 {
-		return
-	}
-	if !w.lastActivity.IsZero() && now.Sub(w.lastActivity) >= stuckTaskQuietPeriod {
-		w.probeSteeredQuiescence()
-	}
+	w.probeSteeredQuiescenceAt(now)
 }

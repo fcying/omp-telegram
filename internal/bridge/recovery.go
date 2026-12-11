@@ -249,9 +249,13 @@ func deferredPrompt(message *telegram.Message, botUsername string) bool {
 	if !strings.HasPrefix(text, "/") {
 		return true
 	}
-	command, _, foreign := parseSlashInvocation(text, botUsername)
+	command, tail, foreign := parseSlashInvocation(text, botUsername)
 	if foreign {
 		return false
+	}
+	if command == "/goal" {
+		op := goalOperation(slashCommandArguments(tail))
+		return op == "create" || op == "resume"
 	}
 	return command == "/review" || command == "/followup" || !knownBridgeCommand(command)
 }

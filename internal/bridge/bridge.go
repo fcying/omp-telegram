@@ -294,6 +294,7 @@ type worker struct {
 	steers                      map[string]steerRequest
 	deferredSteers              []deferredSteer
 	steerFence                  steerFence
+	goalCommand                 *goalCommand
 	activeAttachmentDir         string
 	rootRequestID               string
 	nativeCatalog               nativeCommandCatalog
@@ -328,6 +329,9 @@ type worker struct {
 	rpcOperationActive     bool
 	rpcOperationClientID   uint64
 	rpcExitPendingClientID uint64
+	rpcEventsConsumed      uint64
+	rpcLastAgentStart      uint64
+	statusCancel           context.CancelFunc
 	modelMenuID            int64
 	topicRenameResults     chan topicRenameResult
 	topicRenamePending     bool
@@ -461,6 +465,7 @@ type operationResult struct {
 	active      int64
 	turn        uint64
 	clientID    uint64
+	events      uint64
 	kind        string
 	data        json.RawMessage
 	message     string
@@ -484,6 +489,7 @@ type rpcOperation struct {
 	clientID    uint64
 	kind        string
 	call        func(context.Context) (json.RawMessage, error)
+	orderedCall func(context.Context) (json.RawMessage, uint64, error)
 	message     string
 	meta        any
 }
@@ -506,6 +512,7 @@ type rpcEvent struct {
 	ID                    string                       `json:"id"`
 	Status                string                       `json:"status"`
 	SessionSettled        *bool                        `json:"sessionSettled"`
+	Goal                  *nativeGoal                  `json:"goal"`
 	Method                string                       `json:"method"`
 	TargetID              string                       `json:"targetId"`
 	Arguments             json.RawMessage              `json:"arguments"`
@@ -589,6 +596,7 @@ var botCommands = []struct {
 	{Command: "model", Description: i18n.Msg.ChooseCycleRoleModelProviderModel},
 	{Command: "thinking", Description: i18n.Msg.ChooseThinkingLevelSession},
 	{Command: "fast", Description: i18n.Msg.ToggleNativeFastMode},
+	{Command: "goal", Description: i18n.Msg.GoalCommand},
 	{Command: "move", Description: i18n.Msg.MoveCurrentSessionWorkspace},
 	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle},
 	{Command: "handoff", Description: i18n.Msg.RunNativeHandoffHandoffInstructions},
@@ -1384,6 +1392,9 @@ func (w *worker) beginTask(q queued) {
 }
 
 func (w *worker) clearTask() {
+	if w.steerFence.goal != nil {
+		w.clearSteerFence()
+	}
 	w.cancelDeferredSteers()
 	w.endAsk(true)
 	w.cancelProgressNative()
@@ -1404,7 +1415,7 @@ func (w *worker) awaitTaskContinuation() { w.awaitingContinuation = true }
 func (w *worker) clearAwaitingContinuation() { w.awaitingContinuation = false }
 
 func (w *worker) controlInProgress() bool {
-	return w.controlOp != controlNone || w.research.control != nil
+	return w.controlOp != controlNone || w.research.control != nil || w.goalCommand != nil
 }
 
 func (w *worker) beginControlOperation(kind controlOperation) { w.controlOp = kind }
@@ -1548,6 +1559,10 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 }
 
 func (w *worker) runtimeStopped() {
+	w.rpcEventsConsumed = 0
+	w.rpcLastAgentStart = 0
+	w.cancelGoalCommand()
+	w.cancelStatusForGoalStop()
 	w.cancelHostRequests()
 	w.cancelAutoSessionName()
 	w.autoSessionNameFence = nil
@@ -1769,6 +1784,7 @@ func (w *worker) run() {
 	onTick := func() bool {
 		defer w.beginConsumerPhase("tick", "on_tick").end()
 		now := time.Now()
+		w.goalStopTimedOut(now)
 		w.expireStartIntent(now)
 		w.typing()
 		w.flushPreview()
@@ -1998,6 +2014,10 @@ func (w *worker) operationFinished(result operationResult) {
 		w.researchSettlementFinished(result)
 		return
 	}
+	if result.kind == "goal_state" || result.kind == "goal_drop" {
+		w.goalCommandFinished(result)
+		return
+	}
 	if result.generation != w.binding.Generation || result.active != 0 && result.active != w.active || result.turn != 0 && result.turn != w.turn {
 		return
 	}
@@ -2077,6 +2097,10 @@ func (w *worker) operationFinished(result operationResult) {
 		return
 	}
 	switch result.kind {
+	case "goal_start":
+		w.goalStarted(result)
+	case "goal_pause":
+		w.goalPaused(result)
 	case "handoff":
 		w.completeSessionOperation()
 		cancelled := result.cancelled
@@ -2142,6 +2166,10 @@ func (w *worker) operationFinished(result operationResult) {
 		messageID, _ := result.meta.(int64)
 		w.finishMenuOrSay(messageID, message)
 	case "abort":
+		if w.steerFence.goal != nil && (result.err != nil || result.cancelled) {
+			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+			return
+		}
 		if result.err != nil || result.cancelled {
 			// Stop already revoked inputs; a rejected abort cannot leave them waiting.
 			revokedHostRequests, _ := result.meta.(bool)
@@ -2155,6 +2183,10 @@ func (w *worker) operationFinished(result operationResult) {
 			w.uiStopped = false
 			w.say(w.tr(i18n.Msg.AbortRequestFailed))
 		} else {
+			if w.steerFence.goal != nil {
+				w.goalStopAcknowledged(result)
+				return
+			}
 			w.completeAbort(true, result.message)
 		}
 	case "abort_state":
@@ -2176,6 +2208,10 @@ func (w *worker) operationFinished(result operationResult) {
 			}, 0, result.message, revokedHostRequests)
 		}
 	case "status":
+		if w.controlOp != controlStatus {
+			return
+		}
+		w.statusCancel = nil
 		w.endControlOperation()
 		var state statusState
 		valid := result.err == nil && !result.cancelled && json.Unmarshal(result.data, &state) == nil
@@ -2201,7 +2237,9 @@ func (w *worker) operationFinished(result operationResult) {
 		home, _ := os.UserHomeDir()
 		w.say(formatRuntimeStatus(w.b.language(), state, w.binding.Workspace, w.sessionID, home, len(w.queue), time.Since(w.lastActivity), w.runtime == runtimeConnected) + w.statusArgsPreset() + research)
 	case "name":
-		w.endControlOperation()
+		if w.controlOp == controlName {
+			w.endControlOperation()
+		}
 		if result.err != nil {
 			w.say(w.tr(i18n.Msg.SessionNameChangeCouldNotConfirmedUseStatusCheck))
 			return
@@ -2343,7 +2381,10 @@ func (w *worker) failed() {
 		w.cancelMigration("runtime_exit", true)
 		return
 	}
-	w.flushReplyStatus()
+	goal := w.steerFence.goal
+	if goal == nil {
+		w.flushReplyStatus()
+	}
 	if w.ctx.Err() != nil {
 		return
 	}
@@ -2367,6 +2408,18 @@ func (w *worker) failed() {
 	w.rpcExitPendingClientID = 0
 	if w.research.root {
 		w.retireResearch(w.tr(i18n.Msg.OmpExitedDuringAutoresearchTaskOutcomeUncertainWillNot))
+		return
+	}
+	if goal != nil {
+		if w.replyStatus.pending != nil {
+			// Teardown commits the confirmed reply without clearing the
+			// independent queue or reporting the confirmed goal as uncertain.
+			w.releaseRuntimeWithReason(true, "failure")
+			w.endControlOperation()
+			w.completeSessionOperation()
+			return
+		}
+		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		return
 	}
 	if w.steerFence.active {
@@ -2423,6 +2476,9 @@ func (w *worker) stop() {
 	if !w.consumeFinalAction() {
 		return
 	}
+	if w.goalCommand != nil && !w.goalCommand.dropping {
+		w.cancelGoalCommand()
+	}
 	w.cancelDeferredSteers()
 	w.pauseAsk()
 	w.cancelFollowupInputs()
@@ -2460,6 +2516,10 @@ func (w *worker) stop() {
 		w.disableResearch(0)
 		return
 	}
+	if w.steerFence.goal != nil {
+		w.requestAbort(w.tr(i18n.Msg.AbortRequestedQueuedPromptsCleared))
+		return
+	}
 	if w.handleResearchStop() {
 		return
 	}
@@ -2471,12 +2531,19 @@ func (w *worker) stop() {
 }
 
 func (w *worker) stopActiveTask() {
+	if w.goalCommand != nil && !w.goalCommand.dropping {
+		w.cancelGoalCommand()
+	}
 	w.cancelDeferredSteers()
 	w.pauseAsk()
 	w.cancelFollowupInputs()
 	w.cancelArgsApply(true)
 	if w.nativeControl != nil {
 		w.stopNativeControl(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
+		return
+	}
+	if w.steerFence.goal != nil {
+		w.requestAbort(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
 		return
 	}
 	if w.handleResearchStop() {
@@ -2494,7 +2561,13 @@ func (w *worker) requestAbort(notice string) {
 		w.say(w.tr(i18n.Msg.NoActiveTaskQueuedPromptsCleared))
 		return
 	}
-	if w.controlInProgress() {
+	goal := w.steerFence.goal
+	if goal != nil {
+		w.cancelStatusForGoalStop()
+	}
+	// A goal Stop may wait for naming on the RPC lane, but its deadline
+	// starts now. The name result must not release controlAbort.
+	if w.controlInProgress() && (goal == nil || w.controlOp != controlName) {
 		w.say(w.tr(i18n.Msg.SessionOperationStillLoading))
 		return
 	}
@@ -2514,12 +2587,27 @@ func (w *worker) requestAbort(notice string) {
 		}, 0, notice, revokedHostRequests)
 		return
 	}
+	if goal != nil {
+		cutoff := new(omp.EventCutoff)
+		deadline := time.Now().Add(idleProbeTimeout)
+		goal.stopCutoff, goal.stopDeadline = cutoff, deadline
+		w.startOrderedOperation("abort", client, func(ctx context.Context) (json.RawMessage, uint64, error) {
+			ctx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			return client.CallWithEventCutoff(ctx, "abort_and_restore_queue", nil, cutoff)
+		}, 0, notice, revokedHostRequests)
+		return
+	}
 	w.startOperation("abort", client, func(ctx context.Context) (json.RawMessage, error) {
 		return client.Call(ctx, "abort", nil)
 	}, 0, notice, revokedHostRequests)
 }
 
 func (w *worker) completeAbort(retire bool, notice string) {
+	goal := w.steerFence.goal
+	completed := goal != nil && goal.completedAt != 0 && goal.runEnded && w.steerFence.terminal == terminalDone
+	failed := goal != nil && goal.runEnded && w.steerFence.terminal == terminalUncertain
+	failureNotice := w.steerFence.notice
 	if retire {
 		// Abort acknowledgements do not fence native asynchronous continuations.
 		w.releaseRuntimeWithReason(true, "explicit")
@@ -2530,7 +2618,16 @@ func (w *worker) completeAbort(retire bool, notice string) {
 	if retire {
 		w.askCancelReceipt = false
 		if w.taskActive() {
-			if !w.finishCancelled(w.tr(i18n.Msg.TaskCancelledBeforeCompletion)) {
+			if completed && w.hasAssistantBody() {
+				w.finishReplyWithStatus(false)
+				w.say(notice)
+				return
+			}
+			if failed {
+				if !w.finishUncertain(failureNotice) {
+					return
+				}
+			} else if !w.finishCancelled(w.tr(i18n.Msg.TaskCancelledBeforeCompletion)) {
 				return
 			}
 		} else {
@@ -2543,7 +2640,15 @@ func (w *worker) completeAbort(retire bool, notice string) {
 }
 
 func (w *worker) startOperation(kind string, client *omp.Client, call func(context.Context) (json.RawMessage, error), active int64, message string, metadata ...any) {
-	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state"
+	w.enqueueRPCOperation(kind, client, rpcOperation{call: call}, active, message, metadata...)
+}
+
+func (w *worker) startOrderedOperation(kind string, client *omp.Client, call func(context.Context) (json.RawMessage, uint64, error), active int64, message string, metadata ...any) {
+	w.enqueueRPCOperation(kind, client, rpcOperation{orderedCall: call}, active, message, metadata...)
+}
+
+func (w *worker) enqueueRPCOperation(kind string, client *omp.Client, request rpcOperation, active int64, message string, metadata ...any) {
+	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state"
 	var operationMeta any
 	if len(metadata) != 0 {
 		operationMeta = metadata[0]
@@ -2569,16 +2674,13 @@ func (w *worker) startOperation(kind string, client *omp.Client, call func(conte
 	if kind == "steer" {
 		w.invalidateResearchSettlement()
 	}
-	request := rpcOperation{
-		generation:  w.binding.Generation,
-		active:      active,
-		turn:        w.turn,
-		clientID:    client.ID(),
-		kind:        kind,
-		call:        call,
-		message:     message,
-		finalAction: w.finalAction,
-	}
+	request.generation = w.binding.Generation
+	request.active = active
+	request.turn = w.turn
+	request.clientID = client.ID()
+	request.kind = kind
+	request.message = message
+	request.finalAction = w.finalAction
 	if len(metadata) > 0 {
 		request.meta = metadata[0]
 	}
@@ -2618,12 +2720,20 @@ func (w *worker) dispatchRPCOperation() {
 			ctx, cancel = context.WithTimeout(w.ctx, timeout)
 			defer cancel()
 		}
-		data, err := request.call(ctx)
+		var data json.RawMessage
+		var events uint64
+		var err error
+		if request.orderedCall != nil {
+			data, events, err = request.orderedCall(ctx)
+		} else {
+			data, err = request.call(ctx)
+		}
 		result := operationResult{
 			generation:  request.generation,
 			active:      request.active,
 			turn:        request.turn,
 			clientID:    request.clientID,
+			events:      events,
 			kind:        request.kind,
 			data:        data,
 			message:     request.message,
@@ -2675,6 +2785,24 @@ func (w *worker) operationReturned(result operationResult) {
 		w.resumeAutoSessionNameInput()
 	}
 	w.dispatchRPCOperation()
+}
+
+// Both the reader and this actor count only delivered Events, not responses.
+// Every counted frame is already queued by the reader, so this never waits for
+// subsequent native activity. A closed stream means the prefix cannot be proved.
+func (w *worker) consumeRPCPrefix(client *omp.Client, through uint64) bool {
+	for w.client == client && w.rpcEventsConsumed < through {
+		select {
+		case raw, open := <-client.Events():
+			if !open {
+				return false
+			}
+			w.event(raw)
+		case <-w.ctx.Done():
+			return false
+		}
+	}
+	return w.client == client
 }
 
 func (w *worker) beginControl(kind string, call func(*omp.Client, context.Context) (json.RawMessage, error), message string, metadata ...any) bool {
@@ -3249,7 +3377,9 @@ func (w *worker) handle(in incoming) {
 	}
 	w.cancelAutoSessionName()
 	w.cancelArgsApply(true)
-	w.flushReplyStatus()
+	if w.steerFence.goal == nil || w.replyStatus.pending == nil {
+		w.flushReplyStatus()
+	}
 	w.statusReleaseClientID = 0
 	w.touchLogicalActivity()
 	if in.callback == nil && w.routeAskInput(&in) {
@@ -3340,6 +3470,10 @@ func (w *worker) handleSlash(in incoming, text string) {
 		return
 	}
 	arg := slashCommandArguments(tail)
+	if cmd == "/goal" {
+		w.handleGoalCommand(in, arg)
+		return
+	}
 	if cmd == "/fast" {
 		text := "/fast"
 		if arg != "" {
@@ -3567,7 +3701,13 @@ func (w *worker) status() {
 		return
 	}
 	w.beginControlOperation(controlStatus)
+	statusCtx, statusCancel := context.WithCancel(w.ctx)
+	w.statusCancel = statusCancel
 	w.startOperation("status", client, func(ctx context.Context) (json.RawMessage, error) {
+		defer statusCancel()
+		stop := context.AfterFunc(ctx, statusCancel)
+		defer stop()
+		ctx = statusCtx
 		if queryResearch {
 			catalog := client.CommandCatalog()
 			mode.epoch, mode.sessionID = catalog.Epoch, catalog.SessionID
@@ -3581,6 +3721,17 @@ func (w *worker) status() {
 	if temporary {
 		// Arm before the actor can consume events; the result must not rearm it.
 		w.statusReleaseClientID = client.ID()
+	}
+}
+
+func (w *worker) cancelStatusForGoalStop() {
+	if w.statusCancel == nil {
+		return
+	}
+	w.statusCancel()
+	w.statusCancel = nil
+	if w.controlOp == controlStatus {
+		w.endControlOperation()
 	}
 }
 
@@ -3658,17 +3809,7 @@ func (w *worker) dispatch() {
 		w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
 		return
 	}
-	w.beginTask(q)
-	w.stopTyping()
-	w.resetIdleProbe()
-	w.clearAwaitingContinuation()
-	w.progress = progressState{StartedAt: time.Now(), ActiveTools: make(map[string]progressTool)}
-	w.logTaskSubmit(q.id)
-	w.progressSuppressed = false
-	w.resetAssistantResult()
-	w.lastPreview = ""
-	w.previewID = 0
-	w.previewStopToken = ""
+	w.beginRootSubmission(q)
 	fields := map[string]any{"message": q.text}
 	if len(q.images) > 0 {
 		fields["images"] = q.images
@@ -3682,6 +3823,20 @@ func (w *worker) dispatch() {
 	w.startOperation(kind, client, func(ctx context.Context) (json.RawMessage, error) {
 		return client.CallWithID(ctx, requestID, "prompt", fields)
 	}, q.id, "")
+}
+
+func (w *worker) beginRootSubmission(q queued) {
+	w.beginTask(q)
+	w.stopTyping()
+	w.resetIdleProbe()
+	w.clearAwaitingContinuation()
+	w.progress = progressState{StartedAt: time.Now(), ActiveTools: make(map[string]progressTool)}
+	w.logTaskSubmit(q.id)
+	w.progressSuppressed = false
+	w.resetAssistantResult()
+	w.lastPreview = ""
+	w.previewID = 0
+	w.previewStopToken = ""
 }
 
 func (w *worker) enqueuePrompt(in incoming, text string) {
@@ -4283,6 +4438,7 @@ func (w *worker) drainPreviewResults() {
 	}
 }
 func (w *worker) event(raw []byte) {
+	w.rpcEventsConsumed++
 	defer w.beginConsumerPhase("rpc_event", "event").end()
 	w.cancelArgsApply(true)
 	w.touchActivity()
@@ -4290,6 +4446,16 @@ func (w *worker) event(raw []byte) {
 	if json.Unmarshal(raw, &e) != nil {
 		w.statusReleaseClientID = 0
 		return
+	}
+	if e.Type == "agent_start" {
+		w.rpcLastAgentStart = w.rpcEventsConsumed
+	}
+	if goal := w.steerFence.goal; goal != nil && !w.goalOwnsEvent(goal, e) {
+		return
+	}
+	if c := w.goalCommand; c != nil && c.dropping && c.dropEvent == 0 && e.Type == "goal_updated" &&
+		e.Goal != nil && e.Goal.ID == c.dropID && e.Goal.Status == "dropped" {
+		c.dropEvent = w.rpcEventsConsumed
 	}
 	if w.captureSub2apiRequest(e) {
 		return
@@ -4403,6 +4569,9 @@ func (w *worker) event(raw []byte) {
 			w.research.notices = 0
 		}
 		w.newSteeredRun()
+		if goal := w.steerFence.goal; goal != nil {
+			goal.started = true
+		}
 		if !w.taskActive() {
 			return
 		}
@@ -4438,6 +4607,14 @@ func (w *worker) event(raw []byte) {
 			if terminal != terminalDone {
 				w.retireResearch(w.tr(i18n.Msg.AutoresearchEndedInterruptedFailedRoundWillNotReplayedAutomatically))
 			}
+			return
+		}
+		if w.steerFence.goal != nil {
+			if e.IsTerminal != nil && !*e.IsTerminal && !w.queueYieldedAssistantTail(e) {
+				return
+			}
+			w.awaitTaskContinuation()
+			w.deferSteeredTerminal(e)
 			return
 		}
 		if e.IsTerminal != nil && !*e.IsTerminal {
@@ -4495,6 +4672,9 @@ func (w *worker) event(raw []byte) {
 	case "session_settled":
 		w.invalidateResearchSettlement()
 		w.probeResearchSettlement()
+		if w.steerFence.goal != nil {
+			w.steerFence.nextProbe = time.Time{}
+		}
 		w.probeSteeredQuiescence()
 	case "response":
 		if !e.Success {
@@ -4506,6 +4686,9 @@ func (w *worker) event(raw []byte) {
 			return
 		}
 		w.ui(e)
+		if goalInteractiveUI(e.Method) {
+			w.invalidateGoalSettlementForUI()
+		}
 	}
 }
 func (w *worker) typing() {
