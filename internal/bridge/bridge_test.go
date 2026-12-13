@@ -922,7 +922,7 @@ func TestMain(m *testing.M) {
 					heldResearchEntries = nil
 				}
 				autoresearchEntriesMode = ""
-			case "fixture_autoresearch_settled":
+			case "fixture_autoresearch_settled", "fixture_goal_settled":
 				emit(map[string]any{"type": "session_settled"})
 			case "fixture_autoresearch_continue":
 				if !autoresearchEnabled || streaming.Load() {
@@ -1192,6 +1192,10 @@ func TestMain(m *testing.M) {
 					resp["data"].(map[string]any)["goal"] = nil
 				}
 				if goalMode != "" {
+					if goalStateAction == "busy-once" {
+						goalStateAction = ""
+						resp["data"].(map[string]any)["isSettled"] = false
+					}
 					var state any
 					if fixtureGoal != nil {
 						state = map[string]any{"goal": fixtureGoal}

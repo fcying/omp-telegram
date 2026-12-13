@@ -198,7 +198,7 @@ Terminal metadata 优先于当前 agent run 的 `message_end` metadata 缓存. �
 
 Goal root 复用 steer 结算围栏, 不改变当前 OMP 预设. 接纳前检查待答原生 UI, 并在 autoresearch 可用时确认其关闭. Worker 消费空闲 `get_state` 响应之前的事件, 在发送写入时再校验已观测到的会话范围. `goal_updated` 激活事件匹配后, 当前原生会话的各轮输出归属该任务, 包括扩展和后台唤醒的轮次. 移除目标必须在 ACK 前看到预期目标的 `dropped` 事件. 未确认的写入会退役 runtime 且不会重放. OMP 19.4.11 不支持按会话原子校验目标写入, 也不提供轮次归属元数据; Bridge 无法隔离未上报的原生会话切换或区分每轮的来源.
 
-每轮 yield 后仍须等待同一会话的 `get_state.isSettled`. 目标完成后停止接纳 steer; 仍为 active 的目标先暂停, 再派发独立任务. Reader 先公布 `abort_and_restore_queue` ACK 在线序中的位置, 再投递其后的帧; 即使 worker 先处理后续事件, 也不会提交其正文, 只接收关联 steer 结果. Stop 会中断待处理的只读等待, 并在原生通道阻塞超过期限时退役 runtime.
+每轮 yield 后仍须等待同一会话的 `get_state.isSettled`. Goal 收到 `session_settled` 时会使在途探测失效. 如果查询返回忙、超时或暂停前复查失效, 即使没有新事件, 也可在下一个 worker tick 重试, 仍遵守 steer 回执宽限期. 目标完成后停止接纳 steer; 仍为 active 的目标先暂停, 再派发独立任务. Reader 先公布 `abort_and_restore_queue` ACK 在线序中的位置, 再投递其后的帧; 即使 worker 先处理后续事件, 也不会提交其正文, 只接收关联 steer 结果. Stop 会中断待处理的只读等待, 并在原生通道阻塞超过期限时退役 runtime.
 
 Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停不是原子操作: 如果目标恰好在两者之间开始完成, `/goal status` 仍可能显示本应清除的 `complete` 目标. Bridge 不通过中断或重启 OMP 来规避这个竞态, 因为两者都可能打断刚启动的原生轮次.
 

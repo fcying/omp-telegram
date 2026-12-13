@@ -101,7 +101,6 @@ func (w *worker) invalidateGoalSettlementForUI() {
 	}
 	w.steerFence.revision++
 	w.steerFence.settled = false
-	w.steerFence.nextProbe = time.Time{}
 	w.steerFence.receiptDeadline = time.Time{}
 	w.cancelSteerProbe()
 }
@@ -564,7 +563,6 @@ func (w *worker) goalPaused(result operationResult) {
 	if stale {
 		goal.pausing = false
 		w.steerFence.settled = false
-		w.steerFence.nextProbe = time.Now().Add(stuckTaskQuietPeriod)
 		return
 	}
 	var ack struct {
@@ -588,6 +586,5 @@ func (w *worker) goalPaused(result operationResult) {
 	}
 	goal.pausing = false
 	w.steerFence.settled = false
-	w.steerFence.nextProbe = time.Time{}
 	w.maybeFinishSteeredRoot()
 }
