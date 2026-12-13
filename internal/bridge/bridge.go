@@ -4672,8 +4672,11 @@ func (w *worker) event(raw []byte) {
 	case "session_settled":
 		w.invalidateResearchSettlement()
 		w.probeResearchSettlement()
-		if w.steerFence.goal != nil {
-			w.steerFence.nextProbe = time.Time{}
+		if w.steerFence.goal != nil && w.steerFence.probeCancel != nil {
+			// The one-shot notification can overtake an older busy snapshot.
+			// Only a fresh read may establish settlement.
+			w.steerFence.revision++
+			w.cancelSteerProbe()
 		}
 		w.probeSteeredQuiescence()
 	case "response":

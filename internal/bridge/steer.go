@@ -119,9 +119,6 @@ func (w *worker) submitSteer(in incoming, prompt string) {
 	w.steerFence.admission++
 	w.cancelSteerProbe()
 	w.steerFence.receiptDeadline = time.Time{}
-	if w.steerFence.goal != nil {
-		w.steerFence.nextProbe = time.Time{}
-	}
 	if w.steers == nil {
 		w.steers = make(map[string]steerRequest)
 	}
@@ -238,9 +235,6 @@ func (w *worker) finishSteer(id string, state store.InboxState) bool {
 		return false
 	}
 	delete(w.steers, id)
-	if len(w.steers) == 0 && !w.steerFence.receiptDeadline.IsZero() {
-		w.steerFence.nextProbe = time.Time{}
-	}
 	w.log.LogAttrs(context.Background(), slog.LevelInfo, "steer completed", slog.String("event", "steer_complete"), slog.String("result", string(state)), slog.Int64("inbox_id", r.inboxID), slog.Int64("root_inbox_id", r.rootID), slog.Int64("generation", r.generation), slog.Uint64("turn", r.turn), slog.Uint64("client_id", r.clientID))
 	return true
 }
@@ -327,7 +321,6 @@ func (w *worker) newSteeredRun() {
 	w.steerFence.terminalSeen = false
 	w.steerFence.notice = ""
 	if w.steerFence.goal != nil {
-		w.steerFence.nextProbe = time.Time{}
 		w.steerFence.receiptDeadline = time.Time{}
 	}
 	w.cancelSteerProbe()
@@ -337,7 +330,6 @@ func (w *worker) deferSteeredTerminal(e rpcEvent) {
 	if w.steerFence.goal != nil {
 		w.steerFence.revision++
 		w.steerFence.settled = false
-		w.steerFence.nextProbe = time.Time{}
 		w.steerFence.receiptDeadline = time.Time{}
 		w.cancelSteerProbe()
 	}
@@ -524,7 +516,6 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 		// or satisfy the ticket receipt grace period.
 		if errors.Is(result.err, context.DeadlineExceeded) {
 			fence.receiptDeadline = time.Time{}
-			fence.nextProbe = now.Add(stuckTaskQuietPeriod)
 			return
 		}
 		if result.err != nil {
@@ -555,7 +546,7 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 	if result.settled {
 		fence.settled = true
 		w.maybeFinishSteeredRoot()
-	} else {
+	} else if fence.goal == nil {
 		fence.nextProbe = now.Add(stuckTaskQuietPeriod)
 	}
 }
@@ -619,8 +610,8 @@ func (w *worker) retireSteeredRuntime(notice string, keepGoalAnswer bool) {
 }
 
 func (w *worker) steeredTick(now time.Time) {
-	// A goal can yield before native is idle and the receipt grace can
-	// elapse without another event. Retry by probe deadline, not activity.
+	// A yielded goal may get no further events. Retry on the worker tick,
+	// subject to the receipt grace, not the ordinary watchdog quiet period.
 	if w.steerFence.goal == nil && (w.lastActivity.IsZero() || now.Sub(w.lastActivity) < stuckTaskQuietPeriod) {
 		return
 	}

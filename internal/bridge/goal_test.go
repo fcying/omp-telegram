@@ -312,6 +312,63 @@ func TestGoalCompletionRacingPause(t *testing.T) {
 	}
 }
 
+func TestGoalSettlementRetryReleasesFollowup(t *testing.T) {
+	for _, scenario := range []string{"settled-before-busy-result", "busy-without-event", "probe-timeout", "stale-pause"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, trace := goalFixture(t, "running")
+			fixtureStartGoal(t, w)
+			nativeInput(t, w, 101, "/followup independent work", false)
+			busyOnce := func() {
+				nativeRPC(t, w, "fixture_goal_state_action", map[string]any{"action": "busy-once"})
+			}
+			if scenario != "stale-pause" {
+				busyOnce()
+			}
+			nativeRPC(t, w, "fixture_finish_root", nil)
+			nativeUntil(t, w, func() bool { return w.steerFence.terminalSeen })
+			// Hold the snapshot outside the actor to control its order relative to events.
+			var probe steerProbeResult
+			select {
+			case probe = <-w.steerFence.probeResults:
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing first goal probe")
+			}
+			if probe.err != nil || probe.settled != (scenario == "stale-pause") {
+				t.Fatalf("unexpected first probe: settled=%t err=%v", probe.settled, probe.err)
+			}
+			switch scenario {
+			case "settled-before-busy-result":
+				nativeRPC(t, w, "fixture_goal_settled", nil)
+				consumed := w.consumeRPCPrefix(w.client, w.client.QueuedEventSequence())
+				if !consumed {
+					t.Fatal("lost session_settled")
+				}
+			case "probe-timeout":
+				probe.err = context.DeadlineExceeded
+			case "stale-pause":
+				busyOnce() // The final pre-pause read no longer confirms idle.
+			}
+			w.steeredQuiescenceFinished(probe)
+			if scenario == "stale-pause" {
+				w.operationReturned(waitOperation(t, w))
+			}
+			if queueState(t, w, 100) != "submitted" || queueState(t, w, 101) != "pending" || researchTraceCount(trace, "goal", "pause") != 0 {
+				t.Fatal("goal paused or released the queue without fresh idle evidence")
+			}
+			if scenario != "settled-before-busy-result" {
+				w.steeredTick(time.Now())
+			}
+			if w.steerFence.probeCancel == nil {
+				t.Fatal("settlement notification or next tick did not start a fresh probe")
+			}
+			nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+			if queueState(t, w, 100) != "done" || researchTraceCount(trace, "goal", "pause") != 1 || researchBody(t, w, 101) != "answer: independent work" {
+				t.Fatal("fresh settlement did not pause the goal once and release independent work")
+			}
+		})
+	}
+}
+
 func TestGoalPauseRechecksAfterBlockedMutationLane(t *testing.T) {
 	t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME", "1")
 	w, trace := goalFixture(t, "running")
