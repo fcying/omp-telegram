@@ -435,6 +435,7 @@ var Msg = struct {
 	PreviousRecoveryProcessStillExitingWaitReapedBeforeExplicitly             Message
 	ProjectPathMustAccessibleDirectory                                        Message
 	QueuedNativeCommandNoLongerAvailableCanceledNotSent                       Message
+	SkillAliasUnavailable                                                     Message
 	ResumedSessionDidNotMatchRequestedOmpSessionID                            Message
 	SavedBindingChangedUseAgain                                               Message
 	SavedBindingChangedUseBindingsRefresh                                     Message
@@ -1006,6 +1007,7 @@ var Msg = struct {
 	PreviousRecoveryProcessStillExitingWaitReapedBeforeExplicitly:         message("The previous recovery process is still exiting. Wait for it to be reaped before explicitly recovering. The same session will not be started concurrently.", "上一次恢复进程仍在退出. 等待回收后再显式恢复, 不会并发启动同一会话."),
 	ProjectPathMustAccessibleDirectory:                                    message("The project path must be an accessible directory.", "项目路径必须是可访问的目录."),
 	QueuedNativeCommandNoLongerAvailableCanceledNotSent:                   message("The queued native command is no longer available. It was canceled and was not sent as a model prompt.", "排队的原生命令已不可用. 已取消该命令, 未将其作为模型提示词发送."),
+	SkillAliasUnavailable:                                                 message("This skill alias is unavailable or ambiguous in this session. Check the skill name and use /skill:<name>. Nothing was sent to OMP.", "当前会话中的 Skill 别名不可用或有歧义. 请核对名称并使用 /skill:<名称>. 未向 OMP 发送任务."),
 	ResumedSessionDidNotMatchRequestedOmpSessionID:                        message("The resumed session did not match the requested omp session ID.", "恢复的会话与请求的 omp 会话 ID 不匹配."),
 	SavedBindingChangedUseAgain:                                           message("The saved binding changed. Use %s again.", "已保存的绑定已更改. 请重新使用 %s."),
 	SavedBindingChangedUseBindingsRefresh:                                 message("The saved binding changed. Use /bindings to refresh.", "已保存的绑定已更改. 请使用 /bindings 刷新."),

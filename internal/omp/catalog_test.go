@@ -648,6 +648,10 @@ func TestCommandCatalogSourceRecognitionAndReplacement(t *testing.T) {
 				if !snapshot.HasCommand(name) || snapshot.HasBuiltinCommand(name) != builtin || snapshot.HasExtensionCommand(name) != extension || snapshot.HasExecutableCommand(name) != executable {
 					t.Fatalf("advertised command %q lost its source classification after replacement=%t", name, replaced)
 				}
+				wantSkill := name == fmt.Sprintf("source-%d", index) && (index == 4 || replaced && index == 7)
+				if snapshot.HasSkillCommand(name) != wantSkill {
+					t.Fatalf("wrong canonical skill classification for %q after replacement=%t", name, replaced)
+				}
 				if iterated[name] != executable {
 					t.Fatalf("executable iterator changed source whitelist for %q after replacement=%t", name, replaced)
 				}

@@ -261,7 +261,11 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 | Other extensions and extension aliases | Rejected, including aliases of autoresearch: generic extension session-lifecycle changes are not integrated. Use OMP directly. |
 | Advertised commands with unidentified sources | Rejected rather than guessing whether they are safe or forwarding them as ordinary model text. |
 
-The Telegram menu lists bridge commands and available native commands. Telegram allows at most 100 entries with restricted command names; supported commands that do not fit can still be typed manually.
+The Telegram menu lists up to 100 bridge and native commands. Menu command names can contain only lowercase English letters, digits, and underscores. You can still type supported commands that aren't listed.
+
+**Skills:** Type `/skill_` to find skills in autocomplete. For example, `/skill_ui_bin_builder build a gallery` runs `/skill:ui-bin-builder build a gallery`. The Bridge replaces `-` with `_` in the alias only. No configuration is needed.
+
+The menu is shared across topics, but each topic can only run its own OMP skills. Existing commands take priority. For ambiguous aliases, names longer than 32 characters including `skill_`, or unsupported characters, type the original `/skill:<name>` directly. Valid aliases still work when the menu is full.
 
 Workspace-specific commands appear after their session connects. Names and descriptions come from OMP. Native command output is delivered separately from task replies.
 
@@ -533,6 +537,8 @@ Unknown or ambiguous account information omits quota rather than showing another
 ## Attachments
 
 Send photos or documents with Telegram's attachment button. Add a caption describing what OMP should do; without one, the attachment metadata is still submitted to OMP as a task, but the bridge does not add task instructions. A photo or document album is handled as one task, with up to 10 files and the first non-empty caption.
+
+Start the caption with a Skill alias, e.g. `/skill_ui_bin_builder build a gallery`, to run it with the attachment. Only `/skill_` aliases invoke skills from captions. Other commands such as `/stop` remain caption text.
 
 To receive a file, ask OMP directly, for example, "Send me the report as a file." OMP can return regular files from the current working directory. A message saying that an attachment was queued does not mean it has arrived; check the chat for the actual file.
 

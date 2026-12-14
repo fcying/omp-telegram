@@ -261,7 +261,11 @@ Bridge 命令优先于 OMP 命令; 发给其他 bot 的命令会被忽略. Bridg
 | 其他 extension 及 extension alias | 拒绝执行, 包括 autoresearch 的 alias: 未接入通用 extension session 生命周期变化. 请直接在 OMP 中使用. |
 | 已公布但无法识别来源的命令 | 拒绝执行, 不猜测安全性, 也不当作普通模型文字转发. |
 
-Telegram 菜单列出 bridge 命令及当前可用的原生命令. Telegram 每份菜单最多 100 项, 且命令名字符受限; 未显示但受支持的命令仍可手动输入.
+Telegram 菜单最多列出 100 个 Bridge 和原生命令. 菜单中的命令名只能包含小写英文字母, 数字和下划线. 未列出但受支持的命令仍可手动输入.
+
+**Skill 调用:** 输入 `/skill_` 即可在自动补全中查找 Skill. 例如 `/skill_ui_bin_builder 帮我生成图库` 会执行 `/skill:ui-bin-builder 帮我生成图库`. Bridge 只在别名中把 `-` 换成 `_`, 无需配置.
+
+同一聊天的 Topic 共享菜单, 但每个 Topic 只能调用自身 OMP 会话提供的 Skill. 已有命令优先. 如果别名冲突, 包含 `skill_` 后超过 32 个字符, 或含有不支持的字符, 请手动输入原生 `/skill:<名称>`. 菜单已满时仍可手动输入有效别名.
 
 Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供. 原生命令输出独立于任务回复发送.
 
@@ -533,6 +537,8 @@ git_timeout = "450ms"
 ## 附件
 
 使用 Telegram 附件按钮发送照片或文档, 在 caption 中说明要让 OMP 做什么; 没有 caption 时仍会将附件元数据作为一次任务提交给 OMP, 但 bridge 不补充具体任务指令. Photo 或 document 相册作为一个任务处理, 最多 10 个文件, 使用第一个非空 caption.
+
+在 caption 开头输入 Skill 别名, 例如 `/skill_ui_bin_builder 帮我生成图库`, 即可带附件调用该 Skill. 只有 `/skill_` 别名能从 caption 调用 Skill. `/stop` 等其他命令仍按普通说明文字处理.
 
 需要回传文件时, 可以直接告诉 OMP, 例如: "把报告作为文件发给我". OMP 可以发送当前 workspace 中的普通文件. "附件已加入队列" 不代表已经送达, 请检查聊天中是否出现实际文件.
 

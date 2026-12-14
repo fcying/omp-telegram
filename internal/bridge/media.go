@@ -37,6 +37,7 @@ type mediaResult struct {
 	id, generation int64
 	attempt        uint64
 	input          media.Input
+	skillCaption   string
 	err            error
 	logger         *slog.Logger
 	album          bool
@@ -379,6 +380,21 @@ func (w *worker) clearAlbums() {
 	}
 }
 
+// Only the first nonempty caption in message order can invoke a skill. Remove
+// it from the download copy so the arguments appear once, before the envelope.
+func takeSkillCaption(messages []telegram.Message, botUsername string) string {
+	caption := strings.TrimSpace(albumCaption(messages))
+	alias, _ := skillAliasInvocation(caption, botUsername)
+	if alias == "" {
+		return ""
+	}
+	// Do not promote a later album member's caption in its place.
+	for i := range messages {
+		messages[i].Caption = ""
+	}
+	return caption
+}
+
 func (w *worker) startMediaPreparation(id int64, messages []telegram.Message, album bool) {
 	w.initMedia()
 	ctx, cancel := context.WithCancel(w.ctx)
@@ -394,6 +410,7 @@ func (w *worker) startMediaPreparation(id int64, messages []telegram.Message, al
 		}
 	}
 	members := append([]telegram.Message(nil), messages...)
+	skillCaption := takeSkillCaption(members, w.b.bot.Username)
 	dataDir := w.b.cfg.DataDir
 	owner := media.IncomingOwner{SessionID: w.sessionID, Workspace: w.binding.Workspace}
 	mediaLogger := w.mediaTaskLogger(id)
@@ -421,7 +438,7 @@ func (w *worker) startMediaPreparation(id int64, messages []telegram.Message, al
 				err = media.ErrCannotSaveIncomingAttachmentSessionOwner
 			}
 		}
-		result := mediaResult{id: id, generation: generation, attempt: attempt, input: prepared, err: err, logger: mediaLogger, album: album, count: len(members)}
+		result := mediaResult{id: id, generation: generation, attempt: attempt, input: prepared, skillCaption: skillCaption, err: err, logger: mediaLogger, album: album, count: len(members)}
 		select {
 		case w.mediaResults <- result:
 		case <-w.ctx.Done():
@@ -703,6 +720,9 @@ func (w *worker) preparedMedia(result mediaResult) {
 	w.b.retainIncoming(result.input.Directory)
 	q.preparing = false
 	q.text = preparePromptText(q.reply, result.input.Text)
+	if result.skillCaption != "" {
+		q.text = result.skillCaption + "\n\n" + q.text
+	}
 	q.reply = nil
 	q.images = result.input.Images
 	q.directory = result.input.Directory

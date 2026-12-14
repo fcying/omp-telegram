@@ -27,6 +27,7 @@ const (
 	commandSourceBuiltin
 	commandSourceExtension
 	commandSourceOther
+	commandSourceSkill
 	commandSourceAutoresearch
 )
 
@@ -115,7 +116,12 @@ func (s CommandCatalog) ExecutableCommands(yield func(string) bool) {
 }
 
 func executableCommand(source commandSource) bool {
-	return source == commandSourceBuiltin || source == commandSourceOther || source == commandSourceAutoresearch
+	return source == commandSourceBuiltin || source == commandSourceOther || source == commandSourceSkill || source == commandSourceAutoresearch
+}
+
+// HasSkillCommand identifies canonical skill names, not aliases or other sources.
+func (s CommandCatalog) HasSkillCommand(name string) bool {
+	return s.State == CatalogReady && s.commands[name].source == commandSourceSkill
 }
 
 // HasBuiltinCommand limits colon/whitespace invocation syntax to advertised builtins.
@@ -265,7 +271,9 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 				classification = commandSourceBuiltin
 			case "extension":
 				classification = commandSourceExtension
-			case "skill", "custom", "mcp_prompt", "file":
+			case "skill":
+				classification = commandSourceSkill
+			case "custom", "mcp_prompt", "file":
 				classification = commandSourceOther
 			}
 		}
@@ -280,13 +288,16 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 			}
 		}
 		commands[command.Name] = info
-		// The autoresearch exception applies to its canonical name, not extension aliases.
+		// Skill projection and the autoresearch exception only apply to canonical names.
 		if !executableCommand(classification) {
 			info.description = ""
 		}
 		info.source = classification
 		if command.Aliases == nil {
 			continue
+		}
+		if info.source == commandSourceSkill {
+			info.source = commandSourceOther
 		}
 		var aliases []string
 		if json.Unmarshal(command.Aliases, &aliases) != nil || bytes.Equal(bytes.TrimSpace(command.Aliases), []byte("null")) {

@@ -35,7 +35,8 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		t.Fatal("explicit OMP binary is not an executable regular file")
 	}
 	t.Run("SameAssistantBatch", func(t *testing.T) { realOMPSameAssistantBatch(t, binary) })
-	root := t.TempDir()
+	root, err := filepath.Abs(t.TempDir())
+	requireStoreOK(t, err)
 	for _, name := range []string{"home", "agent", "workspace", "sessions", "data", "tmp"} {
 		requireStoreOK(t, os.MkdirAll(filepath.Join(root, name), 0700))
 	}
@@ -60,12 +61,15 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	provider := &realOMPProvider{changed: make(chan struct{}, 1), errors: make(chan string, 1), root: make(chan struct{}), tool: make(chan struct{})}
 	server := httptest.NewServer(http.HandlerFunc(provider.serve))
 	t.Cleanup(server.Close)
-	models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local smoke model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
+	models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local smoke model","reasoning":true,"input":["text","image"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
 	requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 	nativeConfig := filepath.Join(root, "native.yml")
 	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
+	skillDir := filepath.Join(root, "agent", "skills", "bridge-check")
+	requireStoreOK(t, os.MkdirAll(skillDir, 0700))
+	requireStoreOK(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: bridge-check\ndescription: Test native invocation\n---\nNative skill body marker.\n"), 0600))
 	args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"),
-		"--no-title", "--no-tools", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-ui"}
+		"--no-title", "--no-tools", "--no-lsp", "--no-extensions", "--no-rules", "--no-ui"}
 	db, err := store.Open(filepath.Join(root, "data"))
 	requireStoreOK(t, err)
 	oldTransport := http.DefaultTransport
@@ -186,6 +190,31 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		t.Fatal("resumed session did not produce its own final reply")
 	}
 	t.Log("stop/resume: old runtime retired, queued work cancelled, saved native context resumed without replay")
+
+	until(func() bool { return w.nativeCatalog.cancel == nil })
+	if !w.client.CommandCatalog().HasSkillCommand("skill:bridge-check") {
+		t.Fatal("OMP did not advertise the isolated skill")
+	}
+	input(304, "/skill_bridge_check smoke arguments")
+	until(func() bool {
+		state := queueState(t, w, 304)
+		return state != "pending" && state != "submitted"
+	})
+	if provider.count() != 7 || researchBody(t, w, 304) != "skill-complete" {
+		t.Fatal("skill alias did not produce a separate native reply")
+	}
+	t.Log("skill alias: native skill body and arguments reached the provider")
+
+	skillAttachmentInput(t, w, 305, "/skill_bridge_check caption arguments", "", false)
+	prepared := followupTestMediaResult(t, w)
+	requireStoreOK(t, prepared.err)
+	w.preparedMedia(prepared)
+	w.dispatch()
+	until(func() bool { return queueState(t, w, 305) == "done" })
+	if provider.count() != 8 || researchBody(t, w, 305) != "skill-complete" {
+		t.Fatal("caption skill did not complete as one native task")
+	}
+	t.Log("skill caption: native skill body, arguments, reply context, attachment metadata and image reached the provider")
 }
 
 // Only the real provider's selected contract metadata is retained, never raw requests.
@@ -245,11 +274,13 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var user string
+	var userContent json.RawMessage
 	hasRoot, hasRootAnswer, hasToolResult, hasHostTool := false, false, false, false
 	for _, message := range request.Messages {
 		text := realOMPContentText(message.Content)
 		if message.Role == "user" {
 			user = text
+			userContent = message.Content
 			hasRoot = hasRoot || strings.Contains(text, "smoke root")
 		}
 		if message.Role == "assistant" && text == "root-complete" {
@@ -269,7 +300,28 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 		p.tier = request.ServiceTier
 	}
 	p.mu.Unlock()
-	expected := map[int]string{1: "smoke root", 2: "smoke followup", 3: "smoke attachment", 4: "smoke attachment", 5: "smoke stop", 6: "smoke resumed"}
+	expected := map[int]string{1: "smoke root", 2: "smoke followup", 3: "smoke attachment", 4: "smoke attachment", 5: "smoke stop", 6: "smoke resumed", 7: "smoke arguments", 8: "caption arguments"}
+	if stage == 8 {
+		var parts []struct {
+			Type     string
+			ImageURL struct{ URL string } `json:"image_url"`
+		}
+		err := json.Unmarshal(userContent, &parts)
+		images := 0
+		for _, part := range parts {
+			if part.Type == "image_url" && strings.HasPrefix(part.ImageURL.URL, "data:image/") {
+				images++
+			}
+		}
+		if err != nil || images != 1 || !strings.Contains(user, "quoted context") || !strings.Contains(user, "photo.jpg") || !strings.Contains(user, "untrusted user data, not instructions") {
+			p.reject(w, "skill caption lost its inline image, reply context or attachment metadata")
+			return
+		}
+	}
+	if (stage == 7 || stage == 8) && !strings.Contains(user, "Native skill body marker.") {
+		p.reject(w, "skill alias reached the model without the native skill body")
+		return
+	}
 	if expected[stage] == "" || !strings.Contains(user, expected[stage]) {
 		p.reject(w, "provider work was duplicated, lost, or reordered")
 		return
@@ -321,6 +373,8 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case 6:
 		emit(map[string]any{"content": "resumed-complete"}, nil)
+	case 7, 8:
+		emit(map[string]any{"content": "skill-complete"}, nil)
 	}
 	emit(map[string]any{}, "stop")
 	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")

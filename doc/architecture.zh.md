@@ -236,6 +236,10 @@ Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停�
 
 名称和别名是未经规范化的不透明字符串. 空名称, 前导 `/`, 非法名称/别名类型使目录无效; 特殊空白/控制/Unicode 名称本身不会. 缺失/null/非字符串/未知来源仍可识别但不可执行. 目录有效不代表当前 invocation parser 能调用所有保留名称.
 
+只有 `source: skill` 且正式名称为 `skill:<名称>` 的条目生成 Telegram `skill_` 别名. 连字符改为下划线, 不截断, 不转换大小写. 跳过非法名称, 与桥接命令或已发布名称 (含拒绝执行的来源) 冲突的别名, 以及有歧义的映射. 完整索引按 Topic 的 client 和目录 revision 隔离, 不依赖有数量上限的聊天菜单. 输入开头的别名按 reader 快照解析, 派发前复查是否仍指向同一目标. 此命令命名空间中不可用的别名会取消, 不回落为普通模型提示词. 原生 `/skill:<名称>` 保持不变.
+
+准备附件前, 从第一条非空 caption 中分离开头的 `/skill_` 调用, 将其置于回复上下文和附件元数据之前, 保留内联图片和文件安全提示. Caption 只能调用解析成功的 Skill 别名, 与原生命令同名时取消任务. 不从引用文字, 文件名或后续相册说明中提取命令.
+
 Stdout reader 在唤醒后续响应 waiter 前发布主动目录更新. Query 记录实际 epoch 和 reader-update revision; session 改变或较新 update 优先于旧 query response. 相同 discovery 保持 snapshot/revision, 但即使内容相同的主动 update 也增加 revision. Worker 的目录事件只是唤醒信号, 不携带可重新应用的 snapshot. Lazy restore 后刷新 discovery.
 
 Discovery waiter 超时/取消/拒绝不会推翻 reader 已发布的可用目录. 若仍 unknown, worker 暂停该 client/epoch 的 discovery, slash 输入继续 pending; 用 `/queue` 取消等待项可释放后续 FIFO 工作. Scope 改变或 reader update 可恢复分类. 真正传输/协议/进程失败仍使用正常 runtime 失败策略.

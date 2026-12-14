@@ -607,6 +607,16 @@ func TestMain(m *testing.M) {
 				map[string]any{"name": omp.MigrationHandoffCommand, "source": "extension"},
 			)
 		}
+		if nativeMode == "skills" {
+			nativeCommands = append(nativeCommands,
+				map[string]any{"name": "skill:ui-bin-builder", "source": "skill", "description": "Build a gallery", "aliases": []string{"skill:secondary"}},
+				map[string]any{"name": "skill:fake", "source": "file"},
+				map[string]any{"name": "skill:extension-switch", "source": "extension"},
+				map[string]any{"name": "skill:tool/one", "source": "skill"},
+				map[string]any{"name": "skill:Mixed", "source": "skill"},
+				map[string]any{"name": "skill:" + strings.Repeat("z", 27), "source": "skill"},
+			)
+		}
 		if nativeMode == "bootstrap" {
 			nativeCommands = []map[string]any{
 				{"name": "shake", "aliases": []string{"jiggle", "bad-alias"}, "source": "builtin", "description": "Fixture builtin description"},
