@@ -55,6 +55,16 @@ type askQuestion struct {
 	Header   string      `json:"header"`
 	Options  []askOption `json:"options"`
 	Multi    bool        `json:"multi"`
+	position string
+}
+
+// Keep the counter on a display copy, separate from the native header.
+func (a *askRequest) displayQuestion() askQuestion {
+	q := a.questions[a.question]
+	if len(a.questions) > 1 {
+		q.position = fmt.Sprintf(" %d/%d", a.question+1, len(a.questions))
+	}
+	return q
 }
 
 type askOption struct {
@@ -325,7 +335,7 @@ func (w *worker) pauseAsk() {
 func (w *worker) cancelAskInteraction(a *askRequest) {
 	receipt := ""
 	if (a.method == "ask" || a.form != nil) && a.cancelledText == "" && a.question < len(a.questions) && (a.messageID != 0 || a.cancel != nil) {
-		question := a.questions[a.question]
+		question := a.displayQuestion()
 		receipt = w.askQuestionText(question, 0, len(question.Options), "**"+w.tr(i18n.Msg.Canceled)+"**")
 		if a.inlineInput && a.inputToken != "" {
 			receipt += "\n" + askMarkerPrefix + a.inputToken + "]"
@@ -352,8 +362,7 @@ func (w *worker) renderAsk(a *askRequest) {
 		return
 	}
 	a.token = rand.Text()
-	question := a.questions[a.question]
-	question.Header = fmt.Sprintf("Ask · %d/%d\n%s", a.question+1, len(a.questions), question.Header)
+	question := a.displayQuestion()
 	start, end := 0, 0
 	if !a.input {
 		if len(a.pages) == 0 {
@@ -718,7 +727,7 @@ func (w *worker) advanceAsk(a *askRequest) {
 	}
 
 	// Freeze this question before the mutable request advances to another message.
-	question := a.questions[a.question]
+	question := a.displayQuestion()
 	text := ""
 	if !a.inlineInput {
 		text = w.askQuestionText(question, 0, len(question.Options), w.askAnswerFooter(a))
@@ -810,7 +819,7 @@ func (w *worker) advanceAskForm(a *askRequest) {
 	}
 	text := ""
 	if !a.inlineInput {
-		text = w.askQuestionText(question, 0, len(question.Options), w.askAnswerFooter(a))
+		text = w.askQuestionText(a.displayQuestion(), 0, len(question.Options), w.askAnswerFooter(a))
 	}
 	messageID := a.messageID
 	w.invalidateAskInteraction(a)

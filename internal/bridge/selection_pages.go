@@ -83,10 +83,7 @@ func (w *worker) selectionPageText(q askQuestion, p selectionPage, page, count i
 	if history != "" {
 		text = strings.TrimPrefix(askLiteral(history, 600), "\n") + "\n"
 	}
-	text += "**" + w.tr(i18n.Msg.AskQuestion) + "**" + askLine(askLiteral(q.Question, 700))
-	if q.Header != "" {
-		text += askLine(askLiteral(q.Header, 200))
-	}
+	text += w.askQuestionIntro(q)
 	if p.text != "" {
 		// Long backtick runs can triple encoded fence size; this budget never clips.
 		text += "\n**" + w.tr(i18n.Msg.AskOptions) + "**" + askLine(askLiteral(p.text, 3*len(p.text)+16))
