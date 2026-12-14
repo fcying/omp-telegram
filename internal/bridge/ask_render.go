@@ -43,16 +43,21 @@ func askLine(rendered string) string {
 	return "\n" + strings.TrimPrefix(rendered, "\n")
 }
 
+func (w *worker) askQuestionIntro(q askQuestion) string {
+	text := "**" + w.tr(i18n.Msg.AskQuestion) + q.position + "**" + askLine(askLiteral(q.Question, 700))
+	if q.Header != "" {
+		text += askLine(askLiteral(q.Header, 200))
+	}
+	return text
+}
+
 // Reserve the footer before spending space on optional explanations and previews.
 func (w *worker) askQuestionText(q askQuestion, start, end int, footer string) string {
 	return w.askQuestionTextBudget(q, start, end, footer, 3700, true)
 }
 
 func (w *worker) askQuestionTextBudget(q askQuestion, start, end int, footer string, limit int, completed bool) string {
-	text := "**" + w.tr(i18n.Msg.AskQuestion) + "**" + askLine(askLiteral(q.Question, 700))
-	if q.Header != "" {
-		text += askLine(askLiteral(q.Header, 200))
-	}
+	text := w.askQuestionIntro(q)
 	start, end = max(0, start), min(end, len(q.Options))
 	omitted := false
 	if completed && start < end {

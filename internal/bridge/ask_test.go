@@ -241,6 +241,13 @@ func askTestResponseOperation(t *testing.T, w *worker) operationResult {
 	}
 }
 
+func requireAskHeading(t *testing.T, body, heading string) {
+	t.Helper()
+	if !strings.HasPrefix(body, "<b>"+heading+"</b>\n") || strings.Contains(body, "Ask · ") {
+		t.Fatalf("expected %q as the question heading without a separate counter: %q", heading, body)
+	}
+}
+
 func TestAskPendingBodyShowsCompleteOptionsWithNumberButtons(t *testing.T) {
 	w, f, _ := askTestWorker(t)
 	askTestOpen(t, w, "details", map[string]any{
@@ -252,6 +259,7 @@ func TestAskPendingBodyShowsCompleteOptionsWithNumberButtons(t *testing.T) {
 	})
 	messageID := w.ask.messageID
 	body, rows := pickerView(t, f)
+	requireAskHeading(t, body, "Question")
 	for _, want := range []string{"Choose an approach", "1. Alpha", "2. Beta\n  second line", "3. Gamma", "Second option details\n\n  indented explanation", "Preview line\n  preview continuation"} {
 		if !strings.Contains(html.UnescapeString(body), want) {
 			t.Fatalf("pending question lost %q: %q", want, body)
@@ -276,6 +284,7 @@ func TestAskPendingBodyShowsCompleteOptionsWithNumberButtons(t *testing.T) {
 		t.Fatalf("numeric option changed the raw answer: %+v", responses)
 	}
 	body = askTestReceipt(t, w, f, messageID)
+	requireAskHeading(t, body, "Question")
 	if !strings.Contains(body, "1. Alpha") || !strings.Contains(body, "2. Beta") || !strings.Contains(body, "Your choice") {
 		t.Fatalf("completed question lost its option history: %q", body)
 	}
@@ -346,17 +355,25 @@ func TestAskMultiSelectionKeepsCrossPageStateAndRawLabels(t *testing.T) {
 func TestAskCombinedAnswersStayInOriginalTurn(t *testing.T) {
 	w, f, trace := askTestWorker(t)
 	root, turn, client := w.rootRequestID, w.turn, w.client
+	topic := askTestQuestion("topic", "Which topic?", false, "Programming", "Investing")
+	topic["header"] = "Original hint"
 	askTestOpen(t, w, "combined",
-		askTestQuestion("topic", "Which topic?", false, "Programming", "Investing"),
+		topic,
 		askTestQuestion("features", "Which features?", true, "Auth", "Billing", "Search"),
 		askTestQuestion("language", "Which language?", false, "Go", "Rust"))
 	topicID := w.ask.messageID
+	pending, _ := pickerView(t, f)
+	requireAskHeading(t, pending, "Question 1/3")
 	askTestClick(t, w, f, "Programming")
 	featuresID := w.ask.messageID
 	if featuresID == topicID {
 		t.Fatal("next extension question overwrote the first question")
 	}
 	topicReceipt := askTestReceipt(t, w, f, topicID)
+	requireAskHeading(t, topicReceipt, "Question 1/3")
+	if !strings.Contains(pending, "Original hint") || !strings.Contains(topicReceipt, "Original hint") {
+		t.Fatal("the question counter replaced the native header")
+	}
 	if !strings.Contains(topicReceipt, "Which topic?") || !strings.Contains(topicReceipt, "2. Investing") ||
 		!strings.Contains(topicReceipt, "<b>Your choice</b>\n<code>1. Programming</code>") {
 		t.Fatalf("first question lost its options or submitted choice: %q", topicReceipt)
@@ -372,6 +389,7 @@ func TestAskCombinedAnswersStayInOriginalTurn(t *testing.T) {
 		t.Fatal("third extension question reused a previous question message")
 	}
 	featuresReceipt := askTestReceipt(t, w, f, featuresID)
+	requireAskHeading(t, featuresReceipt, "Question 2/3")
 	_, selected, _ := strings.Cut(featuresReceipt, "<b>Your choice</b>")
 	if !strings.Contains(featuresReceipt, "2. Billing") || !strings.Contains(selected, "1. Auth\n3. Search") || strings.Contains(selected, "Billing") {
 		t.Fatalf("confirmed multi-choice receipt differs from final selections: %q", featuresReceipt)
@@ -383,6 +401,7 @@ func TestAskCombinedAnswersStayInOriginalTurn(t *testing.T) {
 	}
 	askTestReply(t, w, 200, 7, 11, "  Elixir  ", prompt)
 	languageReceipt := askTestReceipt(t, w, f, languageID)
+	requireAskHeading(t, languageReceipt, "Question 3/3")
 	if !strings.Contains(languageReceipt, "Which language?") || !strings.Contains(languageReceipt, "Custom answer: Elixir") {
 		t.Fatalf("custom answer was not retained on its original question: %q", languageReceipt)
 	}

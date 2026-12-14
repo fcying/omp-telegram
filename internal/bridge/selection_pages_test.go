@@ -135,6 +135,11 @@ func TestSelectionPageTextKeepsLiteralPayloadWithinTelegramBudget(t *testing.T) 
 				Question: strings.Repeat("question **raw** <tag> 😀\n", 100),
 				Header:   strings.Repeat("header `raw`\n", 100),
 			}
+			request := askRequest{questions: []askQuestion{{}, question}, question: 1}
+			heading := "<b>Question 2/2</b>"
+			if language == i18n.Chinese {
+				heading = "<b>问题 2/2</b>"
+			}
 			for name, option := range map[string]askOption{
 				"multiline": {
 					Label:       "  **bold** [Other](tg://user?id=8) <script>😀\n\n label  ",
@@ -153,8 +158,11 @@ func TestSelectionPageTextKeepsLiteralPayloadWithinTelegramBudget(t *testing.T) 
 							{history: strings.Repeat("chosen **raw** 😀\n", 100), footer: "Cancel"},
 							{footer: askLiteral(strings.Repeat("custom 😀\n", 100), 500)},
 						} {
-							text := w.selectionPageText(question, page, index, len(pages), context.history, context.footer)
+							text := w.selectionPageText(request.displayQuestion(), page, index, len(pages), context.history, context.footer)
 							rendered := telegram.ConvertMarkdown(text)
+							if !strings.Contains(rendered, heading) {
+								t.Fatalf("page %d lost question heading %q", index, heading)
+							}
 							_, optionsHTML, found := strings.Cut(rendered, "<b>"+w.tr(i18n.Msg.AskOptions)+"</b>")
 							optionsHTML = strings.TrimLeft(optionsHTML, "\n")
 							literal := ""
@@ -195,7 +203,7 @@ func TestSelectionPageKeepsCompactSpacingAndOriginalBlankLines(t *testing.T) {
 	}
 	options[0].Label = "First\n\n  original second line"
 	pages := selectionPages(options)
-	text := w.selectionPageText(askQuestion{Question: "Choose", Header: "Ask · 1/1"}, pages[0], 0, len(pages), "Earlier choice", "**Custom answer**\ncustom")
+	text := w.selectionPageText(askQuestion{Question: "Choose", Header: "Selection hint"}, pages[0], 0, len(pages), "Earlier choice", "**Custom answer**\ncustom")
 	rendered := telegram.ConvertMarkdown(text)
 	before, rest, found := strings.Cut(rendered, "<pre>")
 	payload, after, closed := strings.Cut(rest, "</pre>")

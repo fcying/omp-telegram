@@ -283,8 +283,13 @@ func TestGroupAskCustomReplyClearsForceReply(t *testing.T) {
 func TestPrivateFormTextUsesQuestionAsReplyPrompt(t *testing.T) {
 	w, f, _ := privateAskTestWorker(t)
 	askTestEvent(t, w, map[string]any{"id": "choice-and-text", "method": "form", "html": "<form>" + askFormRegressionRadio + `<label>Notes <input name="notes" required></label></form>`})
+	firstID := w.ask.messageID
+	body, _ := pickerView(t, f)
+	requireAskHeading(t, body, "Question 1/2")
 	askTestClick(t, w, f, "Second choice")
+	requireAskHeading(t, askTestReceipt(t, w, f, firstID), "Question 1/2")
 	prompt := askTestPrompt(t, f)
+	requireAskHeading(t, prompt.Text, "Question 2/2")
 	if !w.ask.inlineInput || prompt.MessageID != w.ask.messageID || prompt.MessageID != w.ask.inputID {
 		t.Fatalf("text question is not the reply target: prompt=%d question=%d input=%d", prompt.MessageID, w.ask.messageID, w.ask.inputID)
 	}
@@ -315,8 +320,10 @@ func TestPrivateFormTextInvalidReplyUsesNewQuestion(t *testing.T) {
 	w, f, _ := privateAskTestWorker(t)
 	askTestEvent(t, w, map[string]any{"id": "text-retry", "method": "form", "html": `<form><label>Code <input name="code" pattern="ok" required></label></form>`})
 	old := askTestPrompt(t, f)
+	requireAskHeading(t, old.Text, "Question")
 	askTestReply(t, w, 200, 7, 11, "bad", old)
 	retry := askTestPrompt(t, f)
+	requireAskHeading(t, retry.Text, "Question")
 	if retry.MessageID == old.MessageID || retry.MessageID != w.ask.messageID || retry.MessageID != w.ask.inputID {
 		t.Fatalf("invalid text did not create a new reply target: old=%d retry=%d", old.MessageID, retry.MessageID)
 	}
