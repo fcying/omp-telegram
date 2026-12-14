@@ -30,7 +30,7 @@ func TestPrepareReturnsStableErrorIdentities(t *testing.T) {
 		text     string
 	}{
 		{"empty album", nil, ErrAlbumNoAttachments, "album has no attachments"},
-		{"invalid member", []telegram.Message{{Text: "not an attachment"}}, ErrAlbumMemberNotPhotoDocument, "album member is not a photo or document"},
+		{"invalid member", []telegram.Message{{Text: "not an attachment"}}, ErrUnsupportedAlbumMember, "album member is not a photo, video or document"},
 		{"missing file ID", []telegram.Message{{Document: &telegram.Document{}}}, ErrAttachmentMissingFileIDExceedsMBDownloadLimit, "attachment is missing a file ID or exceeds the 20 MB download limit"},
 		{"oversized attachment", []telegram.Message{{Document: &telegram.Document{FileID: "file", FileSize: MaxDownloadBytes + 1}}}, ErrAttachmentMissingFileIDExceedsMBDownloadLimit, "attachment is missing a file ID or exceeds the 20 MB download limit"},
 	} {

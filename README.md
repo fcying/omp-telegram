@@ -411,7 +411,7 @@ Completed assistant messages are sent immediately, even with progress off. With 
 
 ### Follow-up input
 
-Click **Follow-up**, then reply to the bot's ForceReply prompt with nonempty text, a photo or a file; attachments may include a caption and use the normal attachment limits. An album is queued as one task. Only the clicking user's reply to that particular prompt in the same chat/topic is accepted as a separate queued task. Opening the prompt does not pause the running task. After acceptance, the bot confirms that the follow-up was queued. A full queue or empty/unsupported reply does not consume a new request, so you can retry while it is valid. If attachment download or preparation fails after acceptance, the task fails without automatic replay; open a new Follow-up request to retry.
+Click **Follow-up**, then reply to the bot's ForceReply prompt with nonempty text, a photo, a video or a file; attachments may include a caption and use the normal attachment limits. An album is queued as one task. Only the clicking user's reply to that particular prompt in the same chat/topic is accepted as a separate queued task. Opening the prompt does not pause the running task. After acceptance, the bot confirms that the follow-up was queued. A full queue or empty/unsupported reply does not consume a new request, so you can retry while it is valid. If attachment download or preparation fails after acceptance, the task fails without automatic replay; open a new Follow-up request to retry.
 
 In private chats, the prompt includes **Cancel**, which revokes only that input request, never an already queued task. Acceptance replaces the waiting instructions with a short queued status and removes its buttons; clicking **Cancel** shows only the cancelled status. Neither sends a separate confirmation or closing message. Groups retain selective ForceReply and a separate queued/completion receipt. All prompts and replies remain, preserving quoted references instead of leaving `Deleted message`. UI updates are best-effort and do not wait for queued task execution.
 
@@ -536,7 +536,11 @@ Unknown or ambiguous account information omits quota rather than showing another
 
 ## Attachments
 
-Send photos or documents with Telegram's attachment button. Add a caption describing what OMP should do; without one, the attachment metadata is still submitted to OMP as a task, but the bridge does not add task instructions. A photo or document album is handled as one task, with up to 10 files and the first non-empty caption.
+Send photos, videos or documents with Telegram's attachment button. Add a caption describing what OMP should do; without one, the attachment metadata is still submitted to OMP as a task, but the bridge does not add task instructions. An album, including a mix of photos and videos, is handled as one task with up to 10 files and the first non-empty caption.
+
+**Download limit: 20 MB per file (20,000,000 bytes).** This is a [Telegram cloud Bot API limit](https://core.telegram.org/bots/faq#how-do-i-download-files), not an OMP limit. Telegram may let you send a larger file, but the bot cannot download it. Sending a video as a document does not bypass the limit. Compress or split oversized files before sending.
+
+For regular Telegram videos (not round video notes), OMP receives the saved file path, not inline frames. The bridge does not transcode videos or extract frames. Video analysis depends on the tools available to OMP.
 
 Start the caption with a Skill alias, e.g. `/skill_ui_bin_builder build a gallery`, to run it with the attachment. Only `/skill_` aliases invoke skills from captions. Other commands such as `/stop` remain caption text.
 
@@ -556,7 +560,7 @@ Incoming attachments are stored under `storage.data_dir/attachments/inbox/` and 
 
 Reply to a Telegram message to include one level of quoted context with ordinary text, attachments, or `/review`. Selected quote text takes precedence; long quotes may be truncated without truncating your current message.
 
-Replied photos and documents are described, not downloaded again. Reply chains are not expanded, and the final response still replies to your current message.
+Replied photos, videos and documents are described, not downloaded again. Reply chains are not expanded, and the final response still replies to your current message.
 
 ## Sessions and Recovery
 

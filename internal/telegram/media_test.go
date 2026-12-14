@@ -35,6 +35,9 @@ func TestDownloadRejectsUnsafePathsAndCleansPartial(t *testing.T) {
 			if err == nil {
 				t.Fatal("download unexpectedly succeeded")
 			}
+			if path == "photos/file" && !errors.Is(err, ErrDownloadTooLarge) {
+				t.Fatalf("streamed size error = %v", err)
+			}
 			if _, err := os.Stat(destination); !os.IsNotExist(err) {
 				t.Fatalf("partial file remains: %v", err)
 			}

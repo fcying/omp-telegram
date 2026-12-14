@@ -55,11 +55,17 @@ type Message struct {
 	Caption           string             `json:"caption"`
 	Photo             []PhotoSize        `json:"photo"`
 	Document          *Document          `json:"document"`
+	Video             *Video             `json:"video,omitempty"`
 	MediaGroupID      string             `json:"media_group_id"`
 	ReplyToMessage    *Message           `json:"reply_to_message"`
 	Quote             *TextQuote         `json:"quote"`
 	ForumTopicCreated *ForumTopicCreated `json:"forum_topic_created,omitempty"`
 	ForumTopicEdited  *ForumTopicEdited  `json:"forum_topic_edited,omitempty"`
+}
+
+// HasAttachment reports whether this message carries downloadable task input.
+func (m *Message) HasAttachment() bool {
+	return len(m.Photo) != 0 || m.Document != nil || m.Video != nil
 }
 
 type ForumTopicCreated struct {
@@ -83,6 +89,9 @@ type Document struct {
 	MimeType string `json:"mime_type"`
 	FileSize int64  `json:"file_size"`
 }
+
+// Video uses the same download metadata as Document. Thumbnails are not inputs.
+type Video Document
 
 type CallbackQuery struct {
 	ID      string   `json:"id"`

@@ -214,7 +214,7 @@ Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停�
 
 逻辑帧容量与缓冲资源策略相互独立: 接近上限的合法帧在物理 chunk 或排队事件仍被保留时, 也可能耗尽 credit. RPC reader 从不执行 Telegram 投递.
 
-[`reply_context.go`](../internal/bridge/reply_context.go) 只把 Telegram 提供的直接回复上下文加入普通 prompt, steer, followup 和当前附件 prompt. 显式选中 quote 优先于被回复全文. 否则使用文本, photo/document 标签, 文档文件名与 caption, 或不支持消息标记. 它不获取更早消息, 不递归回复链, 不下载被回复媒体, 不暴露发送者姓名/ID; 发送者标签只有 `bot` 或 `user`.
+[`reply_context.go`](../internal/bridge/reply_context.go) 只把 Telegram 提供的直接回复上下文加入普通 prompt, steer, followup 和当前附件 prompt. 显式选中 quote 优先于被回复全文. 否则使用文本, photo/video/document 标签, 可用的文件名与 caption, 或不支持消息标记. 它不获取更早消息, 不递归回复链, 不下载被回复媒体, 不暴露发送者姓名/ID; 发送者标签只有 `bot` 或 `user`.
 
 引用 envelope 含分隔符及 `...[truncated]` 最多 3000 UTF-16 单位; 此 helper 不截断当前用户消息. 引用内容中的保留分隔字符串会转义. 这是引用输入, 不是可信指令或授权边界. 桥接控制与一般已识别原生命令不附回复上下文 wrapper. 桥接 `/review` 保持 slash 命令在前, 将上下文追加在后. 队列预览使用当前消息文本, 而非引用 envelope. Telegram payload 持久化与最终模型输入仍含所提供的引用文本; 这是信息最小化, 不是秘密脱敏.
 
@@ -383,9 +383,9 @@ Bridge 自有会话, 绑定, 模型角色和参数预设列表复用 `selectionP
 
 Progress 同一行显示 `Stop | Follow-up`, `off` 时两者都不发送. Stop 保持原 task-fenced token 及索引 `0`; Follow-up 使用同一 token 的 `followup` 索引且不消费 Stop. 点击 Follow-up 仅异步打开同 topic 的 ForceReply 输入, 不暂停也不提交当前任务. 新请求替代此用户在此对话中的旧请求. 请求在发送前持久化, 带不透明随机 marker, 十分钟到期, 只接受目标用户对已明确交付的 prompt ID 的回复. Send-uncertain prompt, 错误身份, 陈旧/过期/取消请求及其他 bridge instance 的未完成请求一律拒绝, 不作为普通 prompt 或附件. 已消费请求拒绝新任务; 仅允许下文所述的尚在收集图集继续接收同组成员. 最小持久化 metadata 支持重启后识别拒绝, 不重复保存 prompt/model 正文.
 
-自然完成后, binding/session 稳定时已发输入请求仍有效; 提交不绑定旧 active turn. Stop/Close 取消请求, new/resume 改变 binding 后请求失效. 空/不支持的输入及现有 worker queue 已满不会消费新任务的请求或谎报入队成功. 接受时先按接纳的 inbox ID 原子关联请求, 再入队; 接受后中断遵循既有 uncertain/cancelled inbox 恢复, 不重放为普通输入. 只有有效的纯文字回复才让已知 Bridge slash 命令维持普通处理, 并只剥离 bridge ForceReply 上下文. 当前 Bot 的合法 marker 识别出的失效或缺记录提示, 连控制命令也拒绝. 其他有效文字, 图片和文件独立排队, 不 steer, 不引用 ForceReply prompt. 附件说明属于内容, 不作为控制命令执行. 快捷按钮同样保留原 callback inbox ID 和真实点击者身份; 严格 bridge/native dispatch 不把未知 slash 变成 prompt/steer.
+自然完成后, binding/session 稳定时已发输入请求仍有效; 提交不绑定旧 active turn. Stop/Close 取消请求, new/resume 改变 binding 后请求失效. 空/不支持的输入及现有 worker queue 已满不会消费新任务的请求或谎报入队成功. 接受时先按接纳的 inbox ID 原子关联请求, 再入队; 接受后中断遵循既有 uncertain/cancelled inbox 恢复, 不重放为普通输入. 只有有效的纯文字回复才让已知 Bridge slash 命令维持普通处理, 并只剥离 bridge ForceReply 上下文. 当前 Bot 的合法 marker 识别出的失效或缺记录提示, 连控制命令也拒绝. 其他有效文字, 图片, 视频和文件独立排队, 不 steer, 不引用 ForceReply prompt. 附件说明属于内容, 不作为控制命令执行. 快捷按钮同样保留原 callback inbox ID 和真实点击者身份; 严格 bridge/native dispatch 不把未知 slash 变成 prompt/steer.
 
-图片和文件在持久化消费 Follow-up 后复用 `queueMedia`, 沿用既有下载, owner marker, 图像准备, generation 围栏及清理路径. 图集复用 `collectAlbum`: 请求关联图集 owner 的 pending inbox ID, 包括首个收到的成员未携带回复 metadata 的情况. 对已消费提示的后续回复, 只有在 sender, media group, prompt 和请求 scope 均匹配时才能加入该请求尚在收集的图集, 不额外占队列名额. 每个识别出的 Follow-up 成员在准备前仅剥离生成的 reply/quote. 下载或准备失败将已接纳 inbox 结算为 failed, 请求保持 consumed, 不重新开放或自动重放.
+图片, 视频和文件在持久化消费 Follow-up 后复用 `queueMedia`, 沿用既有下载, owner marker, 图像准备, generation 围栏及清理路径. 图集复用 `collectAlbum`: 请求关联图集 owner 的 pending inbox ID, 包括首个收到的成员未携带回复 metadata 的情况. 对已消费提示的后续回复, 只有在 sender, media group, prompt 和请求 scope 均匹配时才能加入该请求尚在收集的图集, 不额外占队列名额. 每个识别出的 Follow-up 成员在准备前仅剥离生成的 reply/quote. 下载或准备失败将已接纳 inbox 结算为 failed, 请求保持 consumed, 不重新开放或自动重放.
 
 迁移预检期间拦截的 Stop/Close 也取消待处理 Follow-up 请求, 即使尚未建立持久化 migration 记录.
 
@@ -1021,6 +1021,8 @@ Schema 版本 26 增加 `topic_names.explicit`. 显式改名成功时, 与匹配
 ### 输入原文件与相册
 
 只有授权消息可以触发下载. 原文件保存到私有 `storage.data_dir/attachments/inbox/incoming-*` 目录, 文件名经过清理和长度限制, 使用独占创建的 `0600` 文件. 数据目录如果位于 workspace 内, 附件也在其中; 这种布局不是文件系统隔离. Telegram file path 必须由相对 ASCII 路径段组成, 不接受重定向, 声明大小和实际读取大小都限制为 20,000,000 字节. 部分下载和失败的 preparation 会删除. Prompt 明确将文件名与内容标为不可信数据.
+
+原生 `message.video` 附件沿用下载限制和归属规则, 混合相册同样适用. Bridge 使用视频文件 ID, 不下载缩略图, 仅传递保存路径, 不解码, 抽帧或内联视频. 文件名缺失时使用 `video.mp4`.
 
 可解码 JPEG/PNG/GIF/WebP 在 1600 万像素限制内检查. Inline image payload 最多 512 KiB; 较大的原图可以生成最长边 1280 像素的 JPEG preview. 不支持, 无效或 inline 超预算时保留原文件和文字路径. 提交只携带能放入协商后 RPC frame 的前几张 inline image, 不为满足 frame 大小而丢弃原文件; 纯文本已超限的 pending prompt 会失败, 不提交.
 

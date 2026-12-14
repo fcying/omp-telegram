@@ -109,6 +109,98 @@ func testPNG(t *testing.T) []byte {
 	return b.Bytes()
 }
 
+func TestNativeVideoWithoutCaptionIsSavedNotInlined(t *testing.T) {
+	dataDir := t.TempDir()
+	f, db, send := setupBridgeWithDataDir(t, dataDir)
+	// Even decodable bytes in a video must not enter the image path.
+	data := testPNG(t)
+	f.mu.Lock()
+	f.files = map[string][]byte{"clip": data}
+	f.mu.Unlock()
+	send(update(1, 11, "/new "+t.TempDir()))
+	waitBinding(t, db, 11)
+	var u telegram.Update
+	requireStoreOK(t, json.Unmarshal([]byte(`{"update_id":2,"message":{"message_id":2,"message_thread_id":11,"from":{"id":7},"chat":{"id":-10},"video":{"file_id":"clip","width":640,"height":360,"duration":2,"thumbnail":{"file_id":"preview"}}}}`), &u))
+	send(u)
+	waitInputDone(t, db, 2)
+	waitFor(t, func() bool { return f.has(11, "Video saved locally") })
+	if f.has(11, "image=") || !f.has(11, "video.mp4") || !f.has(11, "untrusted user data") {
+		t.Fatal("video was inlined or lost its path or safety warning")
+	}
+	files, err := filepath.Glob(filepath.Join(dataDir, "attachments", "inbox", "incoming-*", "video.mp4"))
+	requireStoreOK(t, err)
+	if len(files) != 1 {
+		t.Fatalf("expected one saved video, got %v", files)
+	}
+	got, err := os.ReadFile(files[0])
+	requireStoreOK(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("video bytes changed")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.downloadRequests != 1 {
+		t.Fatal("unexpected video thumbnail download")
+	}
+}
+
+func TestNativeVideoTooLargeWarnsBeforeDownload(t *testing.T) {
+	f, db, send := setupBridgeWithDataDir(t, t.TempDir())
+	send(update(1, 11, "/new "+t.TempDir()))
+	waitBinding(t, db, 11)
+	u := update(2, 11, "")
+	u.Message.Video = &telegram.Video{FileID: "large", FileSize: media.MaxDownloadBytes + 1}
+	send(u)
+	waitFor(t, func() bool { return f.has(11, "20 MB download limit") })
+	var state string
+	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=2").Scan(&state))
+	if state != "failed" {
+		t.Fatalf("oversized video state = %s", state)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fileRequests != 0 || f.downloadRequests != 0 {
+		t.Fatal("requested oversized video from Telegram")
+	}
+}
+
+func TestNativeVideoMixedAlbumKeepsPhotoAndVideo(t *testing.T) {
+	dataDir := t.TempDir()
+	f, db, send := setupBridgeWithDataDir(t, dataDir)
+	photo := testPNG(t)
+	f.mu.Lock()
+	f.files = map[string][]byte{"clip": []byte("original clip"), "still": photo}
+	f.mu.Unlock()
+	send(update(1, 11, "/new "+t.TempDir()))
+	waitBinding(t, db, 11)
+	first := update(2, 11, "")
+	first.Message.MediaGroupID = "mixed"
+	first.Message.Video = &telegram.Video{FileID: "clip", FileName: "../clip.mov", FileSize: media.MaxDownloadBytes}
+	first.Message.Caption = "compare with still"
+	second := update(3, 11, "")
+	second.Message.MediaGroupID = "mixed"
+	second.Message.Photo = []telegram.PhotoSize{{FileID: "still"}}
+	second.Message.Caption = "later caption"
+	send(first)
+	send(second)
+	waitInputDone(t, db, 2)
+	waitInputDone(t, db, 3)
+	waitFor(t, func() bool { return f.has(11, "image=8x8; Telegram album:\ncompare with still") })
+	if !f.has(11, "001-clip.mov") || !f.has(11, "002-photo.jpg") || f.has(11, "later caption") || f.has(11, "../clip.mov") {
+		t.Fatal("mixed album lost ordered filenames or changed caption selection")
+	}
+	files, err := filepath.Glob(filepath.Join(dataDir, "attachments", "inbox", "incoming-*", "001-clip.mov"))
+	requireStoreOK(t, err)
+	if len(files) != 1 {
+		t.Fatal("mixed album did not save its video")
+	}
+	got, err := os.ReadFile(files[0])
+	requireStoreOK(t, err)
+	if string(got) != "original clip" {
+		t.Fatal("mixed album changed the original video")
+	}
+}
+
 func TestNativePhotoCaptionReachesImagePrompt(t *testing.T) {
 	dataDir := t.TempDir()
 	f, db, send := setupBridgeWithDataDir(t, dataDir)
@@ -2015,7 +2107,7 @@ func TestMediaPreparationErrorKeepsExternalDetailsUnchanged(t *testing.T) {
 		english, chinese string
 	}{
 		{media.ErrAlbumNoAttachments, "album has no attachments", "相册没有附件"},
-		{media.ErrAlbumMemberNotPhotoDocument, "album member is not a photo or document", "相册项目不是照片或文档"},
+		{media.ErrUnsupportedAlbumMember, "album member is not a photo, video or document", "相册项目不是照片, 视频或文档"},
 		{media.ErrCannotOpenIncomingAttachmentDirectory, "cannot open incoming attachment directory", "无法打开传入附件目录"},
 		{media.ErrCannotCreateAttachmentDirectory, "cannot create attachment directory", "无法创建附件目录"},
 		{media.ErrCannotOpenAttachmentDirectory, "cannot open attachment directory", "无法打开附件目录"},

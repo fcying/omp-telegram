@@ -330,7 +330,7 @@ func (w *worker) routeFollowupInput(in *incoming) bool {
 		}
 		return true
 	}
-	hasAttachment := len(message.Photo) != 0 || message.Document != nil
+	hasAttachment := message.HasAttachment()
 	albumID := albumKey{group: message.MediaGroupID, user: message.From.ID}
 	if hasAttachment && message.MediaGroupID != "" && r.State == "consumed" &&
 		w.followupInputScope(r, time.Now()) && reply.MessageID == r.PromptID {

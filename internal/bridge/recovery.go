@@ -242,7 +242,7 @@ func (b *Bridge) cancelPendingPrompts(reason string) error {
 }
 
 func deferredPrompt(message *telegram.Message, botUsername string) bool {
-	if len(message.Photo) != 0 || message.Document != nil {
+	if message.HasAttachment() {
 		return true
 	}
 	text := strings.TrimSpace(message.Text)

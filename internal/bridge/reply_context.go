@@ -17,6 +17,7 @@ const (
 	replyContextKindQuote       = "quote"
 	replyContextKindText        = "text"
 	replyContextKindPhoto       = "photo"
+	replyContextKindVideo       = "video"
 	replyContextKindDocument    = "document"
 	replyContextKindUnsupported = "unsupported"
 )
@@ -62,6 +63,10 @@ func extractReplyContext(message *telegram.Message) ReplyContext {
 		ctx.Text = replyText
 	case len(reply.Photo) != 0:
 		ctx.Kind = replyContextKindPhoto
+		ctx.Text = caption
+	case reply.Video != nil:
+		ctx.Kind = replyContextKindVideo
+		ctx.MediaName = reply.Video.FileName
 		ctx.Text = caption
 	case reply.Document != nil:
 		ctx.Kind = replyContextKindDocument
@@ -122,11 +127,16 @@ func replyContextBody(ctx ReplyContext) string {
 			body += "\nCaption:\n" + text
 		}
 		return body
-	case replyContextKindDocument:
-		body := "[Document]"
-		if name := strings.TrimSpace(ctx.MediaName); name != "" {
-			body = "[Document: " + escapeReplyContextField(ctx.MediaName) + "]"
+	case replyContextKindDocument, replyContextKindVideo:
+		label := "Document"
+		if ctx.Kind == replyContextKindVideo {
+			label = "Video"
 		}
+		name := strings.TrimSpace(ctx.MediaName)
+		if name != "" {
+			label += ": " + escapeReplyContextField(ctx.MediaName)
+		}
+		body := "[" + label + "]"
 		if text != "" {
 			body += "\nCaption:\n" + text
 		}

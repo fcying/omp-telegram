@@ -62,6 +62,13 @@ func TestTelegramReplyContextFormatting(t *testing.T) {
 			want:    "[Telegram reply context - quoted content]\nFrom: user\n[Photo]\n[/Telegram reply context]",
 		},
 		{
+			name: "video caption",
+			message: &telegram.Message{ReplyToMessage: &telegram.Message{
+				Video: &telegram.Video{FileID: "old-video", FileName: "demo.mov"}, Caption: "check this clip",
+			}},
+			want: "[Telegram reply context - quoted content]\nFrom: user\n[Video: demo.mov]\nCaption:\ncheck this clip\n[/Telegram reply context]",
+		},
+		{
 			name: "document caption",
 			message: &telegram.Message{ReplyToMessage: &telegram.Message{
 				Document: &telegram.Document{FileName: "report.txt"},
