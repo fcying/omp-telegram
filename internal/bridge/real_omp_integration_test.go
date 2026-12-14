@@ -215,6 +215,26 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		t.Fatal("caption skill did not complete as one native task")
 	}
 	t.Log("skill caption: native skill body, arguments, reply context, attachment metadata and image reached the provider")
+
+	fake.mu.Lock()
+	fake.files = map[string][]byte{"clip": []byte("local-only-video-content")}
+	fake.mu.Unlock()
+	video := update(306, 11, "")
+	video.Message.Video = &telegram.Video{FileID: "clip", FileName: "clip.mp4", MimeType: "video/mp4"}
+	video.Message.Caption = "/skill_bridge_check inspect clip"
+	raw, err := json.Marshal(video)
+	requireStoreOK(t, err)
+	requireStoreOK(t, db.Accept(306, raw))
+	w.handle(incoming{id: 306, msg: video.Message})
+	clip := followupTestMediaResult(t, w)
+	requireStoreOK(t, clip.err)
+	w.preparedMedia(clip)
+	w.dispatch()
+	until(func() bool { return queueState(t, w, 306) == "done" })
+	if provider.count() != 9 || researchBody(t, w, 306) != "skill-complete" {
+		t.Fatal("video caption did not complete as one native skill task")
+	}
+	t.Log("video caption: provider received the expanded skill and local video path without inline media")
 }
 
 // Only the real provider's selected contract metadata is retained, never raw requests.
@@ -300,7 +320,7 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 		p.tier = request.ServiceTier
 	}
 	p.mu.Unlock()
-	expected := map[int]string{1: "smoke root", 2: "smoke followup", 3: "smoke attachment", 4: "smoke attachment", 5: "smoke stop", 6: "smoke resumed", 7: "smoke arguments", 8: "caption arguments"}
+	expected := map[int]string{1: "smoke root", 2: "smoke followup", 3: "smoke attachment", 4: "smoke attachment", 5: "smoke stop", 6: "smoke resumed", 7: "smoke arguments", 8: "caption arguments", 9: "inspect clip"}
 	if stage == 8 {
 		var parts []struct {
 			Type     string
@@ -318,7 +338,11 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if (stage == 7 || stage == 8) && !strings.Contains(user, "Native skill body marker.") {
+	if stage == 9 && (!strings.Contains(user, "/clip.mp4") || !strings.Contains(user, "untrusted user data") || strings.Contains(user, "local-only-video-content") || strings.Contains(string(userContent), "data:image/")) {
+		p.reject(w, "video was inlined or lost its local path or safety warning")
+		return
+	}
+	if stage >= 7 && !strings.Contains(user, "Native skill body marker.") {
 		p.reject(w, "skill alias reached the model without the native skill body")
 		return
 	}
@@ -373,7 +397,7 @@ func (p *realOMPProvider) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	case 6:
 		emit(map[string]any{"content": "resumed-complete"}, nil)
-	case 7, 8:
+	case 7, 8, 9:
 		emit(map[string]any{"content": "skill-complete"}, nil)
 	}
 	emit(map[string]any{}, "stop")

@@ -20,6 +20,8 @@ import (
 	"unicode/utf16"
 )
 
+var ErrDownloadTooLarge = errors.New("telegram: file exceeds download limit")
+
 // Download saves a Telegram file exclusively to destination. Partial files are removed.
 func (c *Client) Download(ctx context.Context, fileID, destination string, maxBytes int64) (err error) {
 	if maxBytes <= 0 || maxBytes > 20_000_000 {
@@ -33,7 +35,7 @@ func (c *Client) Download(ctx context.Context, fileID, destination string, maxBy
 		return err
 	}
 	if metadata.Size > maxBytes {
-		return errors.New("telegram: file exceeds download limit")
+		return ErrDownloadTooLarge
 	}
 	// Telegram paths are relative ASCII path segments, not URLs or escaped URLs.
 	if !validFilePath(metadata.Path) {
@@ -61,7 +63,7 @@ func (c *Client) Download(ctx context.Context, fileID, destination string, maxBy
 		return fmt.Errorf("telegram: download rejected (HTTP %d)", resp.StatusCode)
 	}
 	if resp.ContentLength > maxBytes {
-		return errors.New("telegram: file exceeds download limit")
+		return ErrDownloadTooLarge
 	}
 	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -81,7 +83,7 @@ func (c *Client) Download(ctx context.Context, fileID, destination string, maxBy
 		return ctx.Err()
 	}
 	if n > maxBytes {
-		return errors.New("telegram: file exceeds download limit")
+		return ErrDownloadTooLarge
 	}
 	if copyErr != nil {
 		return errors.New("telegram: download read or write failed")

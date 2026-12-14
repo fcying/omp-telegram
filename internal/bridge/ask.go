@@ -872,7 +872,7 @@ func (w *worker) routeAskInput(in *incoming) bool {
 		return false
 	}
 	text := message.Text
-	if len(message.Photo) == 0 && message.Document == nil && message.From != nil &&
+	if !message.HasAttachment() && message.From != nil &&
 		message.Chat.ID == w.key.chat && message.MessageThreadID == w.key.thread &&
 		reply.From != nil && reply.From.ID == w.b.bot.ID && reply.Chat.ID == w.key.chat {
 		command, _, foreign := parseSlashInvocation(strings.TrimSpace(text), w.b.bot.Username)
@@ -906,7 +906,7 @@ func (w *worker) routeAskInput(in *incoming) bool {
 	if a.method == "ask" {
 		text = strings.TrimSpace(text)
 	}
-	if text == "" || len(message.Photo) != 0 || message.Document != nil {
+	if text == "" || message.HasAttachment() {
 		w.say(w.tr(i18n.Msg.AskTextRequired))
 		w.mark(in.id, store.InboxCancelled)
 		return true

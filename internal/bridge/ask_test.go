@@ -2071,6 +2071,7 @@ func TestAskNativeNonTextRepliesRequireExplicitEmptyControl(t *testing.T) {
 			for index, media := range []string{
 				`"sticker":{"file_id":"sticker","file_unique_id":"unique","type":"regular","width":128,"height":128,"is_animated":false,"is_video":false}`,
 				`"voice":{"file_id":"voice","file_unique_id":"unique","duration":1}`,
+				`"video":{"file_id":"clip","width":640,"height":360,"duration":1},"caption":"not a text answer"`,
 			} {
 				raw := []byte(`{"update_id":200,"message":{"message_id":200,"from":{"id":7},"chat":{"id":-10},"message_thread_id":11,` + media + `,"reply_to_message":` + string(prompt) + `}}`)
 				var event telegram.Update

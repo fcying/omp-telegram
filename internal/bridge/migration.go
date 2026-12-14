@@ -97,7 +97,7 @@ func (w *worker) handleMigrationIncoming(in incoming) bool {
 	if in.msg == nil {
 		return false
 	}
-	attached := len(in.msg.Photo) != 0 || in.msg.Document != nil
+	attached := in.msg.HasAttachment()
 	text := strings.TrimSpace(in.msg.Text)
 	command, tail, foreign := parseSlashInvocation(text, w.b.bot.Username)
 	if foreign {

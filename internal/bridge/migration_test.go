@@ -460,6 +460,7 @@ func TestMigrationWorkflowPendingLockBlocksPublicInputsAndIdleRelease(t *testing
 	}
 	for i, msg := range []*telegram.Message{
 		{Caption: "image input", Photo: []telegram.PhotoSize{{FileID: "migration-photo", Width: 1, Height: 1}}},
+		{Caption: "video input", Video: &telegram.Video{FileID: "migration-video"}},
 		{Caption: "document input", Document: &telegram.Document{FileID: "migration-document", FileName: "input.txt", MimeType: "text/plain"}},
 	} {
 		id := int64(210 + i)

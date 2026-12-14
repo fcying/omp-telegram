@@ -634,8 +634,8 @@ func mediaPreparationError(language i18n.Language, err error) string {
 	switch {
 	case errors.Is(err, media.ErrAlbumNoAttachments):
 		return i18n.Text(language, i18n.Msg.AlbumNoAttachments)
-	case errors.Is(err, media.ErrAlbumMemberNotPhotoDocument):
-		return i18n.Text(language, i18n.Msg.AlbumMemberNotPhotoDocument)
+	case errors.Is(err, media.ErrUnsupportedAlbumMember):
+		return i18n.Text(language, i18n.Msg.UnsupportedAlbumMember)
 	case errors.Is(err, media.ErrCannotOpenIncomingAttachmentDirectory):
 		return i18n.Text(language, i18n.Msg.CannotOpenIncomingAttachmentDirectory)
 	case errors.Is(err, media.ErrCannotCreateAttachmentDirectory):
@@ -646,6 +646,8 @@ func mediaPreparationError(language i18n.Language, err error) string {
 		return i18n.Text(language, i18n.Msg.CannotMarkAttachmentDirectory)
 	case errors.Is(err, media.ErrCannotPersistAttachmentPreparationMarker):
 		return i18n.Text(language, i18n.Msg.CannotPersistAttachmentPreparationMarker)
+	case errors.Is(err, telegram.ErrDownloadTooLarge):
+		return i18n.Text(language, i18n.Msg.AttachmentTooLarge)
 	case errors.Is(err, media.ErrAttachmentMissingFileIDExceedsMBDownloadLimit):
 		return i18n.Text(language, i18n.Msg.AttachmentMissingFileIDExceedsMBDownloadLimit)
 	case errors.Is(err, media.ErrCannotReadDownloadedAttachment):

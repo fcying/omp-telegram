@@ -894,7 +894,7 @@ func followupTestMediaResult(t *testing.T, w *worker) mediaResult {
 }
 
 func TestFollowupAttachmentKeepsCaptionAndIndependentQueue(t *testing.T) {
-	for _, kind := range []string{"photo", "document"} {
+	for _, kind := range []string{"photo", "document", "video"} {
 		for _, caption := range []string{"", "/stop\nInspect this attachment"} {
 			t.Run(kind+caption, func(t *testing.T) {
 				w, fake, command := setupWorkspaceWorker(t)
@@ -913,9 +913,12 @@ func TestFollowupAttachmentKeepsCaptionAndIndependentQueue(t *testing.T) {
 				fake.mu.Unlock()
 				in := followupTestIncoming(t, w, r, 100, "")
 				in.msg.Caption = caption
-				if kind == "photo" {
+				switch kind {
+				case "photo":
 					in.msg.Photo = []telegram.PhotoSize{{FileID: "followup-file", Width: 8, Height: 8, FileSize: int64(len(data))}}
-				} else {
+				case "video":
+					in.msg.Video = &telegram.Video{FileID: "followup-file", FileName: "followup.mp4", FileSize: int64(len(data))}
+				default:
 					in.msg.Document = &telegram.Document{FileID: "followup-file", FileName: "followup.txt", FileSize: int64(len(data))}
 				}
 				w.handle(in)
@@ -942,7 +945,10 @@ func TestFollowupAttachmentKeepsCaptionAndIndependentQueue(t *testing.T) {
 						t.Fatal("photo reply changed the small inline image")
 					}
 				} else if len(q.images) != 0 {
-					t.Fatal("document reply was incorrectly converted into an image")
+					t.Fatal("non-image reply was incorrectly converted into an image")
+				}
+				if kind == "video" {
+					name = "followup.mp4"
 				}
 				saved, err := os.ReadFile(filepath.Join(q.directory, name))
 				requireStoreOK(t, err)

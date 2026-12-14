@@ -3356,7 +3356,7 @@ func (w *worker) handle(in incoming) {
 	}
 	if w.workspaceMove != nil {
 		allowStop := false
-		if in.callback == nil && in.msg != nil && len(in.msg.Photo) == 0 && in.msg.Document == nil {
+		if in.callback == nil && in.msg != nil && !in.msg.HasAttachment() {
 			command, _, foreign := parseSlashInvocation(strings.TrimSpace(in.msg.Text), w.b.bot.Username)
 			allowStop = !foreign && command == "/stop"
 		}
@@ -3406,16 +3406,7 @@ func (w *worker) handle(in incoming) {
 		}
 		return
 	}
-	text := strings.TrimSpace(in.msg.Text)
-	hasAttachment := len(in.msg.Photo) != 0 || in.msg.Document != nil
-	if hasAttachment {
-		text = strings.TrimSpace(in.msg.Caption)
-	}
-	if text == "" && !hasAttachment {
-		w.mark(in.id, "ignored")
-		return
-	}
-	if hasAttachment {
+	if in.msg.HasAttachment() {
 		if in.msg.MediaGroupID != "" {
 			w.collectAlbum(in)
 			return
@@ -3436,6 +3427,11 @@ func (w *worker) handle(in incoming) {
 			return
 		}
 		w.queueMedia(in)
+		return
+	}
+	text := strings.TrimSpace(in.msg.Text)
+	if text == "" {
+		w.mark(in.id, "ignored")
 		return
 	}
 	if !strings.HasPrefix(text, "/") {

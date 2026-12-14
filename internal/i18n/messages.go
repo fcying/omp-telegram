@@ -504,7 +504,8 @@ var Msg = struct {
 	WorkspacePathsCannotContainControlCharacters                              Message
 	DetailedStatus                                                            Message
 	AlbumNoAttachments                                                        Message
-	AlbumMemberNotPhotoDocument                                               Message
+	UnsupportedAlbumMember                                                    Message
+	AttachmentTooLarge                                                        Message
 	AttachmentMissingFileIDExceedsMBDownloadLimit                             Message
 	AutoresearchSessionActiveAnotherConversation                              Message
 	AutoresearchSessionDeletedUsedElsewhere                                   Message
@@ -599,10 +600,10 @@ var Msg = struct {
 	AskFormPatternUnsupported: message("This form uses a validation pattern the bridge cannot support. The dialog was cancelled.", "该表单包含 Bridge 不支持的校验表达式. 已取消对话."),
 	AskUnconfirmed:            message("The native dialog outcome is uncertain. The runtime was closed and the answer will not be replayed automatically.", "原生对话结果不确定. 已关闭 runtime, 不会自动重放答案."),
 	FollowupButton:            message("Follow-up", "后续输入"),
-	FollowupPrompt:            message("Reply with text, a photo or a file, with an optional caption. It will be queued as a separate task without interrupting the current task. This input request expires in 10 minutes.", "请回复文字, 图片或文件, 可附带说明. 内容将作为独立任务排队, 不会打断当前任务. 此输入请求十分钟后过期."),
+	FollowupPrompt:            message("Reply with text, a photo, a video or a file, with an optional caption. It will be queued as a separate task without interrupting the current task. This input request expires in 10 minutes.", "请回复文字, 图片, 视频或文件, 可附带说明. 内容将作为独立任务排队, 不会打断当前任务. 此输入请求十分钟后过期."),
 	FollowupQueued:            message("Follow-up queued.", "后续消息已入队."),
 	FollowupExpired:           message("This follow-up input request is unavailable or expired. No message was submitted. Open a new Follow-up request or use /followup <message>.", "此后续输入请求已失效或过期. 未提交消息. 请重新点击后续输入或使用 /followup <消息>."),
-	FollowupContentRequired:   message("Reply with nonempty text, a photo or a file to queue a follow-up. This request has not been consumed.", "请回复非空文字, 图片或文件以加入后续任务队列. 此请求尚未消费."),
+	FollowupContentRequired:   message("Reply with nonempty text, a photo, a video or a file to queue a follow-up. This request has not been consumed.", "请回复非空文字, 图片, 视频或文件以加入后续任务队列. 此请求尚未消费."),
 	TextInputClosed:           message("Text input closed.", "文字输入已结束."),
 	ActionUnavailable:         message("This shortcut is unavailable or expired. No command was submitted. Use the command directly or an unused button on a completed reply.", "此快捷操作不可用或已过期. 未提交命令. 请直接发送命令, 或使用已完成回复中尚未使用的按钮."),
 	Task: taskMessages{
@@ -1074,9 +1075,10 @@ var Msg = struct {
 	WaitCurrentTaskFinishBeforeChangingModelSettings:      message("Wait for the current task to finish before changing model settings.", "请等待当前任务完成后再修改模型设置."),
 	Workspace: message("Workspace", "工作区"),
 	WorkspacePathsCannotContainControlCharacters: message("Workspace paths cannot contain control characters.", "工作区路径不能包含控制字符."),
-	DetailedStatus:                                message("Workspace: %s\nSession: %s\nModel: %s\nThinking: %s\nFast: %s\nContext: %s\nRunning: %s\nCompacting: %s\nQueued: %d\nSpeed: %s", "工作区: %s\n会话: %s\n模型: %s\n思考: %s\n快速模式: %s\n上下文: %s\n运行中: %s\n压缩中: %s\n排队: %d\n速度: %s"),
-	AlbumNoAttachments:                            message("album has no attachments", "相册没有附件"),
-	AlbumMemberNotPhotoDocument:                   message("album member is not a photo or document", "相册项目不是照片或文档"),
+	DetailedStatus:         message("Workspace: %s\nSession: %s\nModel: %s\nThinking: %s\nFast: %s\nContext: %s\nRunning: %s\nCompacting: %s\nQueued: %d\nSpeed: %s", "工作区: %s\n会话: %s\n模型: %s\n思考: %s\n快速模式: %s\n上下文: %s\n运行中: %s\n压缩中: %s\n排队: %d\n速度: %s"),
+	AlbumNoAttachments:     message("album has no attachments", "相册没有附件"),
+	UnsupportedAlbumMember: message("album member is not a photo, video or document", "相册项目不是照片, 视频或文档"),
+	AttachmentTooLarge:     message("File exceeds the 20 MB download limit. Please compress or split it and resend.", "文件超过 20 MB 下载限制. 请压缩或分割后重新发送."),
 	AttachmentMissingFileIDExceedsMBDownloadLimit: message("attachment is missing a file ID or exceeds the 20 MB download limit", "附件缺少文件 ID 或超过 20 MB 下载限制"),
 	AutoresearchSessionActiveAnotherConversation:  message("autoresearch session is active in another conversation", "自动研究会话正在另一个对话中运行"),
 	AutoresearchSessionDeletedUsedElsewhere:       message("autoresearch session is being deleted or used elsewhere", "自动研究会话正在被删除或在其他位置使用"),
