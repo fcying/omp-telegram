@@ -189,21 +189,10 @@ func TestPrivateAskCustomPromptCancelButton(t *testing.T) {
 		}
 	}
 	f.mu.Unlock()
-	waitFor(t, func() bool {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		for i := len(f.messages) - 1; i >= 0; i-- {
-			message := f.messages[i]
-			if message["message_id"] != float64(messageID) {
-				continue
-			}
-			text, _ := message["text"].(string)
-			markup, _ := message["reply_markup"].(map[string]any)
-			rows, ok := markup["inline_keyboard"].([]any)
-			return strings.Contains(text, "Canceled") && ok && len(rows) == 0
-		}
-		return false
-	})
+	receipt := askTestReceipt(t, w, f, messageID)
+	if !strings.Contains(receipt, "<b>Canceled</b>") {
+		t.Fatalf("custom prompt Cancel did not mark the question canceled: %q", receipt)
+	}
 	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","stopReason":"aborted"}]}`))
 	if state := queueState(t, w, 100); state != "cancelled" {
 		select {

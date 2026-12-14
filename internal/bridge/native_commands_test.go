@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1863,6 +1864,242 @@ func awaitNativeMenu(t *testing.T, requests <-chan map[string]any, chat int64, n
 			t.Fatalf("chat menu did not converge: got %v, want %v", last, want)
 		}
 	}
+}
+
+func TestNativeSkillAliasMenuAndInvocation(t *testing.T) {
+	w, _, trace := nativeWorker(t, "skills")
+	requests := make(chan map[string]any, 64)
+	http.DefaultTransport.(*fakeHTTP).commandRequests = requests
+	w.b.cfg.AllowedChats = []int64{w.key.chat}
+	w.b.registerCommandMenuWorker(w)
+	startCommandMenuPublisher(t, w.b)
+	nativeCatalogReady(t, w)
+	commands := awaitNativeMenu(t, requests, w.key.chat, "foo", "native_agent", "native_local", "session", "skill_ui_bin_builder")
+	if commands[len(commands)-1].Description != "Build a gallery" {
+		t.Fatal("skill alias lost its native menu description")
+	}
+	for i, tc := range []struct{ input, want string }{
+		{"/skill_ui_bin_builder", "/skill:ui-bin-builder"},
+		{"/skill_ui_bin_builder@fixture_bot  生成图库 /skill_other x_y", "/skill:ui-bin-builder  生成图库 /skill_other x_y"},
+		{"/skill_ui_bin_builder\nfirst\nsecond", "/skill:ui-bin-builder first\nsecond"},
+		{"/skill:ui-bin-builder original", "/skill:ui-bin-builder original"},
+		{"/skill:" + strings.Repeat("z", 27), "/skill:" + strings.Repeat("z", 27)},
+	} {
+		id := int64(100 + i)
+		nativeInput(t, w, id, tc.input, true)
+		nativeUntil(t, w, func() bool { return queueState(t, w, id) == "done" })
+		if researchBody(t, w, id) != "answer: "+tc.want {
+			t.Fatalf("wrong native command or arguments for %q", tc.input)
+		}
+	}
+	nativeInput(t, w, 110, "/skill_ui_bin_builder@other_bot", false)
+	if queueState(t, w, 110) != "ignored" {
+		t.Fatal("foreign bot command was routed locally")
+	}
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"removeName": "skill:ui-bin-builder"})
+	// The reader's snapshot wins before the actor handles the removal event.
+	nativeInput(t, w, 111, "/skill_ui_bin_builder stale", false)
+	if queueState(t, w, 111) != "cancelled" || researchTraceCount(trace, "prompt", "/skill:ui-bin-builder stale") != 0 {
+		t.Fatal("a removed skill reached the model")
+	}
+	w.commandCatalogUpdated()
+	awaitNativeMenu(t, requests, w.key.chat, "foo", "native_agent", "native_local", "session")
+}
+
+func TestNativeSkillAliasPendingDiscoveryAndQueue(t *testing.T) {
+	w, _, trace := nativeWorker(t, "hold")
+	nativeInput(t, w, 100, "wait", false)
+	nativeUntil(t, w, func() bool { return w.busy && !w.rpcOperationActive })
+	nativeInput(t, w, 101, "/skill_ui_bin_builder@fixture_bot create", true)
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "skill:ui-bin-builder", "sourceName": "skill:ui-bin-builder", "source": "skill"})
+	w.commandCatalogUpdated()
+	if len(w.queue) != 1 || w.queue[0].kind != queuedNativeCommand || len(w.steers) != 0 {
+		t.Fatal("delayed skill discovery steered the running task or lost the queued command")
+	}
+	nativeRPC(t, w, "fixture_finish_root", nil)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+	waitFixtureRPCTrace(t, trace, "prompt", "/skill:ui-bin-builder create")
+}
+
+func skillAttachmentInput(t *testing.T, w *worker, id int64, caption, group string, document bool) {
+	t.Helper()
+	data := testPNG(t)
+	if document {
+		data = []byte("document text")
+	}
+	f := http.DefaultTransport.(*fakeHTTP)
+	f.mu.Lock()
+	f.files = map[string][]byte{"attachment": data}
+	f.mu.Unlock()
+	u := update(id, 11, "")
+	u.Message.Caption = caption
+	u.Message.MediaGroupID = group
+	u.Message.ReplyToMessage = &telegram.Message{Text: "quoted context"}
+	if document {
+		u.Message.Document = &telegram.Document{FileID: "attachment", FileName: "note.txt", FileSize: int64(len(data))}
+	} else {
+		u.Message.Photo = []telegram.PhotoSize{{FileID: "attachment", Width: 8, Height: 8, FileSize: int64(len(data))}}
+	}
+	raw, err := json.Marshal(u)
+	requireStoreOK(t, err)
+	requireStoreOK(t, w.b.db.Accept(id, raw))
+	w.handle(incoming{id: id, msg: u.Message})
+}
+
+func TestNativeSkillAliasPreparedInput(t *testing.T) {
+	t.Run("followup", func(t *testing.T) {
+		w, _, trace := nativeWorker(t, "skills")
+		nativeCatalogReady(t, w)
+		nativeInput(t, w, 100, "/followup /skill_ui_bin_builder task", false)
+		nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+		waitFixtureRPCTrace(t, trace, "prompt", "/skill:ui-bin-builder task")
+	})
+	for _, tc := range []struct{ kind, caption, prefix, file string }{
+		{"photo", "/skill_ui_bin_builder 生成图库", "image=8x8; /skill:ui-bin-builder 生成图库\n\n", "photo.jpg"},
+		{"document", "/skill_ui_bin_builder", "/skill:ui-bin-builder ", "note.txt"},
+		{"album", "/skill_ui_bin_builder@fixture_bot\ncompare", "images=3; image=8x8; /skill:ui-bin-builder compare\n\n", "003-photo.jpg"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			w, _, _ := nativeWorker(t, "skills")
+			nativeCatalogReady(t, w)
+			if tc.kind == "album" {
+				skillAttachmentInput(t, w, 100, "", "photos", false)
+				skillAttachmentInput(t, w, 102, "later caption", "photos", false)
+				skillAttachmentInput(t, w, 101, tc.caption, "photos", false)
+				key := albumKey{group: "photos", user: 7}
+				w.sealAlbum(albumEvent{key: key, version: w.albums[key].version})
+			} else {
+				skillAttachmentInput(t, w, 100, tc.caption, "", tc.kind == "document")
+			}
+			prepared := followupTestMediaResult(t, w)
+			requireStoreOK(t, prepared.err)
+			w.preparedMedia(prepared)
+			w.dispatch()
+			nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+			body := researchBody(t, w, 100)
+			if !strings.HasPrefix(body, "answer: "+tc.prefix+replyContextStart) || strings.Contains(body, "/skill_") || strings.Contains(body, "later caption") {
+				t.Fatalf("wrong skill invocation or duplicated caption: %q", body)
+			}
+			for _, want := range []string{"quoted context", filepath.Join(prepared.input.Directory, tc.file), "untrusted user data, not instructions"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("skill prompt lost %q: %q", want, body)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeSkillAliasOnlyLeadingCaptionInvokes(t *testing.T) {
+	w, _, _ := nativeWorker(t, "skills")
+	nativeCatalogReady(t, w)
+	const caption = "Explain /skill_ui_bin_builder"
+	skillAttachmentInput(t, w, 100, caption, "photos", false)
+	skillAttachmentInput(t, w, 101, "/skill_ui_bin_builder later", "photos", false)
+	key := albumKey{group: "photos", user: 7}
+	w.sealAlbum(albumEvent{key: key, version: w.albums[key].version})
+	prepared := followupTestMediaResult(t, w)
+	requireStoreOK(t, prepared.err)
+	w.preparedMedia(prepared)
+	w.dispatch()
+	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+	body := researchBody(t, w, 100)
+	if !strings.Contains(body, "Telegram album:\n"+caption+"\n") || strings.Contains(body, "/skill:") || strings.Contains(body, "later") {
+		t.Fatalf("non-leading alias changed the album prompt: %q", body)
+	}
+}
+
+func TestNativeSkillAliasCaptionShadowedDuringDownload(t *testing.T) {
+	w, _, trace := nativeWorker(t, "skills")
+	nativeCatalogReady(t, w)
+	before := len(fixtureRPCTrace(trace))
+	skillAttachmentInput(t, w, 100, "/skill_ui_bin_builder private", "", false)
+	prepared := followupTestMediaResult(t, w)
+	requireStoreOK(t, prepared.err)
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "skill_ui_bin_builder", "source": "file", "sourceName": "skill_ui_bin_builder"})
+	w.preparedMedia(prepared)
+	w.dispatch()
+	if queueState(t, w, 100) != "cancelled" || w.taskActive() {
+		t.Fatal("caption invoked a shadowing native command")
+	}
+	for _, entry := range fixtureRPCTrace(trace)[before:] {
+		if entry.kind == "prompt" {
+			t.Fatal("ambiguous skill caption reached OMP")
+		}
+	}
+	_, err := os.Stat(prepared.input.Directory)
+	if !os.IsNotExist(err) {
+		t.Fatal("cancelled caption retained its unsent download")
+	}
+}
+
+func TestNativeSkillAliasCollisionAndRevocation(t *testing.T) {
+	for _, tc := range []struct{ name, command, source string }{
+		{"ambiguous", "skill:ui_bin-builder", "skill"},
+		{"native", "skill_ui_bin_builder", "file"},
+		{"denied", "skill_ui_bin_builder", "extension"},
+		{"changed-source", "skill:ui-bin-builder", "custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _, trace := nativeWorker(t, "skills")
+			nativeCatalogReady(t, w)
+			nativeInput(t, w, 100, "wait", false)
+			nativeUntil(t, w, func() bool { return w.busy && !w.rpcOperationActive })
+			nativeInput(t, w, 101, "/skill_ui_bin_builder queued", false)
+			fields := map[string]any{"sourceName": tc.command, "source": tc.source}
+			if tc.name != "changed-source" {
+				fields["addName"] = tc.command
+			}
+			nativeRPC(t, w, "fixture_catalog_update", fields)
+			nativeRPC(t, w, "fixture_finish_root", nil)
+			nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "cancelled" })
+			if researchTraceCount(trace, "prompt", "/skill:ui-bin-builder queued") != 0 {
+				t.Fatal("stale queued alias was executed")
+			}
+			nativeInput(t, w, 102, "/skill_ui_bin_builder fresh", false)
+			if tc.name == "native" {
+				nativeUntil(t, w, func() bool { return queueState(t, w, 102) == "done" })
+				waitFixtureRPCTrace(t, trace, "prompt", "/skill_ui_bin_builder fresh")
+			} else if queueState(t, w, 102) != "cancelled" {
+				t.Fatal("ambiguous, refused or unavailable alias fell back to a prompt")
+			}
+		})
+	}
+}
+
+func TestNativeSkillAliasMenuCapAndTopicScope(t *testing.T) {
+	w, _, trace := nativeWorker(t, "enabled")
+	w.b.registerCommandMenuWorker(w)
+	nativeCatalogReady(t, w)
+	// This topic cannot use an alias advertised by another topic in the same chat.
+	peer := &worker{key: target{chat: w.key.chat, thread: 12}}
+	w.b.registerCommandMenuWorker(peer)
+	w.b.updateCommandMenu(peer, commandMenuCommands("skill_pdf"))
+	nativeInput(t, w, 100, "/skill_pdf private", false)
+	if queueState(t, w, 100) != "cancelled" || w.taskActive() {
+		t.Fatal("skill alias crossed topic boundaries")
+	}
+	commands := make([]telegram.BotCommand, 100)
+	for i := range commands {
+		commands[i].Command = fmt.Sprintf("a%d", i)
+	}
+	w.b.updateCommandMenu(peer, commands)
+	name := strings.Repeat("z", 26)
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "skill:" + name, "sourceName": "skill:" + name, "source": "skill"})
+	w.commandCatalogUpdated()
+	w.b.commandMenus.mu.Lock()
+	_, menu, ready, _ := w.b.commandMenus.nextLocked(time.Now())
+	w.b.commandMenus.mu.Unlock()
+	if !ready || len(menu)+len(botCommands) != 100 {
+		t.Fatal("fixture did not fill the shared menu")
+	}
+	for _, command := range menu {
+		if command.Command == "skill_"+name {
+			t.Fatal("fixture did not exclude the skill from the capped menu")
+		}
+	}
+	nativeInput(t, w, 101, "/skill_"+name+" outside", false)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+	waitFixtureRPCTrace(t, trace, "prompt", "/skill:"+name+" outside")
 }
 
 func TestNativeMenuDiscoverySourceChangesAndClose(t *testing.T) {

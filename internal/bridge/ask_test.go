@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/telegram"
 )
@@ -213,6 +214,12 @@ func askTestReply(t *testing.T, w *worker, id, user, thread int64, text string, 
 
 func askTestReceipt(t *testing.T, w *worker, f *fakeHTTP, messageID int64) string {
 	t.Helper()
+	// Private custom input clears the original keyboard before the user replies.
+	// Wait for the terminal footer and return the same edit we inspected.
+	submitted := "<b>" + w.tr(i18n.Msg.AskSubmission) + "</b>"
+	chosen := "<b>" + w.tr(i18n.Msg.AskChoice) + "</b>"
+	canceled := "<b>" + w.tr(i18n.Msg.Canceled) + "</b>"
+	var receipt string
 	nativeUntil(t, w, func() bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -223,11 +230,15 @@ func askTestReceipt(t *testing.T, w *worker, f *fakeHTTP, messageID int64) strin
 			}
 			markup, _ := message["reply_markup"].(map[string]any)
 			rows, ok := markup["inline_keyboard"].([]any)
-			return ok && len(rows) == 0
+			if !ok || len(rows) != 0 {
+				return false
+			}
+			receipt, _ = message["text"].(string)
+			return strings.Contains(receipt, submitted) || strings.Contains(receipt, chosen) || strings.Contains(receipt, canceled)
 		}
 		return false
 	})
-	return settingsMenuResult(t, f, int(messageID))
+	return receipt
 }
 
 func askTestResponseOperation(t *testing.T, w *worker) operationResult {
