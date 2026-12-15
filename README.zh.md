@@ -284,7 +284,8 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 目标直接使用当前 OMP 预设的工具和扩展, 不需要单独的 goal 预设.
 
 - `/goal` 或 `/goal status` 查看当前目标, 运行期间也可使用.
-- `/stop` 中断目标, 清空 Telegram 队列, 并撤回 OMP 尚未执行的引导输入. `/goal resume` 恢复已暂停的目标; `/goal off` (或 `/goal drop`) 在空闲时移除当前可见的目标. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
+- `/stop` 中断执行但不移除目标, 清空 Telegram 队列, 并撤回 OMP 尚未执行的引导输入. 使用 `/goal resume` 继续执行已暂停的目标.
+- 要更换未完成的目标, 请在空闲时发送 `/goal off` (或 `/goal drop`), 等待确认移除后再发送 `/goal <新目标>`. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
 - OMP 可能在目标未达成时停止续跑. Bridge 会说明状态, 并先暂停仍为 active 的目标再放行队列, 避免无关提示重新触发目标.
 - 如果 Agent 移除当前目标, Bridge 会保留回复, 并提示目标未完成.
 - 如果 `goal.enabled` 未开启、当前处于计划模式或会话使用 `--no-tools`, Bridge 会说明 OMP 拒绝启动目标的原因, 不会关闭实例.

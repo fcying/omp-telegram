@@ -193,6 +193,7 @@ var Msg = struct {
 	GoalCommand                                                               Message
 	GoalIdleRequired                                                          Message
 	GoalUnavailable                                                           Message
+	GoalAlreadyPaused                                                         Message
 	GoalRejected                                                              Message
 	GoalDisabled                                                              Message
 	GoalPlanMode                                                              Message
@@ -766,7 +767,8 @@ var Msg = struct {
 	GoalCommand:                message("Start or manage an OMP goal", "启动或管理 OMP 目标"),
 	GoalIdleRequired:           message("Start, resume, or remove a goal only in an idle session with an empty queue and autoresearch off. Use /stop to interrupt a running goal.", "仅在会话空闲、队列为空且 autoresearch 关闭时启动、恢复或移除目标. 要中断运行中的目标, 请用 /stop."),
 	GoalUnavailable:            message("Could not read native goal state. Check that OMP supports the goal RPC and retry.", "无法读取原生目标状态. 请确认 OMP 支持 goal RPC 后重试."),
-	GoalRejected:               message("OMP refused the goal command. Check goal.enabled, plan mode, tool settings, and /goal status.", "OMP 拒绝了目标命令. 请检查 goal.enabled、计划模式、工具设置和 /goal status."),
+	GoalAlreadyPaused:          message("This session already has a paused goal. Use /goal resume to continue it, or /goal off to remove it before creating a new goal.", "当前会话已有暂停的目标. 使用 /goal resume 继续执行, 或先用 /goal off 移除旧目标, 再创建新目标."),
+	GoalRejected:               message("This session already has an unfinished goal (status: %s). Check /goal status. To replace it, use /goal off while idle, then create a new goal.", "当前会话已有未完成的目标 (状态: %s). 使用 /goal status 查看详情. 如需更换目标, 请在空闲时用 /goal off 移除旧目标, 再创建新目标."),
 	GoalDisabled:               message("OMP did not start the goal. Enable goal.enabled in OMP settings.", "OMP 未启动目标. 请在 OMP 设置中开启 goal.enabled."),
 	GoalPlanMode:               message("OMP did not start the goal. Exit plan mode and retry.", "OMP 未启动目标. 请退出计划模式后重试."),
 	GoalNoTools:                message("OMP did not start the goal. Goal mode is unavailable in a --no-tools session.", "OMP 未启动目标. --no-tools 会话不支持目标模式."),

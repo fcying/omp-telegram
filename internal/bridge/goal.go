@@ -288,7 +288,11 @@ func (w *worker) goalCommandFinished(result operationResult) {
 	}
 	if c.op == "create" && goal != nil && goal.Status != "complete" && goal.Status != "dropped" {
 		w.mark(c.input.id, store.InboxCancelled)
-		w.say(w.tr(i18n.Msg.GoalRejected))
+		if goal.Status == "paused" {
+			w.say(w.tr(i18n.Msg.GoalAlreadyPaused))
+		} else {
+			w.say(w.tr(i18n.Msg.GoalRejected, menuText(goal.Status, 40)))
+		}
 		return
 	}
 	if !w.consumeFinalAction() {
