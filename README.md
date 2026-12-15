@@ -162,9 +162,13 @@ After changing configuration or its environment, restart the service. For backgr
 ### Start the service
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and keep its token private.
-2. For a private chat, open the bot and press Start. For topics, enable private-chat topic mode or add the bot to a topic-enabled group. Create topics yourself; the service does not create them.
-3. In groups, ensure the bot receives ordinary messages, not only commands. BotFather's `/setprivacy` setting or suitable administrator permissions may be required.
+2. For a private chat, open the bot and press **Start**. To enable [private chat topics](https://core.telegram.org/api/forum#bot-forums), open the [BotFather Mini App](https://t.me/BotFather?startapp), not the `/mybots` chat menu. Under **My Bots**, select your bot and go to **Bot Settings** → **Threads Settings**:
+   - Turn **Threaded Mode** on.
+   - Leave **Disallow users to create new threads** off so you can create topics yourself.
+3. For group topics, add the bot to a topic-enabled group. In groups, ensure the bot receives ordinary messages, not only commands. BotFather's `/setprivacy` setting or suitable administrator permissions may be required.
 4. Obtain your numeric user and chat IDs using a Bot API client you control. Do not give the bot token to an ID lookup website.
+
+Create topics in Telegram. The `/new` command starts an OMP session in the current topic; it does not create a Telegram topic.
 
 Set the variables referenced by the configuration, then validate and start the service:
 

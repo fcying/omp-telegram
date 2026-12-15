@@ -162,9 +162,13 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN", "SOME_API_KEY"]
 ### 启动服务
 
 1. 在 [@BotFather](https://t.me/BotFather) 创建 bot, 私下保存 token.
-2. 普通私聊打开 bot 并点击 Start. 使用 topic 时, 为私聊启用 topic 模式, 或把 bot 加入启用了 topic 的群组. topic 需要自行创建, 服务不会创建.
-3. 群组中的 bot 必须能收到普通消息, 不只是命令. 可能需要通过 BotFather 的 `/setprivacy` 设置或授予合适的管理员权限.
+2. 私聊时打开 bot 并点击 **Start**. 如需启用[私聊话题](https://core.telegram.org/api/forum#bot-forums), 请打开 [BotFather 小程序](https://t.me/BotFather?startapp), 不要使用 `/mybots` 聊天菜单. 在 **My Bots** 中选中你的 bot, 进入 **Bot Settings** → **Threads Settings**:
+   - 开启 **Threaded Mode**.
+   - 保持 **Disallow users to create new threads** 关闭, 否则你无法手动创建话题.
+3. 使用群组话题时, 将 bot 加入已启用话题的群组. 群组中的 bot 必须能收到普通消息, 不只是命令. 可能需要通过 BotFather 的 `/setprivacy` 设置或授予合适的管理员权限.
 4. 使用自己控制的 Bot API 客户端获取数字 user ID 和 chat ID. 不要把 bot token 交给第三方 ID 查询网站.
+
+请在 Telegram 中自行创建话题. `/new` 只在当前话题中启动 OMP 会话, 不会创建 Telegram 话题.
 
 设置配置引用的环境变量, 然后检查并启动服务:
 
