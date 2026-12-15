@@ -284,7 +284,8 @@ Use OMP with native goal RPC support and set `goal.enabled: true` and `goal.cont
 Goals use the selected OMP preset as-is, including its tools and extensions. No goal-specific preset is required.
 
 - `/goal` or `/goal status` reads the current goal, including while it runs.
-- `/stop` interrupts the running goal, clears the Telegram queue, and withdraws steering that OMP has not acted on. `/goal resume` resumes a paused goal; `/goal off` (or `/goal drop`) removes the currently visible goal while idle. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
+- `/stop` interrupts the running goal without removing it, clears the Telegram queue, and withdraws steering that OMP has not acted on. Use `/goal resume` to continue a paused goal.
+- To replace an unfinished goal, send `/goal off` (or `/goal drop`) while idle, wait for removal, then send `/goal <new objective>`. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
 - OMP may stop running without completing the objective. The Bridge reports that distinction and pauses a still-active goal before allowing queued work to run, so an unrelated prompt cannot restart it.
 - If the agent drops the goal, the Bridge keeps the reply and reports that the objective was not completed.
 - If OMP refuses to start a goal because `goal.enabled` is off, plan mode is active, or the session uses `--no-tools`, the Bridge explains why without closing the instance.

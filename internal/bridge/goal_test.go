@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"omp-telegram/internal/config"
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
@@ -207,6 +208,36 @@ func TestGoalAdmissionRejectionKeepsRuntime(t *testing.T) {
 			nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
 			if queueState(t, w, 100) != "cancelled" || w.client != client || !strings.Contains(nativeOutputs(t, w), tc.notice) {
 				t.Fatal("Known pre-write rejection did not preserve the runtime or explain the reason")
+			}
+		})
+	}
+}
+
+func TestGoalCreateExplainsExistingGoal(t *testing.T) {
+	for _, language := range []i18n.Language{i18n.English, i18n.Chinese} {
+		t.Run(string(language), func(t *testing.T) {
+			w, trace := goalFixture(t, "budget")
+			w.b.setLanguage(language)
+			client := w.client
+			command := func(id int64, text string) {
+				t.Helper()
+				nativeInput(t, w, id, text, false)
+				nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+			}
+			command(100, "/goal replacement")
+			paused := nativeOutputs(t, w)
+			if queueState(t, w, 100) != "cancelled" || !strings.Contains(paused, "/goal resume") || !strings.Contains(paused, "/goal off") || strings.Contains(paused, "goal.enabled") {
+				t.Fatalf("missing paused goal guidance: %q", paused)
+			}
+			command(101, "/goal resume")
+			before := nativeOutputs(t, w)
+			command(102, "/goal replacement")
+			limited := strings.TrimPrefix(nativeOutputs(t, w), before)
+			if queueState(t, w, 102) != "cancelled" || !strings.Contains(limited, "budget-limited") || !strings.Contains(limited, "/goal off") || strings.Contains(limited, "/goal resume") {
+				t.Fatalf("wrong guidance for a budget-limited goal: %q", limited)
+			}
+			if w.client != client || researchTraceCount(trace, "goal", "create") != 0 || researchTraceCount(trace, "goal", "drop") != 0 {
+				t.Fatal("attempting to replace a goal changed the runtime or sent a mutation")
 			}
 		})
 	}
@@ -793,14 +824,21 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 				if queueState(t, w, 100) != "cancelled" || queueState(t, w, 109) != "cancelled" || harness.count() != 1 {
 					t.Fatalf("Stop: goal=%s steer=%s provider_calls=%d", queueState(t, w, 100), queueState(t, w, 109), harness.count())
 				}
-				input(111, "/goal status")
-				until(func() bool { return done(111) })
-				if w.sessionID != id || harness.count() != 1 {
-					t.Fatal("status switched session or resumed the goal")
+				input(111, "/goal replace the stopped goal")
+				until(func() bool { return !w.controlInProgress() && !w.taskActive() })
+				notice := nativeOutputs(t, w)
+				if queueState(t, w, 111) != "cancelled" || !strings.Contains(notice, "paused goal") || !strings.Contains(notice, "/goal resume") || !strings.Contains(notice, "/goal off") {
+					t.Fatalf("missing guidance after stopping a goal: %q", notice)
 				}
-				input(112, "/goal resume")
+				input(112, "/goal status")
 				until(func() bool { return done(112) })
-				if got := researchBody(t, w, 112); got != "resumed goal reply" || harness.count() != 2 {
+				if w.sessionID != id || harness.count() != 1 {
+					t.Fatal("replacement or status switched session or resumed the goal")
+				}
+				input(113, "/goal resume")
+				until(func() bool { return done(113) })
+				got := researchBody(t, w, 113)
+				if got != "resumed goal reply" || harness.count() != 2 {
 					t.Fatalf("resumed work = %q, calls = %d", got, harness.count())
 				}
 			}
