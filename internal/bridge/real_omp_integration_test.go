@@ -235,6 +235,40 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		t.Fatal("video caption did not complete as one native skill task")
 	}
 	t.Log("video caption: provider received the expanded skill and local video path without inline media")
+
+	// Discover a new skill without restarting the native session or calling the model.
+	catalog := w.client.CommandCatalog()
+	for name := range catalog.ExecutableCommands {
+		if !catalog.HasBuiltinCommand(name) || !strings.Contains(name, "-") {
+			continue
+		}
+		alias := strings.ReplaceAll(name, "-", "_")
+		if !telegramNativeCommandName(alias) || catalog.HasCommand(alias) {
+			continue
+		}
+		_, expanded := w.expandCommandAlias(w.client, catalog, "/"+alias)
+		if expanded != "/"+name {
+			t.Fatalf("builtin /%s lost its Telegram alias /%s", name, alias)
+		}
+		t.Logf("builtin alias: /%s -> /%s", alias, name)
+	}
+	if !catalog.HasBuiltinCommand("reload-plugins") {
+		t.Fatal("OMP did not advertise reload-plugins")
+	}
+	added := filepath.Join(root, "agent", "skills", "added-live")
+	requireStoreOK(t, os.MkdirAll(added, 0700))
+	requireStoreOK(t, os.WriteFile(filepath.Join(added, "SKILL.md"), []byte("---\nname: added-live\ndescription: Test live discovery\n---\nAdded after startup.\n"), 0600))
+	beforeReload := w.client
+	input(307, "/reload_plugins")
+	until(func() bool { return queueState(t, w, 307) == "done" && !w.taskActive() })
+	if w.client != beforeReload || provider.count() != 9 || !w.client.CommandCatalog().HasSkillCommand("skill:added-live") {
+		t.Fatal("/reload_plugins did not refresh the same session's skill catalog locally")
+	}
+	_, expanded := w.expandCommandAlias(w.client, w.client.CommandCatalog(), "/skill_added_live")
+	if expanded != "/skill:added-live" {
+		t.Fatal("the newly discovered skill is not available through its Telegram alias")
+	}
+	t.Log("/reload_plugins: OMP advertised a newly added skill without invoking the model")
 }
 
 // Only the real provider's selected contract metadata is retained, never raw requests.

@@ -662,7 +662,9 @@ func TestDaemonBootstrapMenusBeforeFirstMessage(t *testing.T) {
 					if mode == "bootstrap" {
 						requireDescribedCommandMenu(t, request.Commands,
 							telegram.BotCommand{Command: "jiggle", Description: "Fixture builtin description"},
-							telegram.BotCommand{Command: "shake", Description: "Fixture builtin description"})
+							telegram.BotCommand{Command: "reload_plugins", Description: "Reload skills"},
+							telegram.BotCommand{Command: "shake", Description: "Fixture builtin description"},
+							telegram.BotCommand{Command: "shake_now", Description: "Fixture builtin description"})
 					} else {
 						requireCommandMenu(t, request.Commands)
 					}

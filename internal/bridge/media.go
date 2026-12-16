@@ -384,8 +384,8 @@ func (w *worker) clearAlbums() {
 // it from the download copy so the arguments appear once, before the envelope.
 func takeSkillCaption(messages []telegram.Message, botUsername string) string {
 	caption := strings.TrimSpace(albumCaption(messages))
-	alias, _ := skillAliasInvocation(caption, botUsername)
-	if alias == "" {
+	alias, _ := aliasInvocation(caption, botUsername)
+	if !isSkillAlias(alias) {
 		return ""
 	}
 	// Do not promote a later album member's caption in its place.

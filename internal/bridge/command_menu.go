@@ -84,17 +84,27 @@ func (b *Bridge) bootstrapCommandMenus(ctx context.Context) {
 		}
 		return
 	}
-	var commands []telegram.BotCommand
-	for name := range catalog.ExecutableCommands {
-		if catalog.HasBuiltinCommand(name) && telegramNativeCommandName(name) {
-			commands = append(commands, telegram.BotCommand{Command: name, Description: catalog.CommandDescription(name)})
-		}
-	}
+	commands := nativeMenuCommands(catalog, telegramCommandAliases(catalog), true)
 	s := &b.commandMenus
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.initLocked()
 	s.bootstrap = commands
+}
+
+func nativeMenuCommands(catalog omp.CommandCatalog, aliases map[string]string, builtinsOnly bool) []telegram.BotCommand {
+	var commands []telegram.BotCommand
+	for name := range catalog.ExecutableCommands {
+		if telegramNativeCommandName(name) && (!builtinsOnly || catalog.HasBuiltinCommand(name)) {
+			commands = append(commands, telegram.BotCommand{Command: name, Description: catalog.CommandDescription(name)})
+		}
+	}
+	for alias, name := range aliases {
+		if name != "" && (!builtinsOnly || catalog.HasBuiltinCommand(name)) {
+			commands = append(commands, telegram.BotCommand{Command: alias, Description: catalog.CommandDescription(name)})
+		}
+	}
+	return commands
 }
 
 func (b *Bridge) registerCommandMenuWorker(w *worker) {
