@@ -267,11 +267,17 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 
 The Telegram menu lists up to 100 bridge and native commands. Menu command names can contain only lowercase English letters, digits, and underscores. You can still type supported commands that aren't listed.
 
-**Skills:** Type `/skill_` to find skills in autocomplete. For example, `/skill_ui_bin_builder build a gallery` runs `/skill:ui-bin-builder build a gallery`. The Bridge replaces `-` with `_` in the alias only. No configuration is needed.
+**Command aliases:** The bridge replaces `-` with `_` in supported command names for Telegram autocomplete. For example, `/reload_plugins` runs `/reload-plugins`. The original command still works. Arguments are not renamed.
 
-The menu is shared across topics, but each topic can only run its own OMP skills. Existing commands take priority. For ambiguous aliases, names longer than 32 characters including `skill_`, or unsupported characters, type the original `/skill:<name>` directly. Valid aliases still work when the menu is full.
+**Skills:** Type `/skill_` to find skills. For example, `/skill_ui_bin_builder build a gallery` runs `/skill:ui-bin-builder build a gallery`.
+
+Topics share a menu, but each uses its own OMP commands. Existing commands take priority. If an alias conflicts, exceeds 32 characters or contains unsupported characters, type the original command. Valid aliases still work when the menu is full.
 
 Workspace-specific commands appear after their session connects. Names and descriptions come from OMP. Native command output is delivered separately from task replies.
+
+**Refreshing a running session (OMP 19.7.0+):** After adding a skill, send `/reload_plugins` in the affected topic to reload plugin skills and slash commands. A new menu entry does not mean the model has received the updated context yet.
+
+While the prompt cache is warm, OMP may defer changes to skills, tools, MCP, settings and instruction files such as `AGENTS.md`. Send `/refresh` in the same topic to apply pending changes now. This breaks the prompt cache once if anything changed. Otherwise, `/refresh` does nothing. Changes to extension hooks or tools still require restarting OMP.
 
 `/lang en` and `/lang zh` set the Bridge interface language globally for all private chats and topics. Any authorized user can change it, and the setting survives restarts. New Bridge messages use the new language; command menus may take longer to update. Existing messages, OMP replies, native dialogs and descriptions, and user content are not translated. Prompts may use any language.
 

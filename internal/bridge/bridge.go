@@ -124,7 +124,7 @@ type queued struct {
 	kind            queuedInputKind
 	nativeName      string
 	nativeSession   string
-	skillAlias      string // Revalidate the original Telegram alias before dispatch.
+	commandAlias    string // Revalidate the original Telegram alias before dispatch.
 	bridgeReview    bool   // Explicit /review, not raw followup or attachment text.
 	strictCommand   bool   // Configured shortcuts must never fall back to model input.
 	reply           *telegram.Message

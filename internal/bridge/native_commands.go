@@ -10,7 +10,6 @@ import (
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
-	"omp-telegram/internal/telegram"
 )
 
 type queuedInputKind uint8
@@ -37,7 +36,7 @@ type nativeCommandCatalog struct {
 	pausedEpoch    uint64
 	menuClientID   uint64
 	menuRevision   uint64
-	skillAliases   map[string]string
+	aliases        map[string]string
 }
 
 // The client owns authoritative reader-ordered snapshots; events only wake classification.
@@ -70,7 +69,7 @@ func (w *worker) refreshCommandCatalog(client *omp.Client) {
 }
 
 func (w *worker) clearCommandCatalog() {
-	w.nativeCatalog.skillAliases = nil
+	w.nativeCatalog.aliases = nil
 	if w.nativeCatalog.cancel != nil {
 		w.nativeCatalog.cancel()
 		w.nativeCatalog.cancel = nil
@@ -173,14 +172,23 @@ const skillAliasPrefix = "skill_"
 
 // Build the full topic-local index before the chat menu is capped. An empty
 // target records an ambiguous alias regardless of catalog iteration order.
-func telegramSkillAliases(catalog omp.CommandCatalog) map[string]string {
+func telegramCommandAliases(catalog omp.CommandCatalog) map[string]string {
 	var aliases map[string]string
 	for name := range catalog.ExecutableCommands {
-		skill, found := strings.CutPrefix(name, "skill:")
-		if !found || skill == "" || len(name) > 32 || !catalog.HasSkillCommand(name) {
+		if len(name) > 32 {
 			continue
 		}
-		alias := skillAliasPrefix + strings.ReplaceAll(skill, "-", "_")
+		alias := name
+		skill, hasPrefix := strings.CutPrefix(name, "skill:")
+		if hasPrefix {
+			if skill == "" || !catalog.HasSkillCommand(name) {
+				continue
+			}
+			alias = skillAliasPrefix + skill
+		} else if !strings.Contains(name, "-") {
+			continue
+		}
+		alias = strings.ReplaceAll(alias, "-", "_")
 		if !telegramNativeCommandName(alias) || catalog.HasCommand(alias) {
 			continue
 		}
@@ -198,11 +206,11 @@ func telegramSkillAliases(catalog omp.CommandCatalog) map[string]string {
 }
 
 // A reader update can reach command routing before its menu notification.
-func (w *worker) skillTarget(client *omp.Client, catalog omp.CommandCatalog, alias string) string {
+func (w *worker) commandAliases(client *omp.Client, catalog omp.CommandCatalog) map[string]string {
 	if w.nativeCatalog.menuClientID == client.ID() && w.nativeCatalog.menuRevision == catalog.Revision {
-		return w.nativeCatalog.skillAliases[alias]
+		return w.nativeCatalog.aliases
 	}
-	return telegramSkillAliases(catalog)[alias]
+	return telegramCommandAliases(catalog)
 }
 
 func (w *worker) syncCommandMenu() {
@@ -214,29 +222,14 @@ func (w *worker) syncCommandMenu() {
 	if w.nativeCatalog.menuClientID == client.ID() && w.nativeCatalog.menuRevision == catalog.Revision {
 		return
 	}
-	w.nativeCatalog.skillAliases = telegramSkillAliases(catalog)
+	w.nativeCatalog.aliases = telegramCommandAliases(catalog)
 	if catalog.State == omp.CatalogUnknown {
 		w.b.invalidateCommandMenu(w)
 		w.nativeCatalog.menuClientID = client.ID()
 		w.nativeCatalog.menuRevision = catalog.Revision
 		return
 	}
-	var commands []telegram.BotCommand
-	for name := range catalog.ExecutableCommands {
-		if !telegramMenuCommandName(name) {
-			continue
-		}
-		invocation := "/" + name
-		if knownBridgeCommand(invocation) || unsupportedNativeCommand(invocation, w.b.bot.Username) != "" {
-			continue
-		}
-		commands = append(commands, telegram.BotCommand{Command: name, Description: catalog.CommandDescription(name)})
-	}
-	for alias, name := range w.nativeCatalog.skillAliases {
-		if name != "" {
-			commands = append(commands, telegram.BotCommand{Command: alias, Description: catalog.CommandDescription(name)})
-		}
-	}
+	commands := nativeMenuCommands(catalog, w.nativeCatalog.aliases, false)
 	w.b.updateCommandMenu(w, commands)
 	w.nativeCatalog.menuClientID = client.ID()
 	w.nativeCatalog.menuRevision = catalog.Revision
@@ -277,39 +270,58 @@ func advertisedCommand(catalog omp.CommandCatalog, text, botUsername string) (st
 }
 
 // Resolve only a leading Telegram command, never occurrences inside arguments.
-func skillAliasInvocation(text, botUsername string) (string, string) {
-	if !strings.HasPrefix(text, "/"+skillAliasPrefix) {
+func aliasInvocation(text, botUsername string) (string, string) {
+	if !strings.HasPrefix(text, "/") {
 		return "", ""
 	}
 	command, tail, foreign := parseSlashInvocation(text, botUsername)
 	alias := command[1:]
-	if foreign || len(alias) == len(skillAliasPrefix) || !telegramMenuCommandName(alias) {
+	if foreign || !strings.Contains(alias, "_") || !telegramMenuCommandName(alias) {
 		return "", ""
 	}
 	return alias, tail
 }
 
-// Keep unavailable aliases out of the prompt path: another topic in the chat
-// may have advertised the command even though this session cannot run it.
-func (w *worker) expandSkillAlias(client *omp.Client, catalog omp.CommandCatalog, text string) (string, string) {
-	alias, tail := skillAliasInvocation(text, w.b.bot.Username)
+func isSkillAlias(alias string) bool {
+	return strings.HasPrefix(alias, skillAliasPrefix) && len(alias) > len(skillAliasPrefix)
+}
+
+// Only skill_ reserves a namespace. Unknown slash text outside it must stay
+// literal, not be guessed by replacing underscores with hyphens.
+func (w *worker) expandCommandAlias(client *omp.Client, catalog omp.CommandCatalog, text string) (string, string) {
+	alias, tail := aliasInvocation(text, w.b.bot.Username)
 	if alias == "" || catalog.HasCommand(alias) {
 		return "", text
 	}
-	// Preserve a full advertised name first. Native skill lookup in the
-	// bridge splits on a literal space, including for multiline arguments.
+	name, mapped := w.commandAliases(client, catalog)[alias]
+	if !mapped && !isSkillAlias(alias) {
+		return "", text
+	}
 	if tail != "" && tail[0] != ' ' {
+		// Full names (including refused sources) outrank prefix matches.
 		_, _, native := advertisedCommand(catalog, text, w.b.bot.Username)
 		if native {
 			return "", text
 		}
+		if name != "" && !catalog.HasSkillCommand(name) && !catalog.HasBuiltinCommand(name) {
+			return "", text
+		}
+		// Use a literal separator so an argument cannot change the target
+		// into a different, namespaced command after expansion.
 		tail = " " + slashCommandArguments(tail)
 	}
-	name := w.skillTarget(client, catalog, alias)
 	if name == "" {
 		return alias, ""
 	}
 	return alias, "/" + name + tail
+}
+
+func (w *worker) aliasUnavailable(alias string) {
+	if isSkillAlias(alias) {
+		w.say(w.tr(i18n.Msg.SkillAliasUnavailable))
+		return
+	}
+	w.say(w.tr(i18n.Msg.CommandAliasAmbiguous))
 }
 
 // Reserve lifecycle commands even when discovery is unavailable. Falling back
@@ -396,10 +408,10 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 			w.routeResearchInput(in, normalized, client, -1)
 			return
 		}
-		alias, expanded := w.expandSkillAlias(client, catalog, text)
+		alias, expanded := w.expandCommandAlias(client, catalog, text)
 		if expanded == "" {
 			w.mark(in.id, store.InboxCancelled)
-			w.say(w.tr(i18n.Msg.SkillAliasUnavailable))
+			w.aliasUnavailable(alias)
 			return
 		}
 		name, normalized, native := advertisedCommand(catalog, expanded, w.b.bot.Username)
@@ -412,7 +424,7 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 			}
 			entry := w.enqueueNativeCommand(in, normalized, name, catalog.SessionID)
 			if entry != nil && alias != "" {
-				entry.skillAlias = alias
+				entry.commandAlias = alias
 				entry.displayText = text
 			}
 		} else if strict {
@@ -497,10 +509,10 @@ func (w *worker) resolveSlashInputs() {
 			}
 			continue
 		}
-		alias, expanded := w.expandSkillAlias(client, catalog, q.text)
+		alias, expanded := w.expandCommandAlias(client, catalog, q.text)
 		if expanded == "" {
 			w.cancelQueuedTask(q.id)
-			w.say(w.tr(i18n.Msg.SkillAliasUnavailable))
+			w.aliasUnavailable(alias)
 			continue
 		}
 		name, normalized, native := advertisedCommand(catalog, expanded, w.b.bot.Username)
@@ -520,7 +532,7 @@ func (w *worker) resolveSlashInputs() {
 			}
 			q.kind, q.nativeName, q.text, q.reply = queuedNativeCommand, name, normalized, nil
 			q.nativeSession = catalog.SessionID
-			q.skillAlias = alias
+			q.commandAlias = alias
 			i++
 			continue
 		}
@@ -597,23 +609,29 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 	if q.kind == queuedPrompt && !q.bridgeReview && w.rejectUnsupportedSlash(catalog, q.text, q.id) {
 		return false
 	}
-	if q.kind == queuedPrompt && strings.HasPrefix(q.text, "/"+skillAliasPrefix) {
-		// A caption must never invoke a different native command that shadows
-		// the alias. Explicit text followups retain native command precedence.
-		alias, expanded := w.expandSkillAlias(client, catalog, q.text)
-		if expanded == "" || q.directory != "" && alias == "" {
+	if q.kind == queuedPrompt {
+		// Explicit followups bypass initial slash classification. Captions
+		// can only invoke skills, even when a different alias starts with skill_.
+		alias, expanded := w.expandCommandAlias(client, catalog, q.text)
+		if expanded == "" {
+			w.cancelQueuedTask(q.id)
+			w.aliasUnavailable(alias)
+			return false
+		}
+		skillCaption := q.directory != "" && strings.HasPrefix(q.text, "/"+skillAliasPrefix)
+		if skillCaption && (alias == "" || !strings.HasPrefix(expanded, "/skill:")) {
 			w.cancelQueuedTask(q.id)
 			w.say(w.tr(i18n.Msg.SkillAliasUnavailable))
 			return false
 		}
 		if alias != "" {
-			q.text, q.skillAlias = expanded, alias
+			q.text, q.commandAlias = expanded, alias
 			q.nativeName, _, _ = strings.Cut(expanded[1:], " ")
 			q.kind, q.nativeSession = queuedNativeCommand, catalog.SessionID
 			w.queue[0] = q
 		}
 	}
-	if q.skillAlias != "" && w.skillTarget(client, catalog, q.skillAlias) != q.nativeName {
+	if q.commandAlias != "" && w.commandAliases(client, catalog)[q.commandAlias] != q.nativeName {
 		w.cancelQueuedTask(q.id)
 		w.say(w.tr(i18n.Msg.QueuedNativeCommandNoLongerAvailableCanceledNotSent))
 		return false
