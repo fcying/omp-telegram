@@ -31,6 +31,7 @@ type sub2apiBridge struct {
 
 type sub2apiQuotaSnapshot struct {
 	samples []quotaSample
+	cached  bool
 }
 
 func (s sub2apiQuotaSnapshot) text(now time.Time) string {
@@ -44,7 +45,16 @@ func (s sub2apiQuotaSnapshot) text(now time.Time) string {
 		}
 		s.samples[i].appendTo(&result, now)
 	}
-	return result.String()
+	text := result.String()
+	if s.cached && text != "" {
+		return "↻ " + text
+	}
+	return text
+}
+
+func (s sub2apiQuotaSnapshot) cachedText(now time.Time) string {
+	s.cached = true
+	return s.text(now)
 }
 
 func (b *Bridge) sub2apiHTTP() (*sub2api.Client, [32]byte) {
@@ -73,6 +83,7 @@ type sub2apiUsageState struct {
 	lastGoodProvider  string
 	lastGoodSessionID string
 	lastGoodSnapshot  sub2apiQuotaSnapshot
+	freshSamples      map[int64]quotaSample
 	sub2apiQuotaSnapshot
 	next    time.Time
 	pending *sub2apiUsageRequest
@@ -141,13 +152,55 @@ func (r *sub2apiUsageRequest) cancelLookup() string {
 	return r.interrupted
 }
 
+type sub2apiFailureSummary struct {
+	count      int
+	kind       string
+	httpStatus int
+}
+
+func (s *sub2apiFailureSummary) add(err error) {
+	kind, status := sub2api.FailureDetails(err)
+	if s.count == 0 {
+		s.kind, s.httpStatus = kind, status
+	} else if s.kind != kind || s.httpStatus != status {
+		s.kind, s.httpStatus = "multiple", 0
+	}
+	s.count++
+}
+
+func (s *sub2apiFailureSummary) merge(other sub2apiFailureSummary) {
+	if other.count == 0 {
+		return
+	}
+	if s.count == 0 {
+		s.kind, s.httpStatus = other.kind, other.httpStatus
+	} else if s.kind != other.kind || s.httpStatus != other.httpStatus {
+		s.kind, s.httpStatus = "multiple", 0
+	}
+	s.count += other.count
+}
+
+type sub2apiQuotaRead struct {
+	next        time.Time
+	refreshed   map[int64]quotaSample
+	stale       map[int64]struct{}
+	attempted   int
+	cached      int
+	cacheMisses int
+	empty       int
+	failures    sub2apiFailureSummary
+	err         error
+}
+
 type sub2apiUsageResult struct {
 	request     *sub2apiUsageRequest
 	resolved    map[string]int64
 	failed      map[string]sub2apiLookupFailure
 	interrupted string // A dispatched ledger lookup truncated by the batch context.
+	quota       sub2apiQuotaRead
 	next        time.Time
 	err         error
+	batchErr    error
 }
 
 type sub2apiLookupFailure struct {
@@ -159,10 +212,10 @@ func (w *worker) resetSub2apiUsage() {
 	s := &w.sub2api
 	lastGoodProvider := s.lastGoodProvider
 	lastGoodSessionID := s.lastGoodSessionID
-	lastGoodSnapshot := sub2apiQuotaSnapshot{samples: slices.Clone(s.lastGoodSnapshot.samples)}
+	lastGoodSnapshot := sub2apiQuotaSnapshot{samples: slices.Clone(s.lastGoodSnapshot.samples), cached: s.lastGoodSnapshot.cached}
 	if current := s.sub2apiQuotaSnapshot; s.provider != "" && s.sessionID != "" && current.text(time.Now()) != "" {
 		lastGoodProvider, lastGoodSessionID = s.provider, s.sessionID
-		lastGoodSnapshot = sub2apiQuotaSnapshot{samples: slices.Clone(current.samples)}
+		lastGoodSnapshot = sub2apiQuotaSnapshot{samples: slices.Clone(current.samples), cached: current.cached}
 	}
 	if s.pending != nil {
 		s.pending.cancel()
@@ -265,7 +318,7 @@ func (w *worker) sub2apiUsageText(provider string) string {
 	if s.lastGoodProvider != provider || s.lastGoodSessionID == "" || s.lastGoodSessionID != w.binding.SessionID {
 		return ""
 	}
-	return s.lastGoodSnapshot.text(now)
+	return s.lastGoodSnapshot.cachedText(now)
 }
 
 func (w *worker) refreshSub2apiUsage(now time.Time) {
@@ -278,7 +331,7 @@ func (w *worker) scheduleSub2apiUsage(now time.Time, retryOnly bool) {
 		!w.b.cfg.Sub2API.HasProvider(s.provider) || !w.sub2apiUsageMatches(s.client, s.generation, s.catalog, s.sessionID, s.turn) {
 		return
 	}
-	if !retryOnly && w.syncSub2apiQuota() {
+	if !retryOnly && w.syncSub2apiQuota(nil, nil) {
 		w.publishSub2apiQuota(now)
 	}
 	if s.pending != nil || !w.providerUsageRefreshReady() {
@@ -377,10 +430,9 @@ func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, 
 	// Each lane starts with access to the same wall deadline; neither can
 	// consume the other's opportunity to dispatch. Merge only after both end.
 	var quota sync.WaitGroup
-	var knownNext time.Time
-	var knownErr error
+	var knownQuota sub2apiQuotaRead
 	refreshKnown := func() {
-		knownNext, knownErr = b.querySub2apiAccountQuotas(ctx, client, scope, r.accounts, !r.retryOnly)
+		knownQuota = b.querySub2apiAccountQuotas(ctx, client, scope, r.accounts, !r.retryOnly)
 	}
 	if !r.retryOnly && len(r.accounts) > 0 && len(r.unresolved) > 0 {
 		quota.Go(refreshKnown)
@@ -405,6 +457,7 @@ func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, 
 		}
 		if err := ctx.Err(); err != nil {
 			result.err = err
+			result.batchErr = err
 			break
 		}
 		if !lookup.cutoff.IsZero() && !time.Now().Before(lookup.cutoff) {
@@ -422,6 +475,7 @@ func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, 
 			}
 			if batchErr := ctx.Err(); batchErr != nil {
 				result.err = batchErr
+				result.batchErr = batchErr
 				break
 			}
 			continue
@@ -456,6 +510,7 @@ func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, 
 				continue
 			}
 			result.err = batchErr
+			result.batchErr = batchErr
 			if result.interrupted != "" {
 				break
 			}
@@ -472,46 +527,115 @@ func (b *Bridge) querySub2apiUsage(ctx context.Context, client *sub2api.Client, 
 			newAccounts = append(newAccounts, account)
 		}
 	}
-	newNext, newErr := b.querySub2apiAccountQuotas(ctx, client, scope, newAccounts, true)
+	newQuota := b.querySub2apiAccountQuotas(ctx, client, scope, newAccounts, true)
 	quota.Wait()
-	result.next = newNext
-	if len(r.accounts) > 0 && (len(newAccounts) == 0 || knownNext.Before(newNext)) {
-		result.next = knownNext
+	result.quota = mergeSub2apiQuotaReads(knownQuota, newQuota)
+	result.next = newQuota.next
+	if len(r.accounts) > 0 && (len(newAccounts) == 0 || knownQuota.next.Before(newQuota.next)) {
+		result.next = knownQuota.next
 	}
 	if result.err == nil {
-		result.err = knownErr
+		result.err = knownQuota.err
 		if result.err == nil {
-			result.err = newErr
+			result.err = newQuota.err
 		}
 	}
 	return result
 }
 
-func (b *Bridge) querySub2apiAccountQuotas(ctx context.Context, client *sub2api.Client, scope [32]byte, accounts []int64, refresh bool) (time.Time, error) {
-	var next time.Time
-	var firstErr error
+func (b *Bridge) querySub2apiAccountQuotas(ctx context.Context, client *sub2api.Client, scope [32]byte, accounts []int64, refresh bool) sub2apiQuotaRead {
+	var read sub2apiQuotaRead
 	for i, account := range accounts {
 		key := sub2apiAccountKey(scope, account)
 		if refresh {
 			err := ctx.Err()
-			if err == nil && b.providerUsage.claim(key, time.Now()) {
-				var quota sub2api.Quota
-				quota, err = client.Quota(ctx, account)
-				if err == nil {
-					b.providerUsage.save(key, sub2apiQuotaSample(quota))
+			if err == nil {
+				if b.providerUsage.claim(key, time.Now()) {
+					read.attempted++
+					quota, queryErr := client.Quota(ctx, account)
+					err = queryErr
+					if queryErr == nil {
+						sample := sub2apiQuotaSample(quota)
+						if sample.available() {
+							b.providerUsage.save(key, sample)
+							if read.refreshed == nil {
+								read.refreshed = make(map[int64]quotaSample)
+							}
+							read.refreshed[account] = sample
+						} else {
+							read.empty++
+							if read.stale == nil {
+								read.stale = make(map[int64]struct{})
+							}
+							read.stale[account] = struct{}{}
+							if entry := b.providerUsage.load(key); entry.sample.available() {
+								read.cached++
+							}
+						}
+					}
+				} else {
+					entry := b.providerUsage.load(key)
+					if entry.sample.available() {
+						read.cached++
+					} else {
+						read.cacheMisses++
+					}
 				}
 			}
-			if firstErr == nil && err != nil {
-				firstErr = err
+			if err != nil {
+				read.failures.add(err)
+				if read.stale == nil {
+					read.stale = make(map[int64]struct{})
+				}
+				read.stale[account] = struct{}{}
+				if read.err == nil {
+					read.err = err
+				}
+				if entry := b.providerUsage.load(key); entry.sample.available() {
+					read.cached++
+				}
+			}
+		} else {
+			entry := b.providerUsage.load(key)
+			if entry.sample.available() {
+				read.cached++
+			} else {
+				read.cacheMisses++
 			}
 		}
 		// Include unvisited accounts when computing the next refresh deadline.
 		entry := b.providerUsage.load(key)
-		if i == 0 || entry.next.Before(next) {
-			next = entry.next
+		if i == 0 || entry.next.Before(read.next) {
+			read.next = entry.next
 		}
 	}
-	return next, firstErr
+	return read
+}
+
+func mergeSub2apiQuotaReads(known, discovered sub2apiQuotaRead) sub2apiQuotaRead {
+	merged := known
+	for account := range discovered.stale {
+		if merged.stale == nil {
+			merged.stale = make(map[int64]struct{})
+		}
+		merged.stale[account] = struct{}{}
+	}
+	if merged.refreshed == nil && len(discovered.refreshed) > 0 {
+		merged.refreshed = make(map[int64]quotaSample, len(discovered.refreshed))
+	}
+	for account, sample := range discovered.refreshed {
+		merged.refreshed[account] = sample
+		delete(merged.stale, account)
+	}
+	merged.attempted += discovered.attempted
+	merged.cached += discovered.cached
+	merged.cacheMisses += discovered.cacheMisses
+	merged.empty += discovered.empty
+	merged.failures.merge(discovered.failures)
+	if merged.err == nil {
+		merged.err = discovered.err
+	}
+	return merged
 }
 
 func sub2apiAccountKey(scope [32]byte, account int64) providerUsageKey {
@@ -522,22 +646,37 @@ func sub2apiAccountKey(scope [32]byte, account int64) providerUsageKey {
 }
 
 // Observe shared commits even during cooldown or another worker's refresh.
-func (w *worker) syncSub2apiQuota() bool {
+func (w *worker) syncSub2apiQuota(refreshed map[int64]quotaSample, stale map[int64]struct{}) bool {
 	s := &w.sub2api
 	if len(s.accounts) == 0 {
 		return false
 	}
+	for account := range stale {
+		delete(s.freshSamples, account)
+	}
+	if len(refreshed) > 0 && s.freshSamples == nil {
+		s.freshSamples = make(map[int64]quotaSample, len(refreshed))
+	}
+	for account, sample := range refreshed {
+		s.freshSamples[account] = sample
+	}
 	_, scope := w.b.sub2apiHTTP()
 	var samples [maxSub2apiRequests]quotaSample
 	n := 0
+	cached := false
 	for _, account := range s.accounts {
 		entry := w.b.providerUsage.load(sub2apiAccountKey(scope, account))
 		if entry.sample.available() {
 			samples[n] = entry.sample
 			n++
+			freshSample, ok := s.freshSamples[account]
+			if !ok || freshSample != entry.sample {
+				cached = true
+				delete(s.freshSamples, account)
+			}
 		}
 	}
-	unchanged := n == len(s.samples)
+	unchanged := n == len(s.samples) && cached == s.cached
 	for i := 0; unchanged && i < n; i++ {
 		unchanged = samples[i] == s.samples[i]
 	}
@@ -545,6 +684,7 @@ func (w *worker) syncSub2apiQuota() bool {
 		return false
 	}
 	s.samples = append([]quotaSample(nil), samples[:n]...)
+	s.cached = cached
 	return true
 }
 
@@ -564,6 +704,104 @@ func sub2apiQuotaSample(q sub2api.Quota) quotaSample {
 			resetAt: q.SevenDayResetAt, approximate: q.SevenDayResetApproximate}
 	}
 	return sample
+}
+
+func (w *worker) sub2apiQuotaSource(provider string) string {
+	s := &w.sub2api
+	if !s.invalid && s.provider == provider && len(s.samples) > 0 {
+		if s.cached {
+			return "cache"
+		}
+		return "fresh"
+	}
+	if s.lastGoodProvider == provider && s.lastGoodSessionID == w.binding.SessionID && len(s.lastGoodSnapshot.samples) > 0 {
+		return "last_good"
+	}
+	return "none"
+}
+
+func (w *worker) logSub2apiUsageResult(result sub2apiUsageResult) {
+	r := result.request
+	if r == nil {
+		return
+	}
+	var attributionFailures sub2apiFailureSummary
+	for _, failure := range result.failed {
+		if errors.Is(failure.err, sub2api.ErrNotReady) {
+			continue
+		}
+		attributionFailures.add(failure.err)
+	}
+	pending := len(r.unresolved) - len(result.resolved) - attributionFailures.count
+	if result.interrupted != "" {
+		pending--
+	}
+	if pending < 0 {
+		pending = 0
+	}
+
+	quota := result.quota
+	refreshed := len(quota.refreshed)
+	failed := attributionFailures.count + quota.failures.count + quota.empty
+	outcome := "success"
+	if failed > 0 || result.batchErr != nil {
+		if refreshed+quota.cached > 0 {
+			outcome = "partial"
+		} else {
+			outcome = "failed"
+		}
+	} else if pending > 0 {
+		outcome = "pending"
+	} else if refreshed == 0 && quota.cached > 0 {
+		outcome = "cached"
+	} else if refreshed == 0 && len(result.resolved) == 0 {
+		outcome = "no_data"
+	}
+
+	attrs := []any{
+		"event", "sub2api_quota_refresh",
+		"provider", r.provider,
+		"result", outcome,
+		"attribution_resolved", len(result.resolved),
+		"attribution_failed", attributionFailures.count,
+		"attribution_pending", pending,
+		"quota_attempted", quota.attempted,
+		"quota_refreshed", refreshed,
+		"quota_cached", quota.cached,
+		"quota_cache_misses", quota.cacheMisses,
+		"quota_empty", quota.empty,
+		"quota_failed", quota.failures.count,
+		"quota_source", w.sub2apiQuotaSource(r.provider),
+	}
+	if attributionFailures.count > 0 {
+		attrs = append(attrs, "attribution_error_kind", attributionFailures.kind)
+		if attributionFailures.httpStatus > 0 {
+			attrs = append(attrs, "attribution_http_status", attributionFailures.httpStatus)
+		}
+	}
+	if quota.failures.count > 0 {
+		attrs = append(attrs, "quota_error_kind", quota.failures.kind)
+		if quota.failures.httpStatus > 0 {
+			attrs = append(attrs, "quota_http_status", quota.failures.httpStatus)
+		}
+	} else if quota.empty > 0 {
+		attrs = append(attrs, "quota_error_kind", "empty_or_unsupported_response")
+	}
+	if result.batchErr != nil {
+		kind, _ := sub2api.FailureDetails(result.batchErr)
+		attrs = append(attrs, "batch_error_kind", kind)
+	}
+
+	kind, _ := sub2api.FailureDetails(result.batchErr)
+	if failed > 0 || result.batchErr != nil {
+		if kind == "canceled" {
+			w.b.storeLog.Info("Sub2API quota refresh completed", attrs...)
+			return
+		}
+		w.b.storeLog.Warn("Sub2API quota refresh completed", attrs...)
+		return
+	}
+	w.b.storeLog.Info("Sub2API quota refresh completed", attrs...)
 }
 
 func (w *worker) sub2apiUsageFinished(result sub2apiUsageResult, now time.Time) {
@@ -588,7 +826,7 @@ func (w *worker) sub2apiUsageFinished(result sub2apiUsageResult, now time.Time) 
 	}
 	// Stable account order keeps a multi-account header from changing between reads.
 	slices.Sort(s.accounts)
-	w.syncSub2apiQuota()
+	w.syncSub2apiQuota(result.quota.refreshed, result.quota.stale)
 	s.next = result.next
 	if id := result.interrupted; id != "" {
 		s.rotateSub2apiLookup(id, now)
@@ -605,6 +843,7 @@ func (w *worker) sub2apiUsageFinished(result sub2apiUsageResult, now time.Time) 
 			s.requests[id] = sub2apiAttribution{retryNext: now.Add(providerUsageInterval)}
 		}
 	}
+	w.logSub2apiUsageResult(result)
 	// A short-window retry can be due now but expire before the next tick.
 	// Leave ordinary ledger and known-quota refreshes on the tick path.
 	w.scheduleSub2apiUsage(time.Now(), true)

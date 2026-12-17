@@ -21,6 +21,46 @@ var errRequest = errors.New("sub2api request failed")
 // ErrNotReady means an exact usage query returned an explicitly empty first page.
 var ErrNotReady = errors.New("sub2api request attribution not ready")
 
+type requestFailure struct {
+	kind       string
+	httpStatus int
+}
+
+func (e *requestFailure) Error() string {
+	return errRequest.Error()
+}
+
+func (e *requestFailure) Is(target error) bool {
+	return target == errRequest
+}
+
+func failure(kind string, httpStatus int) error {
+	return &requestFailure{kind: kind, httpStatus: httpStatus}
+}
+
+// FailureDetails returns a safe category and optional HTTP status for logging.
+func FailureDetails(err error) (string, int) {
+	if err == nil {
+		return "", 0
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout", 0
+	case errors.Is(err, context.Canceled):
+		return "canceled", 0
+	case errors.Is(err, ErrNotReady):
+		return "not_ready", 0
+	}
+	var requestErr *requestFailure
+	if errors.As(err, &requestErr) {
+		return requestErr.kind, requestErr.httpStatus
+	}
+	if errors.Is(err, errRequest) {
+		return "request_failed", 0
+	}
+	return "other", 0
+}
+
 // Client reads request attribution and quota from one configured sub2api origin.
 type Client struct {
 	base   *url.URL
@@ -77,7 +117,7 @@ func New(baseURL, apiKey string) *Client {
 // Resolve accepts only the uniquely attributed, exact client request ID.
 func (c *Client) Resolve(ctx context.Context, requestID string) (int64, error) {
 	if !validUUID(requestID) {
-		return 0, errRequest
+		return 0, failure("invalid_request", 0)
 	}
 	var data struct {
 		Items []struct {
@@ -102,14 +142,14 @@ func (c *Client) Resolve(ctx context.Context, requestID string) (int64, error) {
 	if data.Total == nil || *data.Total != 1 || len(data.Items) != 1 ||
 		(data.Page != nil && *data.Page != 1) ||
 		data.Items[0].RequestID != "client:"+requestID || data.Items[0].AccountID <= 0 {
-		return 0, errRequest
+		return 0, failure("invalid_response", 0)
 	}
 	return data.Items[0].AccountID, nil
 }
 
 func (c *Client) Quota(ctx context.Context, accountID int64) (Quota, error) {
 	if accountID <= 0 {
-		return Quota{}, errRequest
+		return Quota{}, failure("invalid_request", 0)
 	}
 	type window struct {
 		Seconds    *int            `json:"limit_window_seconds"`
@@ -131,7 +171,7 @@ func (c *Client) Quota(ctx context.Context, accountID int64) (Quota, error) {
 		return Quota{}, err
 	}
 	if data.ErrorType != "" || data.RateLimit == nil {
-		return Quota{}, errRequest
+		return Quota{}, failure("invalid_response", 0)
 	}
 	quota := Quota{AccountID: accountID, Plan: safePlan(data.Plan)}
 	var resetAnchor time.Time
@@ -144,10 +184,10 @@ func (c *Client) Quota(ctx context.Context, accountID int64) (Quota, error) {
 			continue
 		}
 		if w.Seconds == nil || *w.Seconds <= 0 || w.Used == nil || math.IsNaN(*w.Used) || math.IsInf(*w.Used, 0) || *w.Used < 0 || *w.Used > 100 {
-			return Quota{}, errRequest
+			return Quota{}, failure("invalid_response", 0)
 		}
 		if seenWindow == *w.Seconds {
-			return Quota{}, errRequest
+			return Quota{}, failure("invalid_response", 0)
 		}
 		seenWindow = *w.Seconds
 		var target **float64
@@ -194,13 +234,13 @@ func quotaTimestampSeconds(raw json.RawMessage) int64 {
 
 func (c *Client) get(ctx context.Context, path string, query url.Values, out any) error {
 	if c == nil || c.base == nil {
-		return errRequest
+		return failure("invalid_configuration", 0)
 	}
 	u := c.base.JoinPath(path)
 	u.RawQuery = query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return errRequest
+		return failure("invalid_request", 0)
 	}
 	req.Header.Set("x-api-key", c.apiKey)
 	resp, err := c.http.Do(req)
@@ -208,21 +248,21 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errRequest
+		return failure("transport", 0)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return errRequest
+		return failure("http_status", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errRequest
+		return failure("response_read", 0)
 	}
 	if len(body) > maxResponseBytes {
-		return errRequest
+		return failure("response_too_large", 0)
 	}
 	var envelope struct {
 		Code *int            `json:"code"`
@@ -230,7 +270,7 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	}
 	if json.Unmarshal(body, &envelope) != nil || envelope.Code == nil || *envelope.Code != 0 ||
 		len(envelope.Data) == 0 || string(envelope.Data) == "null" || json.Unmarshal(envelope.Data, out) != nil {
-		return errRequest
+		return failure("invalid_response", 0)
 	}
 	return nil
 }

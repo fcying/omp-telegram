@@ -202,15 +202,15 @@ func TestSub2apiRefreshFailureKeepsConfirmedLastGood(t *testing.T) {
 				w.b.providerUsage.Unlock()
 				at := time.Now().Add(elapsed)
 				w.refreshProviderUsage(at)
-				if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
-					t.Fatalf("starting a refresh erased confirmed quota: %q", got)
+				if got := w.providerUsageText("openai-codex", true); !strings.Contains(got, "Plus 1% 16%") {
+					t.Fatalf("starting a refresh hid the confirmed quota: %q", got)
 				}
 				awaitSub2apiUsageAt(t, w, at)
-				if got := finalReplyStatus(t, w, 2, "answer"); !strings.Contains(got, "Plus 1% 16%") {
-					t.Fatalf("unsuccessful refresh removed last-good after %v: %q", elapsed, got)
+				if got := finalReplyStatus(t, w, 2, "answer"); !strings.Contains(got, "↻ Plus 1% 16%") {
+					t.Fatalf("unsuccessful refresh removed or failed to mark cached quota after %v: %q", elapsed, got)
 				}
-				if got := w.sub2api.sub2apiQuotaSnapshot.text(at); got != "Plus 1% 16%" {
-					t.Fatalf("last-good disappeared with age %v: %q", elapsed, got)
+				if got := w.sub2api.sub2apiQuotaSnapshot.text(at); got != "↻ Plus 1% 16%" {
+					t.Fatalf("cached quota marker or last-good disappeared with age %v: %q", elapsed, got)
 				}
 			}
 		})
@@ -235,7 +235,7 @@ func TestSub2apiConfirmedAccountsShareFiveMinuteRefreshClaim(t *testing.T) {
 		w.refreshProviderUsage(at)
 		awaitSub2apiUsageAt(t, w, at)
 		if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16% · Prolite 7d 100%" {
-			t.Fatalf("shared refresh claim hid confirmed accounts: %q", got)
+			t.Fatalf("shared refresh claim hid freshly sampled accounts: %q", got)
 		}
 		if calls.Load() != 2 {
 			t.Fatalf("five-minute account claim allowed duplicate sampling: %d reads", calls.Load())
@@ -287,7 +287,7 @@ func TestSub2apiPartialAttributionIsRetainedWhileLaterIDWaits(t *testing.T) {
 		t.Fatalf("partial attribution repeated confirmed IDs or lost pending IDs: first=%d later=%d", firstLookups.Load(), laterLookups.Load())
 	}
 	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16% · Prolite 7d 100%" {
-		t.Fatalf("published later account did not join the confirmed account: %q", got)
+		t.Fatalf("published later account did not join the freshly sampled confirmed accounts: %q", got)
 	}
 }
 
@@ -1091,7 +1091,7 @@ func TestSub2apiHistoricalSnapshotDoesNotAdoptNextTaskAccount(t *testing.T) {
 	finishSub2apiTask(t, w)
 	awaitSub2apiUsage(t, w)
 	if got := w.providerUsageText("openai-codex", true); got != "Prolite 7d 100%" {
-		t.Fatalf("next task did not use its own account: %q", got)
+		t.Fatalf("next task did not use its newly refreshed account quota: %q", got)
 	}
 	if got := snapshot.text(time.Now().Add(365 * 24 * time.Hour)); got != "Plus 1% 16%" {
 		t.Fatalf("historical last-good disappeared or adopted another account: %q", got)
@@ -1121,8 +1121,8 @@ func TestSub2apiMissingQuotaKeepsLastGoodDisplay(t *testing.T) {
 	if w.sub2api.requests[sub2apiTestRequest2].account != 3 {
 		t.Fatal("new account attribution was not retained for an empty quota response")
 	}
-	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
-		t.Fatalf("empty quota for the new account hid the last-good display: %q", got)
+	if got := w.providerUsageText("openai-codex", true); got != "↻ Plus 1% 16%" {
+		t.Fatalf("empty quota for the new account hid or failed to mark the last-good display: %q", got)
 	}
 }
 
@@ -1357,7 +1357,7 @@ func TestSub2apiNewInputCancelsRefreshWithoutLosingConfirmedAccount(t *testing.T
 	}
 	awaitSub2apiUsage(t, w)
 	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
-		t.Fatalf("read-only input discarded confirmed account or last-good: %q", got)
+		t.Fatalf("read-only input discarded the confirmed current-turn quota: %q", got)
 	}
 	w.refreshProviderUsage(time.Now())
 	awaitSub2apiUsage(t, w)
@@ -1506,7 +1506,7 @@ func TestSub2apiPeriodicRefreshRequiresSharedIdleGate(t *testing.T) {
 				t.Fatal("periodic quota HTTP bypassed the shared idle gate")
 			}
 			if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
-				t.Fatalf("busy gate hid already-confirmed quota: %q", got)
+				t.Fatalf("busy gate hid freshly sampled quota: %q", got)
 			}
 			*tc.busy = false
 			w.refreshProviderUsage(time.Now())

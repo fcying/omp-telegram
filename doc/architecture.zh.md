@@ -487,6 +487,8 @@ Bridge 侧有界 HTTP 工作不占 RPC 操作通道. 每批归属/额度查询�
 
 两种来源在 [`reply_usage.go`](../internal/bridge/reply_usage.go) 中共用 `providerUsageCache` 生命周期: `claim` 只推进同账号五分钟刷新门控而不删除样本, `save` 仅提交可用样本, `load` 独立于门控返回保留的 last-good 样本. 刷新中, 失败或空结果均不清除成功样本. 两种来源都没有显示 TTL. 缓存仅在内存中, 跨消息及已确认的同账号 scope 共享, daemon 重启后清空, 不增加额度数据库表. 来源代码只负责确认账号 scope 和采集规范化额度样本; 缓存, 渲染与 idle 调度共用.
 
+Sub2API 账号额度在当前任务 scope 内成功读取后保持 fresh, 直到后续读取失败或被不同的共享缓存样本替换; 字段中的任一账号样本来自缓存时, 整个额度字段前缀加 `↻`, last-good 回退也始终标记. 每个已接受的批次记录一条聚合 `sub2api_quota_refresh` 事件. 成功, 缓存命中, 等待归属重试和取消结果使用 INFO; 非瞬时查询或响应失败使用 WARN. 日志包含 provider, 结果, 归属/额度计数, 样本来源, 安全错误类别及可用时的 HTTP 状态. 不包含账号/请求 ID, URL, 原始错误, 响应正文, 凭据或额度值. 批次成功不代表未解决的 Request ID 已归属账号.
+
 `providerUsageRefreshReady()` 是原生与 sub2api 刷新的共享调度 gate, 周期尝试也必须遵守. 必须启用额度, 且没有活动任务, session control, awaiting continuation, steer, enabled/disabling/restoring research, runtime resume, 进行中或排队的 RPC operation, 队列工作或待处理输入. 两种来源均不在任务执行或研究轮次中采样. 队列与控制操作优先; 不会只为查询额度启动进程, 刷新不重置 runtime 空闲活动计时. 忙碌时若当前 scope 已确认, 仍可渲染缓存数据.
 
 新输入取消待处理采样, 不清除已确认 scope 或缓存值; 普通只读控制保留身份. 真正的任务/scope 或 generation 替换丢弃旧归属. 已占用的刷新槽位保留冷却. Research 保留实际正文所属轮次的完整 deferred 归属状态, 包括 Request ID 和最终 header 目标, 而非仅保留预先读取的额度快照. 提交有正文轮次时转移该状态所有权并重置当前轮次, 空轮不覆盖它. 仅在最终完成事务成功后, 才以新 epoch 和当前结果通道恢复正文轮状态, 绑定实际最终目标. 清除任务状态并通过共享 idle gate 后, 归属与额度可回填该 header. 队列派发, 新 scope 或 runtime 退役可抢占这些工作; 不保证历史必补, 研究执行中不发 HTTP 探测.
