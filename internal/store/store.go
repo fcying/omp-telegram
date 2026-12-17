@@ -60,6 +60,8 @@ var (
 
 type Store struct {
 	DB *sql.DB
+	// recoveredInputs lists inbox rows that were submitted to omp when the previous daemon stopped abruptly.
+	recoveredInputs []RecoveredInput
 }
 type Binding struct {
 	Bot, Chat, Thread             int64
@@ -86,6 +88,17 @@ type Input struct {
 	ID  int64
 	Raw json.RawMessage
 }
+
+// RecoveredInput identifies a prompt that was in flight across an abrupt daemon restart.
+type RecoveredInput struct {
+	ID, Chat, Thread int64
+}
+
+// RecoveredInputs reports prompts that were submitted when the previous daemon stopped abruptly.
+func (s *Store) RecoveredInputs() []RecoveredInput {
+	return s.recoveredInputs
+}
+
 type Output struct {
 	ID, InboxID, Chat, Thread, ReplyTo int64
 	Text                               string
@@ -234,18 +247,19 @@ func Open(dir string) (*Store, error) {
 	}
 	// Keep one connection for a simple, ordered SQLite lifecycle. Context-aware diagnostic queries may still cause a bounded stall here; a second connection would not remove SQLite file-lock contention without measurements.
 	db.SetMaxOpenConns(1)
+	var recovered []RecoveredInput
 	_, e = db.Exec(`PRAGMA busy_timeout=5000;`)
 	if e == nil {
-		e = initialize(db)
+		e = initialize(db, &recovered)
 	}
 	if e != nil {
 		db.Close()
 		return nil, e
 	}
-	return &Store{DB: db}, nil
+	return &Store{DB: db, recoveredInputs: recovered}, nil
 }
 
-func initialize(db *sql.DB) error {
+func initialize(db *sql.DB, recovered *[]RecoveredInput) error {
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
@@ -525,6 +539,13 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 		}
 	}
 	now := time.Now().Unix()
+	if recovered != nil {
+		inputs, err := submittedInputs(tx)
+		if err != nil {
+			return err
+		}
+		*recovered = inputs
+	}
 	if _, e = tx.Exec(`UPDATE inbox SET state='uncertain',updated_at=? WHERE state='submitted';
  UPDATE inbox SET state='cancelled',updated_at=? WHERE state='pending' AND EXISTS(SELECT 1 FROM final_actions WHERE consumed=1 AND consumed_by=inbox.id);
  UPDATE outbox SET state='uncertain',updated_at=? WHERE state='sending';
@@ -536,6 +557,35 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 		return e
 	}
 	return tx.Commit()
+}
+
+func submittedInputs(tx *sql.Tx) ([]RecoveredInput, error) {
+	rows, err := tx.Query("SELECT id,raw FROM inbox WHERE state='submitted' ORDER BY id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var inputs []RecoveredInput
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var update struct {
+			Message *struct {
+				Chat struct {
+					ID int64 `json:"id"`
+				} `json:"chat"`
+				MessageThreadID int64 `json:"message_thread_id"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(raw, &update) != nil || update.Message == nil || update.Message.Chat.ID == 0 {
+			continue
+		}
+		inputs = append(inputs, RecoveredInput{ID: id, Chat: update.Message.Chat.ID, Thread: update.Message.MessageThreadID})
+	}
+	return inputs, rows.Err()
 }
 
 // Unknown legacy chats remain durable until their own inbox/outbox context identifies them.
@@ -930,6 +980,22 @@ func (s *Store) FinishSubmitted(id int64, state InboxState) error {
 	}
 	if changed != 1 {
 		return fmt.Errorf("%w: %s", ErrInboxStateTransition, state)
+	}
+	return nil
+}
+
+// ReopenSubmission returns a submitted inbox row to pending after omp refused the prompt before admitting it.
+func (s *Store) ReopenSubmission(id int64) error {
+	result, err := s.DB.Exec("UPDATE inbox SET state='pending',updated_at=? WHERE id=? AND state='submitted'", time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrInboxStateTransition
 	}
 	return nil
 }

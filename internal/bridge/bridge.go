@@ -56,6 +56,7 @@ type Bridge struct {
 	sessionClaims        map[string]sessionClaim
 	exportClaims         map[*worker]string
 	deleteClaims         map[*worker]string
+	recoveredInputs      map[target]bool
 	bindingsEpoch        atomic.Uint64
 	incomingMu           sync.Mutex
 	incomingInUse        map[string]struct{}
@@ -291,6 +292,8 @@ type worker struct {
 	stream strings.Builder
 	assistantDelivery
 	taskState
+	externalTurn                bool
+	pendingSubmission           *queued
 	turn                        uint64
 	steers                      map[string]steerRequest
 	deferredSteers              []deferredSteer
@@ -1450,12 +1453,12 @@ func (w *worker) sessionControlBusy() bool {
 }
 
 func (w *worker) canDispatch() bool {
-	return !w.resumeFailed && !w.steerFence.active && !w.sessionControlBusy() && w.ask == nil && w.askSending == 0 && len(w.queue) != 0
+	return !w.resumeFailed && !w.steerFence.active && !w.externalTurn && !w.sessionControlBusy() && w.ask == nil && w.askSending == 0 && len(w.queue) != 0
 }
 
 func (w *worker) canReleaseRuntime() bool {
 	return !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
-		!w.taskActive() && !w.taskOrSessionBusy() && !w.controlInProgress() &&
+		!w.taskActive() && !w.taskOrSessionBusy() && !w.externalTurn && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy && w.autoSessionName == nil &&
 		len(w.queue) == 0 && len(w.hostRequests) == 0 && w.providerUsage.pending == nil &&
 		w.resumeCancel == nil && w.exportCancel == nil && w.deleteCancel == nil && w.startIntent == nil &&
@@ -1467,7 +1470,7 @@ func (w *worker) lifecycleIdle() bool {
 		!w.restoring && !w.runtimeResuming && !w.taskActive() &&
 		!w.taskOrSessionBusy() && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy &&
-		!w.awaitingContinuation && w.exportingSession == "" && w.ask == nil && w.askSending == 0 && len(w.deferredSteers) == 0
+		!w.awaitingContinuation && !w.externalTurn && w.exportingSession == "" && w.ask == nil && w.askSending == 0 && len(w.deferredSteers) == 0
 }
 
 func (w *worker) canEvict() bool {
@@ -1562,6 +1565,8 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 func (w *worker) runtimeStopped() {
 	w.rpcEventsConsumed = 0
 	w.rpcLastAgentStart = 0
+	w.externalTurn = false
+	w.pendingSubmission = nil
 	w.cancelGoalCommand()
 	w.cancelStatusForGoalStop()
 	w.cancelHostRequests()
@@ -2060,19 +2065,26 @@ func (w *worker) operationFinished(result operationResult) {
 	}
 	if result.kind == "prompt" || result.kind == "native_prompt" {
 		if w.steerFence.active && result.err != nil {
+			w.pendingSubmission = nil
 			w.retireTaskRuntime(w.tr(i18n.Msg.Task.SubmissionUncertain))
 			return
 		}
 		if errors.Is(result.err, omp.ErrRequestTooLarge) {
+			w.pendingSubmission = nil
 			w.finishCancelled(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
 			return
 		}
 		if result.err != nil {
+			if w.pendingSubmission != nil && omp.IsBusyRejection(result.err) && w.deferBusySubmission() {
+				return
+			}
+			w.pendingSubmission = nil
 			notice := w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically)
 			w.clearQueue()
 			w.retireTaskRuntime(notice)
 			return
 		}
+		w.pendingSubmission = nil
 		w.touchBinding()
 		var response struct {
 			AgentInvoked *bool `json:"agentInvoked"`
@@ -2289,6 +2301,8 @@ func (w *worker) teardownWorker(releaseSlot bool) {
 
 	w.clearQueue()
 	w.clearAlbums()
+	w.pendingSubmission = nil
+	w.externalTurn = false
 	w.cancelHostRequests()
 	w.progress = progressState{}
 	w.progressSuppressed = false
@@ -3806,6 +3820,7 @@ func (w *worker) dispatch() {
 		w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
 		return
 	}
+	w.pendingSubmission = &q
 	w.beginRootSubmission(q)
 	fields := map[string]any{"message": q.text}
 	if len(q.images) > 0 {
@@ -3820,6 +3835,26 @@ func (w *worker) dispatch() {
 	w.startOperation(kind, client, func(ctx context.Context) (json.RawMessage, error) {
 		return client.CallWithID(ctx, requestID, "prompt", fields)
 	}, q.id, "")
+}
+
+// deferBusySubmission keeps a prompt that omp refused as busy queued behind the
+// running turn instead of settling it as an uncertain failure.
+func (w *worker) deferBusySubmission() bool {
+	q := *w.pendingSubmission
+	w.pendingSubmission = nil
+	if err := w.b.db.ReopenSubmission(q.id); err != nil {
+		w.b.storeLog.Error("inbox state rollback failed", "event", "inbox_state_write_failed", "reason", "runtime_busy", "inbox_id", q.id)
+		return false
+	}
+	w.clearTask()
+	w.queue = append([]queued{q}, w.queue...)
+	w.externalTurn = true
+	w.progress = progressState{}
+	w.resetAssistantResult()
+	w.rotatePreview(0)
+	w.stopTyping()
+	w.log.Info("prompt deferred behind a running turn", "event", "prompt_deferred", "reason", "runtime_busy", "inbox_id", q.id)
+	return true
 }
 
 func (w *worker) beginRootSubmission(q queued) {
@@ -4570,6 +4605,13 @@ func (w *worker) event(raw []byte) {
 			goal.started = true
 		}
 		if !w.taskActive() {
+			if !w.research.root {
+				// omp is running a turn the bridge did not submit (for example an
+				// extension's automatic continue). Keep queued prompts behind it
+				// instead of racing the session with a prompt omp rejects as busy.
+				w.externalTurn = true
+				w.resetAssistantResult()
+			}
 			return
 		}
 		w.activeInputKind = queuedPrompt
@@ -4595,6 +4637,13 @@ func (w *worker) event(raw []byte) {
 			w.assistantDelivery.messages++
 		}
 	case "agent_end":
+		if w.externalTurn && !w.taskActive() && !w.research.root {
+			if e.IsTerminal == nil || *e.IsTerminal {
+				w.externalTurn = false
+			}
+			w.resetAssistantResult()
+			return
+		}
 		if !w.reconcileAssistantMessages(e) {
 			return
 		}
