@@ -267,7 +267,7 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 
 The Telegram menu lists up to 100 bridge and native commands. Menu command names can contain only lowercase English letters, digits, and underscores. You can still type supported commands that aren't listed.
 
-**Command aliases:** The bridge replaces `-` with `_` in supported command names for Telegram autocomplete. For example, `/reload_plugins` runs `/reload-plugins`. The original command still works. Arguments are not renamed.
+**Command aliases:** The bridge replaces `-` with `_` in supported native command names for Telegram autocomplete. The original command still works. Arguments are not renamed.
 
 **Skills:** Type `/skill_` to find skills. For example, `/skill_ui_bin_builder build a gallery` runs `/skill:ui-bin-builder build a gallery`.
 
@@ -275,9 +275,11 @@ Topics share a menu, but each uses its own OMP commands. Existing commands take 
 
 Workspace-specific commands appear after their session connects. Names and descriptions come from OMP. Native command output is delivered separately from task replies.
 
-**Refreshing a running session (OMP 19.7.0+):** After adding a skill, send `/reload_plugins` in the affected topic to reload plugin skills and slash commands. A new menu entry does not mean the model has received the updated context yet.
+**Refreshing a running session (OMP 19.7.1+, RPC mode):** `/reload keep` clears plugin caches, refreshes skills, slash commands and system-prompt files, and updates the command catalog. OMP may defer context changes to preserve the prompt cache. RPC reload does not reconnect MCP servers. A new menu entry does not mean the model has received the updated context yet.
 
-While the prompt cache is warm, OMP may defer changes to skills, tools, MCP, settings and instruction files such as `AGENTS.md`. Send `/refresh` in the same topic to apply pending changes now. This breaks the prompt cache once if anything changed. Otherwise, `/refresh` does nothing. Changes to extension hooks or tools still require restarting OMP.
+Use `/reload` (or `/refresh`, its alias) to force pending context changes to apply; when changes are applied, OMP invalidates the prompt cache once. `/reload tree` also refreshes accessible active descendant subagents; `/reload tree keep` applies the cache-preserving behavior recursively. Changes to extension hooks or tools still require restarting OMP.
+
+
 
 `/lang en` and `/lang zh` set the Bridge interface language globally for all private chats and topics. Any authorized user can change it, and the setting survives restarts. New Bridge messages use the new language; command menus may take longer to update. Existing messages, OMP replies, native dialogs and descriptions, and user content are not translated. Prompts may use any language.
 

@@ -619,8 +619,8 @@ func TestMain(m *testing.M) {
 		}
 		if nativeMode == "hyphens" {
 			nativeCommands = append(nativeCommands,
-				map[string]any{"name": "reload-plugins", "source": "builtin", "aliases": []string{"reload-all"}, "description": "Reload skills"},
-				map[string]any{"name": "build-ui-kit", "source": "file"},
+				map[string]any{"name": "reload", "source": "builtin", "aliases": []string{"refresh"}, "description": "Reload context"},
+				map[string]any{"name": "build-ui-kit", "source": "builtin"},
 				map[string]any{"name": "custom-tool", "source": "custom"},
 				map[string]any{"name": "mcp-tool", "source": "mcp_prompt"},
 				map[string]any{"name": "unsafe-switch", "source": "extension"},
@@ -633,7 +633,8 @@ func TestMain(m *testing.M) {
 		if nativeMode == "bootstrap" {
 			nativeCommands = []map[string]any{
 				{"name": "shake", "aliases": []string{"jiggle", "shake-now"}, "source": "builtin", "description": "Fixture builtin description"},
-				{"name": "reload-plugins", "source": "builtin", "description": "Reload skills"},
+				{"name": "reload", "aliases": []string{"refresh"}, "source": "builtin", "description": "Reload context"},
+
 				{"name": "workspace-only", "source": "file"},
 				{"name": "native_agent", "source": "file", "description": "Workspace command"},
 				{"name": "autoresearch", "source": "extension", "description": "Extension command"},

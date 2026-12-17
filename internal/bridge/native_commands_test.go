@@ -1874,17 +1874,16 @@ func TestNativeHyphenAliases(t *testing.T) {
 	w.b.registerCommandMenuWorker(w)
 	startCommandMenuPublisher(t, w.b)
 	nativeCatalogReady(t, w)
-	commands := awaitNativeMenu(t, requests, w.key.chat, "build_ui_kit", "custom_tool", "foo", "mcp_tool", "native_agent", "native_local", "reload_all", "reload_plugins", "session")
+	commands := awaitNativeMenu(t, requests, w.key.chat, "build_ui_kit", "custom_tool", "foo", "mcp_tool", "native_agent", "native_local", "refresh", "reload", "session")
 	for _, command := range commands {
-		if command.Command == "reload_plugins" && command.Description != "Reload skills" {
-			t.Fatal("alias lost its native description")
+		if (command.Command == "reload" || command.Command == "refresh") && command.Description != "Reload context" {
+			t.Fatal("reload command or alias lost its native description")
 		}
 	}
 	for i, tc := range []struct{ input, want string }{
-		{"/reload_plugins", "/reload-plugins"},
-		{"/reload-plugins", "/reload-plugins"},
-		{"/reload_all@FIXTURE_BOT", "/reload-all"},
-		{"/build_ui_kit@fixture_bot  first_arg /reload_plugins\nsecond", "/build-ui-kit  first_arg /reload_plugins\nsecond"},
+		{"/reload keep", "/reload keep"},
+		{"/refresh tree", "/refresh tree"},
+		{"/build_ui_kit@fixture_bot  first_arg /reload keep\nsecond", "/build-ui-kit  first_arg /reload keep\nsecond"},
 		{"/custom_tool task", "/custom-tool task"},
 		{"/followup /mcp_tool task", "/mcp-tool task"},
 		{"/not_a_command literal", "/not_a_command literal"},
@@ -1897,17 +1896,17 @@ func TestNativeHyphenAliases(t *testing.T) {
 			t.Fatalf("wrong command or arguments for %q: %q", tc.input, got)
 		}
 	}
-	dispatchTestShortcut(t, w, 109, "/reload_plugins@fixture_bot")
+	dispatchTestShortcut(t, w, 109, "/build_ui_kit@fixture_bot shortcut")
 	nativeUntil(t, w, func() bool { return queueState(t, w, 109) == "done" })
-	if researchTraceCount(trace, "prompt", "/reload-plugins") != 3 {
+	if researchTraceCount(trace, "prompt", "/build-ui-kit shortcut") != 1 {
 		t.Fatal("shortcut did not use the same alias as typed input")
 	}
-	nativeInput(t, w, 110, "/reload_plugins@other_bot", false)
+	nativeInput(t, w, 110, "/build_ui_kit@other_bot", false)
 	nativeInput(t, w, 111, "/build_ui_kit:private", false)
 	if queueState(t, w, 110) != "ignored" || queueState(t, w, 111) != "cancelled" {
 		t.Fatal("alias bypassed addressing or a refused full command name")
 	}
-	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"removeName": "reload-plugins"})
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"removeName": "reload"})
 	w.commandCatalogUpdated()
 	awaitNativeMenu(t, requests, w.key.chat, "build_ui_kit", "custom_tool", "foo", "mcp_tool", "native_agent", "native_local", "session")
 }
@@ -1915,13 +1914,14 @@ func TestNativeHyphenAliases(t *testing.T) {
 func TestNativeHyphenAliasDoesNotPromoteCaptions(t *testing.T) {
 	w, _, _ := nativeWorker(t, "hyphens")
 	nativeCatalogReady(t, w)
-	skillAttachmentInput(t, w, 100, "/reload_plugins", "", false)
+	skillAttachmentInput(t, w, 100, "/build_ui_kit", "", false)
 	prepared := followupTestMediaResult(t, w)
 	requireStoreOK(t, prepared.err)
 	w.preparedMedia(prepared)
 	w.dispatch()
 	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
-	if !strings.Contains(researchBody(t, w, 100), "Telegram attachment:\n/reload_plugins\n") {
+	if !strings.Contains(researchBody(t, w, 100), "Telegram attachment:\n/build_ui_kit\n") {
+
 		t.Fatal("non-skill caption was interpreted as a command")
 	}
 	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "skill-admin"})
