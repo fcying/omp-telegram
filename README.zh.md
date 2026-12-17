@@ -267,7 +267,7 @@ Bridge 命令优先于 OMP 命令; 发给其他 bot 的命令会被忽略. Bridg
 
 Telegram 菜单最多列出 100 个 Bridge 和原生命令. 菜单中的命令名只能包含小写英文字母, 数字和下划线. 未列出但受支持的命令仍可手动输入.
 
-**命令别名:** Bridge 会把受支持的命令名中的 `-` 替换为 `_`, 方便 Telegram 自动补全. 例如 `/reload_plugins` 会执行 `/reload-plugins`. 原生命令仍可直接输入, 参数中的字符不会被替换.
+**命令别名:** Bridge 会把受支持原生命令名中的 `-` 替换为 `_`, 方便 Telegram 自动补全. 仍可手动输入原命令, 参数中的字符不会被替换.
 
 **Skill 调用:** 输入 `/skill_` 即可查找 Skill. 例如 `/skill_ui_bin_builder 帮我生成图库` 会执行 `/skill:ui-bin-builder 帮我生成图库`.
 
@@ -275,9 +275,10 @@ Telegram 菜单最多列出 100 个 Bridge 和原生命令. 菜单中的命令�
 
 Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供. 原生命令输出独立于任务回复发送.
 
-**刷新当前会话 (OMP 19.7.0+):** 新增 Skill 后, 在对应 Topic 中发送 `/reload_plugins` 重新加载插件提供的 Skill 和斜杠命令. 菜单中出现新命令, 不代表模型已收到更新后的上下文.
+**刷新当前会话 (OMP 19.7.1+, RPC mode):** `/reload keep` 会清理插件缓存, 刷新 Skill、斜杠命令和 system prompt 文件, 并更新命令目录. OMP 可能为保留提示词缓存而暂缓应用上下文变更. RPC 重载不会重新连接 MCP servers. 菜单中出现新命令, 不代表模型已收到更新后的上下文.
 
-提示词缓存仍有效时, OMP 可能推迟应用 Skill, 工具, MCP, 设置及 `AGENTS.md` 等指令文件的变更. 如需立即生效, 在同一 Topic 发送 `/refresh`. 有待应用的变更时, 提示词缓存会失效一次. 没有变更时, `/refresh` 不做任何操作. 修改扩展提供的钩子或工具后, 仍需重启 OMP.
+使用 `/reload` (或等价的 `/refresh`) 强制应用待处理的上下文变更; 有变更应用时, OMP 会使提示词缓存失效一次. `/reload tree` 还会刷新可访问的活动后代 subagent; `/reload tree keep` 会递归采用保留缓存的策略. 修改扩展提供的钩子或工具后, 仍需重启 OMP.
+
 
 `/lang en` 和 `/lang zh` 为所有私聊及 topic 统一设置 Bridge 界面语言. 任意已授权用户都能修改, 设置跨重启保留. 新 Bridge 消息使用新语言, 命令菜单可能稍后更新. 不翻译已有消息, OMP 回复, 原生交互及简介或用户内容. 可以用任意语言提问.
 
