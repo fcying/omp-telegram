@@ -1,9 +1,11 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -214,14 +216,14 @@ func TestSub2apiMultipleActualAccountsAndNextTaskIsolation(t *testing.T) {
 	command("missing-terminal")
 	w.dispatch()
 	drainWatchdogEvents(t, w)
-	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16% · Prolite 7d 100%" {
-		t.Fatalf("new task did not retain its last-good quota before attribution: %q", got)
+	if got := w.providerUsageText("openai-codex", true); got != "↻ Plus 1% 16% · Prolite 7d 100%" {
+		t.Fatalf("new task did not mark its cached last-good quota before attribution: %q", got)
 	}
 	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest3)
 	finishSub2apiTask(t, w)
 	awaitSub2apiUsage(t, w)
-	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
-		t.Fatalf("new request attributed to previous task account: %q", got)
+	if got := w.providerUsageText("openai-codex", true); got != "↻ Plus 1% 16%" {
+		t.Fatalf("shared cached quota was not marked or used the previous task account: %q", got)
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("account quota cache did not share confirmed accounts: %d reads", calls.Load())
@@ -269,13 +271,118 @@ func TestSub2apiLastGoodQuotaDisplaysUntilSuccessfulRefresh(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("current account refresh did not start: active=%d busy=%t provider=%q session=%q inbox=%d requests=%v pending=%t ready=%t next=%v", w.active, w.busy, w.sub2api.provider, w.sub2api.sessionID, w.sub2api.inbox, w.sub2api.requests, w.sub2api.pending != nil, w.providerUsageRefreshReady(), w.sub2api.next)
 	}
-	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "Plus 1% 16%") {
-		t.Fatalf("last-good quota was hidden while the current account refresh was pending: %q", got)
+	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "↻ Plus 1% 16%") {
+		t.Fatalf("cached last-good quota was not marked while the current account refresh was pending: %q", got)
 	}
 	releaseOnce.Do(func() { close(release) })
 	awaitSub2apiUsage(t, w)
-	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "Prolite 7d 100%") || strings.Contains(got, "Plus 1%") {
-		t.Fatalf("successful current quota did not replace last-good: %q", got)
+	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "Prolite 7d 100%") || strings.Contains(got, "Plus 1%") || strings.Contains(got, "↻") {
+		t.Fatalf("successful current quota did not replace last-good with an unmarked sample: %q", got)
+	}
+}
+
+func TestSub2apiRefreshLogsSuccessAndFailureWithoutSensitiveData(t *testing.T) {
+	w, command, _, _ := sub2apiTestWorker(t, nil, nil)
+	var output bytes.Buffer
+	w.b.storeLog = slog.New(slog.NewTextHandler(&output, nil))
+
+	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest1)
+	finishSub2apiTask(t, w)
+	awaitSub2apiUsage(t, w)
+	successLog := output.String()
+	for _, field := range []string{"event=sub2api_quota_refresh", "result=success", "quota_attempted=1", "quota_refreshed=1", "quota_source=fresh"} {
+		if !strings.Contains(successLog, field) {
+			t.Fatalf("successful quota read log omitted %q: %s", field, successLog)
+		}
+	}
+	w.refreshProviderUsage(time.Now())
+	if got := w.providerUsageText("openai-codex", true); got != "Plus 1% 16%" {
+		t.Fatalf("a fresh current-turn quota was incorrectly marked as cached: %q", got)
+	}
+
+	output.Reset()
+	command("missing-terminal")
+	w.dispatch()
+	drainWatchdogEvents(t, w)
+	taskID := w.active
+	interceptSub2api(t, w, func(req *http.Request) *http.Response {
+		if strings.HasSuffix(req.URL.Path, "/quota") {
+			response := sub2apiTestResponse("unavailable")
+			response.StatusCode = http.StatusServiceUnavailable
+			return response
+		}
+		return nil
+	})
+	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest2)
+	finishSub2apiTask(t, w)
+	awaitSub2apiUsage(t, w)
+	failureLog := output.String()
+	for _, field := range []string{"level=WARN", "event=sub2api_quota_refresh", "result=failed", "quota_failed=1", "quota_error_kind=http_status", "quota_http_status=503", "quota_source=last_good"} {
+		if !strings.Contains(failureLog, field) {
+			t.Fatalf("failed quota read log omitted %q: %s", field, failureLog)
+		}
+	}
+	if got := finalReplyStatus(t, w, taskID, "answer"); !strings.Contains(got, "↻ Plus 1% 16%") {
+		t.Fatalf("failed refresh did not mark the cached last-good quota: %q", got)
+	}
+	for _, forbidden := range []string{"PRIVATE_SUB2API_KEY", sub2apiTestRequest1, sub2apiTestRequest2, "account_id", "16%", "/2/quota", "/3/quota"} {
+		if strings.Contains(successLog+failureLog, forbidden) {
+			t.Fatalf("quota logs exposed sensitive data %q", forbidden)
+		}
+	}
+}
+
+func TestSub2apiAttributionNotReadyLogsAsPending(t *testing.T) {
+	w, _, _, _ := sub2apiTestWorker(t, nil, nil)
+	var output bytes.Buffer
+	w.b.storeLog = slog.New(slog.NewTextHandler(&output, nil))
+	interceptSub2api(t, w, func(req *http.Request) *http.Response {
+		if req.URL.Path == "/api/v1/admin/usage" {
+			return sub2apiTestResponse(`{"code":0,"data":{"total":0,"items":[],"page":1}}`)
+		}
+		return nil
+	})
+
+	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest1)
+	finishSub2apiTask(t, w)
+	awaitSub2apiUsage(t, w)
+	log := output.String()
+	for _, field := range []string{"level=INFO", "event=sub2api_quota_refresh", "result=pending", "attribution_failed=0", "attribution_pending=1", "quota_failed=0"} {
+		if !strings.Contains(log, field) {
+			t.Fatalf("not-ready attribution log omitted %q: %s", field, log)
+		}
+	}
+	if strings.Contains(log, "attribution_error_kind=") {
+		t.Fatalf("transient attribution wait was logged as an error: %s", log)
+	}
+}
+
+func TestSub2apiAttributionFailureLogsSafeHTTPStatus(t *testing.T) {
+	w, _, _, _ := sub2apiTestWorker(t, nil, nil)
+	var output bytes.Buffer
+	w.b.storeLog = slog.New(slog.NewTextHandler(&output, nil))
+	interceptSub2api(t, w, func(req *http.Request) *http.Response {
+		if req.URL.Path == "/api/v1/admin/usage" {
+			response := sub2apiTestResponse("service unavailable")
+			response.StatusCode = http.StatusBadGateway
+			return response
+		}
+		return nil
+	})
+
+	sub2apiTestNotify(t, w, "openai-codex", w.binding.SessionID, sub2apiTestRequest1)
+	finishSub2apiTask(t, w)
+	awaitSub2apiUsage(t, w)
+	log := output.String()
+	for _, field := range []string{"level=WARN", "event=sub2api_quota_refresh", "result=failed", "attribution_failed=1", "attribution_error_kind=http_status", "attribution_http_status=502", "quota_attempted=0"} {
+		if !strings.Contains(log, field) {
+			t.Fatalf("attribution failure log omitted %q: %s", field, log)
+		}
+	}
+	for _, forbidden := range []string{"PRIVATE_SUB2API_KEY", sub2apiTestRequest1, "account_id", "service unavailable", "/api/v1/admin/usage"} {
+		if strings.Contains(log, forbidden) {
+			t.Fatalf("attribution log exposed sensitive data %q", forbidden)
+		}
 	}
 }
 

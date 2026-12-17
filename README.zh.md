@@ -480,7 +480,7 @@ HTTP 和 SSE 响应支持通过服务端 `x-client-request-id` 响应头确定�
 
 Usage 日志可能在任务完成后才可查询. 在任务 scope 仍有效且 worker 空闲时, 有界归属重试可回填最新对应的最终 header, 不延迟任务完成, 不修改答案或重放任务. Research 保留实际正文所属轮次的归属, 而非后续空轮; 若该轮没有 quota sample, final header 使用同 provider/session 的 last-good quota, 直到当前查询成功后替换. 队列工作, 新 scope 或 runtime 退役优先, 不保证历史 header 必定回填.
 
-原生与 sub2api 额度共用仅 idle 刷新, 缓存和渲染流程, 仅账号归属与额度获取来源不同. 同一账号的刷新尝试受五分钟门控. 刷新中, 读取失败或空结果均保留最近成功样本, 无显示 TTL. 新任务归属待定时, 状态栏可显示同 provider/session 的 last-good; 这只影响显示, 不会用旧 Request ID 推断当前归属. Key 和原始响应不记日志, 不发送 Telegram; 详细 `/status` 不变. 实现细节见[架构文档](doc/architecture.zh.md#sub2api-额度).
+原生与 sub2api 额度共用仅 idle 刷新, 缓存和渲染流程, 仅账号归属与额度获取来源不同. 同一账号的刷新尝试受五分钟门控. 刷新中, 读取失败或空结果均保留最近成功样本, 无显示 TTL. 新任务归属待定时, 状态栏可显示同 provider/session 的 last-good; 这只影响显示, 不会用旧 Request ID 推断当前归属. Sub2API 额度前缀 `↻` 表示数据来自缓存或 last-good 样本. Bridge 会记录 Sub2API 刷新结果和安全错误类别, 但不记录 request/account ID, 额度值, 原始响应或凭据. 详细 `/status` 不变. 实现细节见[架构文档](doc/architecture.zh.md#sub2api-额度).
 
 ### 状态栏
 
