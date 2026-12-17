@@ -30,6 +30,38 @@ const (
 var errQueueOverflow = errors.New("omp: RPC byte budget exceeded; execution state uncertain")
 var errAskDialogUnsupported = errors.New("omp: native Ask dialog unsupported")
 
+// CommandRejection reports an RPC command that omp refused without starting work.
+type CommandRejection struct {
+	Command string
+	Code    string
+	Message string
+}
+
+// Error stays generic: rejection diagnostics can carry provider or request data.
+func (e *CommandRejection) Error() string {
+	return "omp: RPC command rejected"
+}
+
+// IsBusyRejection reports a prompt omp refused because the session was already processing another turn.
+func IsBusyRejection(err error) bool {
+	var rejection *CommandRejection
+	if !errors.As(err, &rejection) {
+		return false
+	}
+	if rejection.Code == "session_busy" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(rejection.Message), "already processing")
+}
+
+func rejectionMessage(raw json.RawMessage) string {
+	var message string
+	if len(raw) == 0 || json.Unmarshal(raw, &message) != nil {
+		return ""
+	}
+	return message
+}
+
 // byteBudget shares one occupancy snapshot between the reader and event forwarder.
 // Low bits hold frame/event credit until delivery; the high flag tracks bytes
 // read into bufio, including incomplete physical lines, without charging credit.
@@ -727,6 +759,7 @@ type envelope struct {
 	Success  *bool            `json:"success"`
 	Data     json.RawMessage  `json:"data"`
 	Error    json.RawMessage  `json:"error"`
+	Code     string           `json:"code"`
 	Terminal terminalMetadata `json:"isTerminal"`
 }
 
@@ -1033,7 +1066,7 @@ func (c *Client) readLoop() {
 						rejection = goalAdmissionRejection(env.Error)
 					}
 					if rejection == nil {
-						rejection = errors.New("omp: RPC command rejected")
+						rejection = &CommandRejection{Command: env.Command, Code: env.Code, Message: rejectionMessage(env.Error)}
 					}
 					response.err = &classifiedError{kind: "rejected", err: rejection}
 				}

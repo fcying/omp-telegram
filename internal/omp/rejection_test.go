@@ -1,0 +1,27 @@
+package omp
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestIsBusyRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil"},
+		{name: "busy code", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Code: "session_busy"}}, want: true},
+		{name: "busy message", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Message: "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion."}}, want: true},
+		{name: "wrapped busy", err: fmt.Errorf("wrapped: %w", &CommandRejection{Message: "already processing"}), want: true},
+		{name: "other rejection", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Message: "unknown command"}}},
+		{name: "unrelated error", err: fmt.Errorf("omp: RPC output ended")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsBusyRejection(tc.err); got != tc.want {
+				t.Fatalf("IsBusyRejection(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}

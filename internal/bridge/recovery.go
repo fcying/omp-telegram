@@ -100,16 +100,20 @@ func (w *worker) restoreBinding() {
 		}
 		return
 	}
-	if !w.binding.Interrupted {
+	interrupted := w.binding.Interrupted
+	recovered := w.b.recoveredInputs[w.key]
+	if !interrupted && !recovered {
 		return
 	}
-	if err := w.b.db.SetInterrupted(w.binding, false); err != nil {
-		w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "clear_interrupted", "error_kind", "persistence")
-		w.b.fail(err)
-		w.cancel()
-		return
+	if interrupted {
+		if err := w.b.db.SetInterrupted(w.binding, false); err != nil {
+			w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "clear_interrupted", "error_kind", "persistence")
+			w.b.fail(err)
+			w.cancel()
+			return
+		}
+		w.binding.Interrupted = false
 	}
-	w.binding.Interrupted = false
 	w.say(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted))
 }
 
@@ -144,6 +148,14 @@ func (b *Bridge) restoreWorkers(ctx context.Context, workers map[target]*worker)
 	if err := b.cancelPendingPrompts("restore"); err != nil {
 		return err
 	}
+	recovered := make(map[target]bool)
+	for _, input := range b.db.RecoveredInputs() {
+		if input.Chat == 0 || !slices.Contains(b.cfg.AllowedChats, input.Chat) {
+			continue
+		}
+		recovered[target{input.Chat, input.Thread}] = true
+	}
+	b.recoveredInputs = recovered
 	restored := make([]*worker, 0, len(bindings)+len(migrations))
 	// Reserve every migration before claiming any ordinary running binding.
 	// Closed sources still need a locked actor, but must not launch native OMP.

@@ -1029,3 +1029,74 @@ func TestDaemonRecoverySkipsInvalidOrdinaryWorkspaceWithoutBlockingOtherTopics(t
 		t.Fatal("invalid closed binding executed a native command")
 	}
 }
+
+func TestDaemonRecoveryReportsAbruptlyInterruptedTask(t *testing.T) {
+	sessionRoot := t.TempDir()
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", sessionRoot)
+	trace := filepath.Join(t.TempDir(), "rpc-trace")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE", trace)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &recoveryDaemon{
+		t: t, root: t.TempDir(), chat: -10,
+		fake: &fakeHTTP{updates: make(chan telegram.Update, 32)},
+		cfg: config.Config{Token: "fake", AllowedUsers: []int64{7}, AllowedChats: []int64{-10},
+			WorkspaceRoot: t.TempDir(), OMP: exe, DataDir: t.TempDir(), MaxWorkers: 1, QueueCapacity: 4, OMPArgsFingerprint: strings.Repeat("d", 64)},
+	}
+	old := http.DefaultTransport
+	http.DefaultTransport = d.fake
+	t.Cleanup(func() {
+		defer func() { http.DefaultTransport = old }()
+		d.stop()
+	})
+	// Build crash residue: an accepted prompt that was already submitted to omp.
+	preCrash, err := store.Open(d.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	sessionID := "22222222-2222-4222-8222-222222222222"
+	session := filepath.Join(sessionRoot, sessionID+".jsonl")
+	header, err := json.Marshal(map[string]string{"type": "session", "id": sessionID, "cwd": workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(session, header, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := preCrash.Save(store.Binding{Bot: 99, Chat: d.chat, Thread: 11, Workspace: workspace,
+		Session: session, SessionID: sessionID, Generation: 1, Running: true}); err != nil {
+		t.Fatal(err)
+	}
+	d.nextID++
+	u := update(d.nextID, 11, "interrupted prompt")
+	raw, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preCrash.Accept(d.nextID, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := preCrash.Submit(d.nextID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := preCrash.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d.start()
+	waitFor(t, func() bool { return d.fake.has(11, "Gateway restarted while the previous task was active") })
+	if state := d.state(d.nextID); state != "uncertain" {
+		t.Fatalf("abruptly interrupted submission became %q", state)
+	}
+	var notices int
+	if err := d.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=? AND thread=? AND text LIKE '%Gateway restarted while the previous task was active%'", d.chat, 11).Scan(&notices); err != nil || notices != 1 {
+		t.Fatalf("abrupt restart notices = %d, error = %v", notices, err)
+	}
+	for _, request := range fixtureRPCTrace(trace) {
+		if request.kind == "prompt" && strings.Contains(request.payload, "interrupted prompt") {
+			t.Fatalf("abruptly interrupted prompt was replayed: %q", request.payload)
+		}
+	}
+}
