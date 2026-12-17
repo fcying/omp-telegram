@@ -40,6 +40,32 @@ func TestBusyPromptRejectionKeepsPromptQueued(t *testing.T) {
 	}
 }
 
+func TestExternalTurnDeliversOnlyCompletedFinalReport(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 4
+	command("/new " + t.TempDir())
+	count := func() int {
+		var n int
+		requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=? AND thread=? AND text LIKE '%ba61ffe3%'", w.key.chat, w.key.thread).Scan(&n))
+		return n
+	}
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial answer"}}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":false,"messages":[]}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","stopReason":"error","errorStatus":429,"content":[{"type":"text","text":"partial answer"}]}]}`))
+	if got := count(); got != 0 {
+		t.Fatalf("failed external turn delivered %d report(s)", got)
+	}
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"✅ Committed as ba61ffe3 on main."}]}]}`))
+	if got := count(); got != 1 {
+		t.Fatalf("completed external turn delivered %d report(s)", got)
+	}
+	if w.externalTurn {
+		t.Fatal("terminal external agent_end kept the runtime gate")
+	}
+}
+
 func TestExternalTurnDefersQueuedPromptUntilAgentEnd(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	w.b.cfg.QueueCapacity = 4

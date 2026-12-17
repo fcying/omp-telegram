@@ -4640,6 +4640,7 @@ func (w *worker) event(raw []byte) {
 		if w.externalTurn && !w.taskActive() && !w.research.root {
 			if e.IsTerminal == nil || *e.IsTerminal {
 				w.externalTurn = false
+				w.deliverExternalAssistant(e)
 			}
 			w.resetAssistantResult()
 			return

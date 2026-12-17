@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"strings"
 
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/store"
@@ -302,6 +303,24 @@ func (w *worker) reconcileAssistantMessages(e rpcEvent) bool {
 		w.assistantDelivery.messages = position + 1
 	}
 	return true
+}
+
+// deliverExternalAssistant forwards the final report of a turn the bridge did
+// not submit, such as an extension's automatic continue after a provider error.
+// Only a completed answer is delivered; partial or failed turns stay private.
+func (w *worker) deliverExternalAssistant(e rpcEvent) {
+	m, ok := lastAssistant(e.Messages)
+	if !ok || assistantTerminalState(m) != terminalDone {
+		return
+	}
+	text := strings.TrimSpace(assistantText(m))
+	if text == "" {
+		text = strings.TrimSpace(w.stream.String())
+	}
+	if text == "" {
+		return
+	}
+	w.say(text)
 }
 
 func assistantOutputText(output store.Output) string {
