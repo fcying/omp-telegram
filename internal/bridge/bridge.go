@@ -3205,15 +3205,20 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.CannotObtainOmpSessionIdentityWorkingDirectoryInstanceClosed)
 	}
-	if resume && !w.restoring && !strings.HasPrefix(strings.ToLower(info.ID), strings.ToLower(target)) {
+	// omp resolves a session to the newest continuation fork when another
+	// process moved it on, so accept any descendant of the requested target.
+	if resume && !w.restoring && !strings.HasPrefix(strings.ToLower(info.ID), strings.ToLower(target)) &&
+		!(sessionFileHeaderMatches(info.File, info.ID) && sessionContinuesFrom(info.File, target)) {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.ResumedSessionDidNotMatchRequestedOmpSessionID)
 	}
-	if w.restoring && !sameSessionFile(info.File, target) {
+	if w.restoring && !sameSessionFile(info.File, target) &&
+		!(sessionFileHeaderMatches(info.File, info.ID) && sessionFileContinuesFrom(info.File, target)) {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpDidNotRestoreSavedSessionFileInstanceClosed)
 	}
-	if w.runtimeResuming && !strings.EqualFold(info.ID, old.SessionID) {
+	if w.runtimeResuming && !strings.EqualFold(info.ID, old.SessionID) &&
+		!(sessionFileHeaderMatches(info.File, info.ID) && sessionContinuesFrom(info.File, old.SessionID)) {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpDidNotRestoreSavedSessionIdentityInstanceClosed)
 	}
@@ -3225,7 +3230,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		return w.tr(i18n.Msg.OmpSelectedDifferentWorkingDirectoryInstanceClosed)
 	}
 	claimFile := info.File
-	if w.runtimeResuming {
+	if w.runtimeResuming && sameSessionFile(info.File, old.Session) {
 		claimFile = old.Session
 	}
 	if !w.claimSessionAt(claimFile, info.File, info.ID) {
@@ -3264,6 +3269,12 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	w.b.sessionMu.Lock()
 	if w.runtimeResuming {
 		binding = old
+		if !strings.EqualFold(info.ID, old.SessionID) || !sameSessionFile(info.File, old.Session) {
+			// Keep the binding on the continuation omp actually opened.
+			binding.Session = info.File
+			binding.SessionID = info.ID
+			e = w.b.db.Save(binding)
+		}
 	} else {
 		e = w.b.commitStartWithArgs(w.key, binding, launch.index)
 	}
