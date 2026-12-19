@@ -151,8 +151,10 @@ type pendingSubmission struct {
 const (
 	maxBusySubmissionAttempts = 4
 	maxBusyProbeErrors        = 5
+	maxBusyProbes             = 10
 	busyProbeBackoffBase      = 500 * time.Millisecond
 	busyProbeBackoffMax       = 8 * time.Second
+	pendingPrefixTimeout      = 250 * time.Millisecond
 )
 
 type albumKey struct {
@@ -1467,7 +1469,7 @@ func (w *worker) completeSessionOperation() {
 }
 
 func (w *worker) taskOrSessionBusy() bool {
-	return w.busy || w.pendingSubmission != nil || w.sessionOperationActive()
+	return w.busy || w.pendingSubmission != nil || w.sessionOperationActive() || w.externalTurnBlocksQueue()
 }
 
 func (w *worker) clearFailedHostOperation() {
@@ -2104,7 +2106,9 @@ func (w *worker) operationFinished(result operationResult) {
 		return
 	}
 	if (result.kind == "prompt" || result.kind == "native_prompt") && w.research.root && result.err == nil {
-		w.acceptPendingSubmission(result)
+		if w.pendingSubmission != nil && w.acceptPendingSubmission(result) == nil {
+			return
+		}
 		w.research.accepted = true
 		if c := w.research.control; c != nil && c.intent == "local" {
 			c.accepted = true
@@ -3921,6 +3925,12 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 	if p == nil {
 		return
 	}
+	if !w.holdPendingPrefix(p, result.events) {
+		w.pendingSubmission = nil
+		w.clearQueue()
+		w.retireTaskRuntime(w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically))
+		return
+	}
 	q := p.q
 	held := p.held
 	pre := 0
@@ -3958,10 +3968,10 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 	w.pendingSubmission = nil
 	if pre > 0 {
 		w.abortTaskSubmission()
+		w.beginRootSubmission(q)
 		for _, raw := range held[:pre] {
 			w.event(raw)
 		}
-		w.beginRootSubmission(q)
 	}
 	for _, raw := range held[pre:] {
 		w.event(raw)
@@ -3989,6 +3999,9 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 // abortTaskSubmission drops the optimistic task state created when the prompt
 // was sent, without settling its inbox row, media, or runtime.
 func (w *worker) abortTaskSubmission() {
+	if w.turn > 0 {
+		w.turn--
+	}
 	w.activeAttachmentDir = ""
 	w.clearTask()
 	w.resetAssistantResult()
@@ -4010,6 +4023,12 @@ func (w *worker) acceptPendingSubmission(result operationResult) *pendingSubmiss
 	if p == nil {
 		return nil
 	}
+	if !w.holdPendingPrefix(p, result.events) {
+		w.pendingSubmission = nil
+		w.clearQueue()
+		w.retireTaskRuntime(w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically))
+		return nil
+	}
 	w.pendingSubmission = nil
 	held := p.held
 	pre := 0
@@ -4021,16 +4040,48 @@ func (w *worker) acceptPendingSubmission(result operationResult) *pendingSubmiss
 	}
 	if pre > 0 {
 		w.abortTaskSubmission()
+		w.beginRootSubmission(p.q)
 		for _, raw := range held[:pre] {
 			w.event(raw)
 		}
-		w.beginRootSubmission(p.q)
 	}
 	for _, raw := range held[pre:] {
 		w.event(raw)
 	}
 	w.touchBinding()
 	return p
+}
+
+// holdPendingPrefix reads every event the RPC reader counted before the
+// prompt acknowledgment. The actor may otherwise process the response first
+// and misattribute those pre-admission events to the new task. The wait is
+// bounded because some callers filter events before they reach the actor.
+func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
+	client := w.client
+	if w.rpcEventsConsumed+uint64(len(p.held)) >= through {
+		return true
+	}
+	if client == nil || w.client != client {
+		return false
+	}
+	timer := time.NewTimer(pendingPrefixTimeout)
+	defer timer.Stop()
+	for w.rpcEventsConsumed+uint64(len(p.held)) < through {
+		select {
+		case raw, open := <-client.Events():
+			if !open {
+				return false
+			}
+			p.held = append(p.held, append([]byte(nil), raw...))
+		case <-w.ctx.Done():
+			return false
+		case <-client.Done():
+			return false
+		case <-timer.C:
+			return true
+		}
+	}
+	return true
 }
 
 // deferBusySubmission keeps a prompt that omp refused before admission queued
@@ -4149,6 +4200,14 @@ func (w *worker) busyProbeFinished(result operationResult) {
 	}
 	w.busyProbeErrors = 0
 	w.busyProbeCount++
+	if w.busyProbeCount >= maxBusyProbes {
+		if len(w.queue) != 0 && w.queue[0].id == w.busyRetryID {
+			w.failBusySubmission(w.queue[0])
+		} else {
+			w.busyRetryID = 0
+		}
+		return
+	}
 	w.busyRetryAt = time.Now().Add(busyProbeDelay(w.busyProbeCount))
 	if !w.externalTurn {
 		w.externalTurn = true

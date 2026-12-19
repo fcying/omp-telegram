@@ -26,6 +26,14 @@ func TestOpenMarksSubmittedConversationsInterrupted(t *testing.T) {
 	if state != "uncertain" {
 		t.Fatalf("interrupted submission state = %q", state)
 	}
+	requireStoreOK(t, reopened.Close())
+	reopened, err = Open(dir)
+	requireStoreOK(t, err)
+	got, err = reopened.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	if !got.Interrupted {
+		t.Fatal("interrupted marker did not survive another exit before enqueueing")
+	}
 	notice := "gateway restarted"
 	requireStoreOK(t, reopened.EnqueueInterruptedNotice(got, -10, 11, []string{notice}))
 	var notices int

@@ -126,3 +126,45 @@ func TestExternalTurnDefersQueuedPromptUntilAgentEnd(t *testing.T) {
 		t.Fatalf("dispatched prompt = %+v", w.pendingSubmission)
 	}
 }
+
+func TestExternalTurnBlocksTaskOrSessionBusyWithoutQueue(t *testing.T) {
+	w := &worker{externalTurn: true}
+	if !w.taskOrSessionBusy() || !w.sessionControlBusy() {
+		t.Fatal("unsolicited turn with an empty queue was not treated as busy")
+	}
+	w.queue = []queued{{id: 5}}
+	w.externalTurnQueueID = 5
+	if w.taskOrSessionBusy() || w.sessionControlBusy() {
+		t.Fatal("a stale unsolicited start blocked a prompt that predated it")
+	}
+}
+
+func TestBusyProbesAreBounded(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	requireStoreOK(t, db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, db.Submit(10, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
+	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue"}}
+	w.operationReturned(operationResult{kind: "prompt", err: busyRejection()})
+	if w.busyRetryID != 10 {
+		t.Fatalf("busy rejection gate = %d", w.busyRetryID)
+	}
+	for i := 0; i < maxBusyProbes; i++ {
+		w.busyProbeActive = true
+		w.operationReturned(operationResult{kind: "busy_state", data: []byte(`{"isStreaming":true,"isCompacting":false,"isSettled":false}`)})
+	}
+	var state string
+	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
+	if state != "failed" {
+		t.Fatalf("persistently busy prompt state = %q, want failed", state)
+	}
+	if len(w.queue) != 0 || w.busyRetryID != 0 {
+		t.Fatalf("bounded probes left queue=%d gate=%d", len(w.queue), w.busyRetryID)
+	}
+}
