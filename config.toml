@@ -14,6 +14,7 @@ allowed_chats = ["${OMP_TELEGRAM_ALLOWED_CHATS}"]
 # Telegram live task progress.
 #
 # off: Disable live progress and typing actions.
+# typing-only: Disable live progress messages but keep typing actions.
 # summary: Show task Status, active Tools, and assistant Output.
 # verbose: Add bounded tool arguments, updates, results, and recent outcomes.
 # Raw thinking and whole RPC frames are never sent. Tool payloads are not redacted.

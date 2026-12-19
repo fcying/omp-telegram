@@ -16,6 +16,21 @@ import (
 	"omp-telegram/internal/telegram"
 )
 
+func TestCheckDoctorConfigProgressMode(t *testing.T) {
+	base := config.Config{OMP: "fixture", DataDir: t.TempDir(), MaxWorkers: 1, QueueCapacity: 1}
+	for mode, wantOK := range map[string]bool{"off": true, "typing-only": true, "summary": true, "verbose": true, "detailed": false} {
+		cfg := base
+		cfg.ProgressMode = mode
+		check := checkDoctorConfig(cfg)
+		if (check.Level == doctorOK) != wantOK {
+			t.Fatalf("checkDoctorConfig mode %q level %q, want ok = %v", mode, check.Level, wantOK)
+		}
+		if !wantOK && check.Message != i18n.Msg.InvalidRuntimeConfiguration {
+			t.Fatalf("invalid mode %q message %q", mode, check.Message)
+		}
+	}
+}
+
 func TestCheckDoctorOMPUsesZeroValueEnvironmentPolicy(t *testing.T) {
 	capture := filepath.Join(t.TempDir(), "child-environment")
 	t.Setenv("OMP_TELEGRAM_BOT_TOKEN", "fixture-only-not-a-credential")

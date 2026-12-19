@@ -365,7 +365,7 @@ func load(path, baseDir string) (Config, error) {
 	}
 	c.ProgressRecentTools = int(recentTools)
 	switch progressMode {
-	case "off", "summary", "verbose":
+	case "off", "typing-only", "summary", "verbose":
 		c.ProgressMode = progressMode
 	default:
 		c.ProgressMode = "summary"
@@ -490,6 +490,12 @@ func fingerprintOMPArgs(sources []string, presets [][]string) string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ProgressMessagesDisabled reports whether progress Send/Edit messages are
+// suppressed: "off" hides typing too, "typing-only" keeps only typing.
+func (c Config) ProgressMessagesDisabled() bool {
+	return c.ProgressMode == "off" || c.ProgressMode == "typing-only"
 }
 
 func (c Config) Authorized(user, chat int64) bool {

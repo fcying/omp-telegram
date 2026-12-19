@@ -106,7 +106,7 @@ func TestProgressMode(t *testing.T) {
 	if err != nil || c.ProgressMode != "summary" {
 		t.Fatalf("default progress mode = %q, err = %v", c.ProgressMode, err)
 	}
-	for _, mode := range []string{"off", "summary", "verbose"} {
+	for _, mode := range []string{"off", "typing-only", "summary", "verbose"} {
 		c, err = loadSource(t, path, setTOMLField(source, "telegram", "progress_mode", strconv.Quote(mode)))
 		if err != nil || c.ProgressMode != mode {
 			t.Fatalf("progress mode %q = %q, err = %v", mode, c.ProgressMode, err)
@@ -123,6 +123,22 @@ func TestProgressMode(t *testing.T) {
 	}
 }
 
+func TestProgressMessagesDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{mode: "off", want: true},
+		{mode: "typing-only", want: true},
+		{mode: "summary", want: false},
+		{mode: "verbose", want: false},
+	} {
+		if got := (Config{ProgressMode: tc.mode}).ProgressMessagesDisabled(); got != tc.want {
+			t.Fatalf("ProgressMessagesDisabled(%q) = %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}
+
 func TestProgressModeEnvironmentReference(t *testing.T) {
 	path, source := configFixture(t)
 	source = setTOMLField(source, "telegram", "progress_mode", `"$OMP_TELEGRAM_PROGRESS_MODE"`)
@@ -133,6 +149,7 @@ func TestProgressModeEnvironmentReference(t *testing.T) {
 	}{
 		{name: "verbose", environment: "verbose", want: "verbose"},
 		{name: "off", environment: "off", want: "off"},
+		{name: "typing-only", environment: "typing-only", want: "typing-only"},
 		{name: "empty", environment: "", want: "summary"},
 		{name: "invalid", environment: "invalid", want: "summary"},
 	} {
