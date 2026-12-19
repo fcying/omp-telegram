@@ -42,10 +42,15 @@ func (e *CommandRejection) Error() string {
 	return "omp: RPC command rejected"
 }
 
-// IsBusyRejection reports a prompt omp refused because the session was already processing another turn.
+// IsBusyRejection reports a prompt omp refused before admission because the
+// session was already processing another turn. Only the prompt command can
+// authorize an automatic requeue; other commands keep their failure semantics.
 func IsBusyRejection(err error) bool {
 	var rejection *CommandRejection
-	if !errors.As(err, &rejection) {
+	if !errors.As(err, &rejection) || rejection == nil {
+		return false
+	}
+	if rejection.Command != "prompt" {
 		return false
 	}
 	if rejection.Code == "session_busy" {
@@ -702,6 +707,12 @@ func (c *Client) CallWithID(ctx context.Context, id, typeName string, fields map
 // acting on the acknowledgment, even when the forwarder is behind the reader.
 func (c *Client) CallWithEventBoundary(ctx context.Context, typeName string, fields map[string]any) (json.RawMessage, uint64, error) {
 	return c.CallWithEventCutoff(ctx, typeName, fields, nil)
+}
+
+// CallWithIDAndEventBoundary is CallWithEventBoundary with a pre-reserved correlation ID.
+func (c *Client) CallWithIDAndEventBoundary(ctx context.Context, id, typeName string, fields map[string]any) (json.RawMessage, uint64, error) {
+	got := c.call(ctx, id, typeName, fields, nil)
+	return got.data, got.events, got.err
 }
 
 // CallWithEventCutoff is like CallWithEventBoundary, but also publishes the

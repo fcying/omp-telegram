@@ -829,12 +829,12 @@ func TestBusyArgsSwitchKeepsSelectionAndActiveClient(t *testing.T) {
 	oldClient, before := w.client, w.binding
 	command("active task")
 	w.dispatch()
-	if !w.taskActive() {
+	if !w.taskActive() && w.pendingSubmission == nil {
 		t.Fatal("fixture did not keep the original client busy")
 	}
 	command("/args 2")
 	requireArgsSelection(t, w.b, 1)
-	if w.client != oldClient || !w.taskActive() || !sameBindingIdentity(w.binding, before) || strings.Join(w.launchArgs, "\x00") != strings.Join([]string{"--config", one}, "\x00") {
+	if w.client != oldClient || (!w.taskActive() && w.pendingSubmission == nil) || !sameBindingIdentity(w.binding, before) || strings.Join(w.launchArgs, "\x00") != strings.Join([]string{"--config", one}, "\x00") {
 		t.Fatal("rejected preset switch interrupted or mutated the active session")
 	}
 	peer := newArgsTestPeer(t, w, 12)

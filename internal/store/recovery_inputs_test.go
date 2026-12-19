@@ -1,13 +1,13 @@
 package store
 
-import (
-	"testing"
-)
+import "testing"
 
-func TestOpenReportsSubmittedInputs(t *testing.T) {
+func TestOpenMarksSubmittedConversationsInterrupted(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)
 	requireStoreOK(t, err)
+	binding := Binding{Bot: 1, Chat: -10, Thread: 11, Workspace: "/w", Session: "/w/s.jsonl", SessionID: "id", Generation: 1, Running: true}
+	requireStoreOK(t, s.Save(binding))
 	raw := []byte(`{"update_id":10,"message":{"message_id":1,"message_thread_id":11,"chat":{"id":-10},"text":"in flight"}}`)
 	requireStoreOK(t, s.Accept(10, raw))
 	requireStoreOK(t, s.Submit(10, 0))
@@ -16,22 +16,69 @@ func TestOpenReportsSubmittedInputs(t *testing.T) {
 
 	reopened, err := Open(dir)
 	requireStoreOK(t, err)
-	inputs := reopened.RecoveredInputs()
-	if len(inputs) != 1 || inputs[0].ID != 10 || inputs[0].Chat != -10 || inputs[0].Thread != 11 {
-		t.Fatalf("recovered inputs = %+v", inputs)
+	got, err := reopened.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	if !got.Interrupted {
+		t.Fatal("submitted conversation was not marked interrupted")
 	}
 	var state string
 	requireStoreOK(t, reopened.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
 	if state != "uncertain" {
 		t.Fatalf("interrupted submission state = %q", state)
 	}
+	notice := "gateway restarted"
+	requireStoreOK(t, reopened.EnqueueInterruptedNotice(got, -10, 11, []string{notice}))
+	var notices int
+	requireStoreOK(t, reopened.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=-10 AND thread=11 AND text=?", notice).Scan(&notices))
+	if notices != 1 {
+		t.Fatalf("interrupted notices = %d", notices)
+	}
+	got, err = reopened.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	if got.Interrupted {
+		t.Fatal("interrupted marker survived notice enqueue")
+	}
+	if err := reopened.EnqueueInterruptedNotice(got, -10, 11, []string{notice}); err == nil {
+		t.Fatal("duplicate interrupted notice enqueued")
+	}
 	requireStoreOK(t, reopened.Close())
 
 	third, err := Open(dir)
 	requireStoreOK(t, err)
 	defer third.Close()
-	if inputs := third.RecoveredInputs(); len(inputs) != 0 {
-		t.Fatalf("recovered submission reported again: %+v", inputs)
+	got, err = third.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	if got.Interrupted {
+		t.Fatal("recovery marked the conversation again")
+	}
+	requireStoreOK(t, third.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=-10 AND thread=11 AND text=?", notice).Scan(&notices))
+	if notices != 1 {
+		t.Fatalf("interrupted notice duplicated on restart: %d", notices)
+	}
+}
+
+func TestOpenMarksCallbackConversationInterrupted(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Save(Binding{Bot: 1, Chat: -20, Thread: 22, Workspace: "/w", Session: "/w/s.jsonl", SessionID: "id", Generation: 1, Running: true}))
+	raw := []byte(`{"update_id":20,"callback_query":{"id":"cb","message":{"message_id":3,"message_thread_id":22,"chat":{"id":-20}}}}`)
+	requireStoreOK(t, s.Accept(20, raw))
+	requireStoreOK(t, s.Submit(20, 0))
+	requireStoreOK(t, s.Close())
+
+	reopened, err := Open(dir)
+	requireStoreOK(t, err)
+	defer reopened.Close()
+	got, err := reopened.Binding(1, -20, 22)
+	requireStoreOK(t, err)
+	if !got.Interrupted {
+		t.Fatal("callback-triggered conversation was not marked interrupted")
+	}
+	var state string
+	requireStoreOK(t, reopened.DB.QueryRow("SELECT state FROM inbox WHERE id=20").Scan(&state))
+	if state != "uncertain" {
+		t.Fatalf("callback submission state = %q", state)
 	}
 }
 

@@ -102,6 +102,7 @@ func assistantReplyHasBody(parts []string, truncated bool) bool {
 
 func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalOnly bool) bool {
 	if !w.taskActive() {
+		w.recordExternalAssistantMessage(m)
 		return true
 	}
 	if !w.flushStagedAssistant() {
@@ -305,22 +306,57 @@ func (w *worker) reconcileAssistantMessages(e rpcEvent) bool {
 	return true
 }
 
+// recordExternalAssistantMessage retains a completed answer from a turn the
+// bridge did not submit, because agent_end may omit messages already sent
+// through message_end.
+func (w *worker) recordExternalAssistantMessage(m message) {
+	if m.Role != "assistant" || assistantTerminalState(m) != terminalDone {
+		return
+	}
+	text := assistantText(m)
+	if strings.TrimSpace(text) == "" {
+		text = w.stream.String()
+	}
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	w.externalAssistant = text
+}
+
 // deliverExternalAssistant forwards the final report of a turn the bridge did
 // not submit, such as an extension's automatic continue after a provider error.
-// Only a completed answer is delivered; partial or failed turns stay private.
+// Only a completed answer is delivered once; partial or failed turns stay private.
 func (w *worker) deliverExternalAssistant(e rpcEvent) {
-	m, ok := lastAssistant(e.Messages)
-	if !ok || assistantTerminalState(m) != terminalDone {
+	if w.externalDelivered {
 		return
 	}
-	text := strings.TrimSpace(assistantText(m))
-	if text == "" {
-		text = strings.TrimSpace(w.stream.String())
+	text := ""
+	if m, ok := lastAssistant(e.Messages); ok && assistantTerminalState(m) == terminalDone {
+		text = assistantText(m)
 	}
-	if text == "" {
+	if strings.TrimSpace(text) == "" {
+		text = w.externalAssistant
+	}
+	if strings.TrimSpace(text) == "" {
+		text = w.stream.String()
+	}
+	if strings.TrimSpace(text) == "" {
 		return
 	}
-	w.say(text)
+	w.deliverExternalText(text)
+}
+
+// deliverExternalText uses the same budget, chunking and durable outbox path as
+// normal assistant replies, without attaching the output to an inbox task.
+func (w *worker) deliverExternalText(text string) {
+	if w.externalDelivered || strings.TrimSpace(text) == "" {
+		return
+	}
+	w.externalDelivered = true
+	parts, _ := w.boundedAssistantReplies(text)
+	for _, part := range parts {
+		w.say(part)
+	}
 }
 
 func assistantOutputText(output store.Output) string {

@@ -356,7 +356,7 @@ func TestHeaderEditabilityMigrationRollsBackOnFailure(t *testing.T) {
 ALTER TABLE outbox DROP COLUMN header_editable;
 PRAGMA user_version=22;`)
 	requireStoreOK(t, err)
-	if err := initialize(s.DB, nil); err == nil {
+	if err := initialize(s.DB); err == nil {
 		t.Fatal("v22 migration accepted missing legacy index")
 	}
 	var version, columns int
@@ -370,7 +370,7 @@ PRAGMA user_version=22;`)
 	}
 	_, err = s.DB.Exec(`CREATE INDEX idx_outbox_assistant_header ON outbox(id) WHERE state='done' AND header_pending=1 AND message_id>0 AND header<>''`)
 	requireStoreOK(t, err)
-	requireStoreOK(t, initialize(s.DB, nil))
+	requireStoreOK(t, initialize(s.DB))
 	var editable bool
 	requireStoreOK(t, s.DB.QueryRow("SELECT header_editable FROM outbox WHERE id=?", id).Scan(&editable))
 	if !editable {

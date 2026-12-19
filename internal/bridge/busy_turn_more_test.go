@@ -1,0 +1,128 @@
+package bridge
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"omp-telegram/internal/store"
+)
+
+func TestBusyProbeRecoversWithoutTerminalEvent(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	requireStoreOK(t, db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, db.Submit(10, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
+	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue"}}
+	w.ingestEvent([]byte(`{"type":"agent_start"}`))
+	w.operationReturned(operationResult{kind: "prompt", events: w.rpcEventsConsumed + 1, err: busyRejection()})
+	if !w.externalTurn || w.busyRetryID != 10 {
+		t.Fatalf("busy deferral: external=%t gate=%d", w.externalTurn, w.busyRetryID)
+	}
+	w.busyProbeActive = true
+	w.operationReturned(operationResult{kind: "busy_state", data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)})
+	if w.externalTurn || w.busyRetryID != 0 || w.busyProbeActive {
+		t.Fatalf("idle probe did not release the gate: external=%t gate=%d active=%t", w.externalTurn, w.busyRetryID, w.busyProbeActive)
+	}
+	if !w.canDispatch() {
+		t.Fatal("queue stayed blocked after confirmed idle")
+	}
+}
+
+func TestBusyRetriesAreBounded(t *testing.T) {
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	requireStoreOK(t, db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, db.Submit(10, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
+	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue", busyRetries: maxBusySubmissionAttempts}}
+	w.operationReturned(operationResult{kind: "prompt", err: busyRejection()})
+	var state string
+	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
+	if state != "failed" {
+		t.Fatalf("exhausted busy prompt state = %q, want failed", state)
+	}
+	if len(w.queue) != 0 || w.busyRetryID != 0 {
+		t.Fatalf("queue=%+v gate=%d", w.queue, w.busyRetryID)
+	}
+	var notices int
+	requireStoreOK(t, db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE text LIKE '%session stayed busy%'").Scan(&notices))
+	if notices != 1 {
+		t.Fatalf("busy exhaustion notices = %d", notices)
+	}
+}
+
+func TestExternalTurnDeliversMessageEndWhenAgentEndOmitsMessages(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 4
+	command("/new " + t.TempDir())
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.event([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"final from message_end"}]}}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	var count int
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=? AND thread=? AND text=?", w.key.chat, w.key.thread, "final from message_end").Scan(&count))
+	if count != 1 {
+		t.Fatalf("message_end report delivered %d times", count)
+	}
+}
+
+func TestExternalTurnDeliversRepeatedMessageOnce(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 4
+	command("/new " + t.TempDir())
+	body := `{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"once"}]}}`
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.event([]byte(body))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"once"}]}]}`))
+	var count int
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=? AND thread=? AND text=?", w.key.chat, w.key.thread, "once").Scan(&count))
+	if count != 1 {
+		t.Fatalf("repeated report delivered %d times", count)
+	}
+}
+
+func TestExternalTurnDefersQueuedPromptUntilAgentEnd(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 4
+	command("/new " + t.TempDir())
+	w.event([]byte(`{"type":"agent_start"}`))
+	if !w.externalTurn {
+		t.Fatal("unsolicited agent_start did not mark the external turn")
+	}
+	command("deferred behind external turn")
+	if w.client == nil {
+		t.Fatal("prompt preparation did not start the runtime")
+	}
+	if len(w.queue) != 1 || w.active != 0 {
+		t.Fatalf("prompt raced an external turn: queue=%d active=%d", len(w.queue), w.active)
+	}
+	w.event([]byte(`{"type":"agent_end","isTerminal":false,"messages":[]}`))
+	if !w.externalTurn {
+		t.Fatal("yielded external turn released the runtime gate early")
+	}
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	if w.externalTurn {
+		t.Fatal("terminal external agent_end kept the runtime gate")
+	}
+	w.dispatch()
+	if len(w.queue) != 0 || w.pendingSubmission == nil {
+		t.Fatalf("prompt not dispatched after external turn ended: queue=%d pending=%v", len(w.queue), w.pendingSubmission)
+	}
+	if w.active != 2 {
+		t.Fatalf("dispatched queue head was not active: active=%d", w.active)
+	}
+	if !strings.Contains(w.pendingSubmission.q.text, "deferred behind external turn") {
+		t.Fatalf("dispatched prompt = %+v", w.pendingSubmission)
+	}
+}

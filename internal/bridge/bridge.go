@@ -56,7 +56,6 @@ type Bridge struct {
 	sessionClaims        map[string]sessionClaim
 	exportClaims         map[*worker]string
 	deleteClaims         map[*worker]string
-	recoveredInputs      map[target]bool
 	bindingsEpoch        atomic.Uint64
 	incomingMu           sync.Mutex
 	incomingInUse        map[string]struct{}
@@ -119,6 +118,7 @@ func updateSender(u telegram.Update) (*telegram.Message, int64) {
 type queued struct {
 	id              int64
 	user            int64
+	busyRetries     int
 	replyTo         int64
 	text            string
 	displayText     string
@@ -139,6 +139,21 @@ type queued struct {
 	cancel          context.CancelFunc
 	directory       string
 }
+
+// pendingSubmission tracks a prompt whose acknowledgment has not arrived yet.
+// Events read in that window are held so pre-admission activity cannot be
+// attributed to the prompt being submitted.
+type pendingSubmission struct {
+	q    queued
+	held [][]byte
+}
+
+const (
+	maxBusySubmissionAttempts = 4
+	maxBusyProbeErrors        = 5
+	busyProbeBackoffBase      = 500 * time.Millisecond
+	busyProbeBackoffMax       = 8 * time.Second
+)
 
 type albumKey struct {
 	group string
@@ -293,7 +308,15 @@ type worker struct {
 	assistantDelivery
 	taskState
 	externalTurn                bool
-	pendingSubmission           *queued
+	externalTurnQueueID         int64
+	externalAssistant           string
+	externalDelivered           bool
+	pendingSubmission           *pendingSubmission
+	busyRetryID                 int64
+	busyRetryAt                 time.Time
+	busyProbeActive             bool
+	busyProbeErrors             int
+	busyProbeCount              int
 	turn                        uint64
 	steers                      map[string]steerRequest
 	deferredSteers              []deferredSteer
@@ -1396,6 +1419,9 @@ func (w *worker) beginTask(q queued) {
 }
 
 func (w *worker) clearTask() {
+	if w.pendingSubmission != nil && w.pendingSubmission.q.id == w.active {
+		w.pendingSubmission = nil
+	}
 	if w.steerFence.goal != nil {
 		w.clearSteerFence()
 	}
@@ -1440,7 +1466,9 @@ func (w *worker) completeSessionOperation() {
 	w.compacting = false
 }
 
-func (w *worker) taskOrSessionBusy() bool { return w.busy || w.sessionOperationActive() }
+func (w *worker) taskOrSessionBusy() bool {
+	return w.busy || w.pendingSubmission != nil || w.sessionOperationActive()
+}
 
 func (w *worker) clearFailedHostOperation() {
 	w.busy = false
@@ -1448,17 +1476,23 @@ func (w *worker) clearFailedHostOperation() {
 	w.endSessionOperation()
 }
 
+func (w *worker) externalTurnBlocksQueue() bool {
+	return w.externalTurn && (len(w.queue) == 0 || w.queue[0].id != w.externalTurnQueueID)
+}
+
 func (w *worker) sessionControlBusy() bool {
-	return w.migrationLocked() || w.taskOrSessionBusy() || w.controlInProgress() || w.compacting || w.finishing || w.exportingSession != ""
+	return w.migrationLocked() || w.taskOrSessionBusy() || w.externalTurnBlocksQueue() || w.busyRetryID != 0 ||
+		w.controlInProgress() || w.compacting || w.finishing || w.exportingSession != ""
 }
 
 func (w *worker) canDispatch() bool {
-	return !w.resumeFailed && !w.steerFence.active && !w.externalTurn && !w.sessionControlBusy() && w.ask == nil && w.askSending == 0 && len(w.queue) != 0
+	return !w.resumeFailed && !w.steerFence.active && !w.externalTurnBlocksQueue() && w.busyRetryID == 0 && w.pendingSubmission == nil &&
+		!w.sessionControlBusy() && w.ask == nil && w.askSending == 0 && len(w.queue) != 0
 }
 
 func (w *worker) canReleaseRuntime() bool {
 	return !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
-		!w.taskActive() && !w.taskOrSessionBusy() && !w.externalTurn && !w.controlInProgress() &&
+		!w.taskActive() && !w.taskOrSessionBusy() && !w.externalTurn && w.busyRetryID == 0 && w.pendingSubmission == nil && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy && w.autoSessionName == nil &&
 		len(w.queue) == 0 && len(w.hostRequests) == 0 && w.providerUsage.pending == nil &&
 		w.resumeCancel == nil && w.exportCancel == nil && w.deleteCancel == nil && w.startIntent == nil &&
@@ -1470,7 +1504,8 @@ func (w *worker) lifecycleIdle() bool {
 		!w.restoring && !w.runtimeResuming && !w.taskActive() &&
 		!w.taskOrSessionBusy() && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy &&
-		!w.awaitingContinuation && !w.externalTurn && w.exportingSession == "" && w.ask == nil && w.askSending == 0 && len(w.deferredSteers) == 0
+		!w.awaitingContinuation && !w.externalTurn && w.busyRetryID == 0 && w.pendingSubmission == nil &&
+		w.exportingSession == "" && w.ask == nil && w.askSending == 0 && len(w.deferredSteers) == 0
 }
 
 func (w *worker) canEvict() bool {
@@ -1565,6 +1600,13 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 func (w *worker) runtimeStopped() {
 	w.rpcEventsConsumed = 0
 	w.rpcLastAgentStart = 0
+	w.externalAssistant = ""
+	w.externalDelivered = false
+	w.busyRetryID = 0
+	w.busyRetryAt = time.Time{}
+	w.busyProbeActive = false
+	w.busyProbeErrors = 0
+	w.busyProbeCount = 0
 	w.externalTurn = false
 	w.pendingSubmission = nil
 	w.cancelGoalCommand()
@@ -1616,6 +1658,12 @@ func (w *worker) releaseRuntimeWithReason(releaseSlot bool, reason string) {
 	w.cancelResearchControl()
 	w.stopTyping()
 	w.resetIdleProbe()
+	w.pendingSubmission = nil
+	w.busyRetryID = 0
+	w.busyRetryAt = time.Time{}
+	w.busyProbeActive = false
+	w.busyProbeErrors = 0
+	w.busyProbeCount = 0
 	w.clearAwaitingContinuation()
 	// Drop old-client calls, but keep the active lane fenced until its result returns.
 	for _, request := range w.rpcOperations {
@@ -1796,6 +1844,7 @@ func (w *worker) run() {
 		w.flushPreview()
 		w.expire(now)
 		w.probeStuckTask(now)
+		w.maybeProbeBusyRetry(now)
 		w.steeredTick(now)
 		w.researchControlTick(now)
 		w.refreshProviderUsage(now)
@@ -1910,7 +1959,7 @@ func (w *worker) run() {
 				if !ok {
 					w.failed()
 				} else {
-					w.event(raw)
+					w.ingestEvent(raw)
 				}
 				w.dispatch()
 				continue
@@ -1931,7 +1980,7 @@ func (w *worker) run() {
 				w.failed()
 				continue
 			}
-			w.event(raw)
+			w.ingestEvent(raw)
 		case <-done:
 			w.failed()
 		case result := <-w.previewResult:
@@ -1980,6 +2029,10 @@ func (w *worker) run() {
 }
 
 func (w *worker) operationFinished(result operationResult) {
+	if result.kind == "busy_state" {
+		w.busyProbeFinished(result)
+		return
+	}
 	if result.kind == "auto_session_name" {
 		w.autoSessionNameFinished(result)
 		return
@@ -2024,7 +2077,8 @@ func (w *worker) operationFinished(result operationResult) {
 		w.goalCommandFinished(result)
 		return
 	}
-	if result.generation != w.binding.Generation || result.active != 0 && result.active != w.active || result.turn != 0 && result.turn != w.turn {
+	pendingActive := w.pendingSubmission != nil && result.active == w.pendingSubmission.q.id
+	if result.generation != w.binding.Generation || result.active != 0 && result.active != w.active && !pendingActive || result.turn != 0 && result.turn != w.turn {
 		return
 	}
 	if result.clientID != 0 && (w.client == nil || w.client.ID() != result.clientID) {
@@ -2050,6 +2104,7 @@ func (w *worker) operationFinished(result operationResult) {
 		return
 	}
 	if (result.kind == "prompt" || result.kind == "native_prompt") && w.research.root && result.err == nil {
+		w.acceptPendingSubmission(result)
 		w.research.accepted = true
 		if c := w.research.control; c != nil && c.intent == "local" {
 			c.accepted = true
@@ -2064,44 +2119,10 @@ func (w *worker) operationFinished(result operationResult) {
 		}
 	}
 	if result.kind == "prompt" || result.kind == "native_prompt" {
-		if w.steerFence.active && result.err != nil {
-			w.pendingSubmission = nil
-			w.retireTaskRuntime(w.tr(i18n.Msg.Task.SubmissionUncertain))
-			return
-		}
-		if errors.Is(result.err, omp.ErrRequestTooLarge) {
-			w.pendingSubmission = nil
-			w.finishCancelled(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
-			return
-		}
-		if result.err != nil {
-			if w.pendingSubmission != nil && omp.IsBusyRejection(result.err) && w.deferBusySubmission() {
-				return
-			}
-			w.pendingSubmission = nil
-			notice := w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically)
-			w.clearQueue()
-			w.retireTaskRuntime(notice)
-			return
-		}
-		w.pendingSubmission = nil
-		w.touchBinding()
-		var response struct {
-			AgentInvoked *bool `json:"agentInvoked"`
-		}
-		if json.Unmarshal(result.data, &response) == nil && response.AgentInvoked != nil && !*response.AgentInvoked {
-			if result.kind == "native_prompt" {
-				w.finishLocalCommandSubmission()
-				return
-			}
-			if w.steerFence.active {
-				w.deferSteeredTerminal(rpcEvent{})
-			} else {
-				w.finishTerminal(rpcEvent{})
-			}
-		}
-		if response.AgentInvoked != nil && *response.AgentInvoked {
-			w.activeInputKind = queuedPrompt
+		if w.pendingSubmission != nil {
+			w.finishPromptSubmission(result)
+		} else {
+			w.finishLegacyPromptSubmission(result)
 		}
 		return
 	}
@@ -2303,6 +2324,13 @@ func (w *worker) teardownWorker(releaseSlot bool) {
 	w.clearAlbums()
 	w.pendingSubmission = nil
 	w.externalTurn = false
+	w.externalAssistant = ""
+	w.externalDelivered = false
+	w.busyRetryID = 0
+	w.busyRetryAt = time.Time{}
+	w.busyProbeActive = false
+	w.busyProbeErrors = 0
+	w.busyProbeCount = 0
 	w.cancelHostRequests()
 	w.progress = progressState{}
 	w.progressSuppressed = false
@@ -2663,7 +2691,7 @@ func (w *worker) startOrderedOperation(kind string, client *omp.Client, call fun
 }
 
 func (w *worker) enqueueRPCOperation(kind string, client *omp.Client, request rpcOperation, active int64, message string, metadata ...any) {
-	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state"
+	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state" || kind == "busy_state"
 	var operationMeta any
 	if len(metadata) != 0 {
 		operationMeta = metadata[0]
@@ -3831,8 +3859,8 @@ func (w *worker) dispatch() {
 		w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
 		return
 	}
-	w.pendingSubmission = &q
 	w.beginRootSubmission(q)
+	w.pendingSubmission = &pendingSubmission{q: q}
 	fields := map[string]any{"message": q.text}
 	if len(q.images) > 0 {
 		fields["images"] = q.images
@@ -3843,29 +3871,288 @@ func (w *worker) dispatch() {
 	if q.kind == queuedNativeCommand {
 		kind = "native_prompt"
 	}
-	w.startOperation(kind, client, func(ctx context.Context) (json.RawMessage, error) {
-		return client.CallWithID(ctx, requestID, "prompt", fields)
+	w.startOrderedOperation(kind, client, func(ctx context.Context) (json.RawMessage, uint64, error) {
+		return client.CallWithIDAndEventBoundary(ctx, requestID, "prompt", fields)
 	}, q.id, "")
 }
 
-// deferBusySubmission keeps a prompt that omp refused as busy queued behind the
-// running turn instead of settling it as an uncertain failure.
-func (w *worker) deferBusySubmission() bool {
-	q := *w.pendingSubmission
+// finishLegacyPromptSubmission handles prompt results for operations that were
+// started outside the queued submission path.
+func (w *worker) finishLegacyPromptSubmission(result operationResult) {
+	if w.steerFence.active && result.err != nil {
+		w.retireTaskRuntime(w.tr(i18n.Msg.Task.SubmissionUncertain))
+		return
+	}
+	if errors.Is(result.err, omp.ErrRequestTooLarge) {
+		w.finishCancelled(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
+		return
+	}
+	if result.err != nil {
+		notice := w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically)
+		w.clearQueue()
+		w.retireTaskRuntime(notice)
+		return
+	}
+	w.touchBinding()
+	var response struct {
+		AgentInvoked *bool `json:"agentInvoked"`
+	}
+	if json.Unmarshal(result.data, &response) == nil && response.AgentInvoked != nil && !*response.AgentInvoked {
+		if result.kind == "native_prompt" {
+			w.finishLocalCommandSubmission()
+			return
+		}
+		if w.steerFence.active {
+			w.deferSteeredTerminal(rpcEvent{})
+		} else {
+			w.finishTerminal(rpcEvent{})
+		}
+	}
+	if response.AgentInvoked != nil && *response.AgentInvoked {
+		w.activeInputKind = queuedPrompt
+	}
+}
+
+// finishPromptSubmission resolves a prompt acknowledgment. Events that
+// preceded the acknowledgment are replayed as external activity; only the
+// post-acknowledgment events belong to the accepted task.
+func (w *worker) finishPromptSubmission(result operationResult) {
+	p := w.pendingSubmission
+	if p == nil {
+		return
+	}
+	q := p.q
+	held := p.held
+	pre := 0
+	if result.events > w.rpcEventsConsumed {
+		pre = int(result.events - w.rpcEventsConsumed)
+		if pre > len(held) {
+			pre = len(held)
+		}
+	}
+	if w.steerFence.active && result.err != nil {
+		w.pendingSubmission = nil
+		w.retireTaskRuntime(w.tr(i18n.Msg.Task.SubmissionUncertain))
+		return
+	}
+	if errors.Is(result.err, omp.ErrRequestTooLarge) {
+		w.pendingSubmission = nil
+		w.finishCancelled(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
+		return
+	}
+	if result.err != nil {
+		w.pendingSubmission = nil
+		if omp.IsBusyRejection(result.err) {
+			w.abortTaskSubmission()
+			for _, raw := range held {
+				w.event(raw)
+			}
+			w.deferBusySubmission(q)
+			return
+		}
+		notice := w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically)
+		w.clearQueue()
+		w.retireTaskRuntime(notice)
+		return
+	}
 	w.pendingSubmission = nil
+	if pre > 0 {
+		w.abortTaskSubmission()
+		for _, raw := range held[:pre] {
+			w.event(raw)
+		}
+		w.beginRootSubmission(q)
+	}
+	for _, raw := range held[pre:] {
+		w.event(raw)
+	}
+	w.touchBinding()
+	var response struct {
+		AgentInvoked *bool `json:"agentInvoked"`
+	}
+	if json.Unmarshal(result.data, &response) == nil && response.AgentInvoked != nil && !*response.AgentInvoked {
+		if result.kind == "native_prompt" {
+			w.finishLocalCommandSubmission()
+			return
+		}
+		if w.steerFence.active {
+			w.deferSteeredTerminal(rpcEvent{})
+		} else {
+			w.finishTerminal(rpcEvent{})
+		}
+	}
+	if response.AgentInvoked != nil && *response.AgentInvoked {
+		w.activeInputKind = queuedPrompt
+	}
+}
+
+// abortTaskSubmission drops the optimistic task state created when the prompt
+// was sent, without settling its inbox row, media, or runtime.
+func (w *worker) abortTaskSubmission() {
+	w.activeAttachmentDir = ""
+	w.clearTask()
+	w.resetAssistantResult()
+	w.rotatePreview(0)
+	w.progress = progressState{}
+	w.lastPreview = ""
+	w.previewID = 0
+	w.previewStopToken = ""
+	w.stopTyping()
+	w.resetIdleProbe()
+	w.clearAwaitingContinuation()
+}
+
+// acceptPendingSubmission activates the task for an accepted prompt. Events
+// observed before the acknowledgment are replayed as external activity; later
+// events belong to the task.
+func (w *worker) acceptPendingSubmission(result operationResult) *pendingSubmission {
+	p := w.pendingSubmission
+	if p == nil {
+		return nil
+	}
+	w.pendingSubmission = nil
+	held := p.held
+	pre := 0
+	if result.events > w.rpcEventsConsumed {
+		pre = int(result.events - w.rpcEventsConsumed)
+		if pre > len(held) {
+			pre = len(held)
+		}
+	}
+	if pre > 0 {
+		w.abortTaskSubmission()
+		for _, raw := range held[:pre] {
+			w.event(raw)
+		}
+		w.beginRootSubmission(p.q)
+	}
+	for _, raw := range held[pre:] {
+		w.event(raw)
+	}
+	w.touchBinding()
+	return p
+}
+
+// deferBusySubmission keeps a prompt that omp refused before admission queued
+// behind the running turn. Attachments and task ownership stay untouched
+// because the task was never started. Resubmission waits for an idle probe.
+func (w *worker) deferBusySubmission(q queued) bool {
 	if err := w.b.db.ReopenSubmission(q.id); err != nil {
 		w.b.storeLog.Error("inbox state rollback failed", "event", "inbox_state_write_failed", "reason", "runtime_busy", "inbox_id", q.id)
 		return false
 	}
-	w.clearTask()
+	q.busyRetries++
+	if q.busyRetries > maxBusySubmissionAttempts {
+		w.failBusySubmission(q)
+		return true
+	}
 	w.queue = append([]queued{q}, w.queue...)
-	w.externalTurn = true
+	w.externalTurnQueueID = 0
+	w.busyRetryID = q.id
+	w.busyRetryAt = time.Now().Add(busyProbeDelay(q.busyRetries))
+	w.busyProbeErrors = 0
+	w.busyProbeCount = 0
 	w.progress = progressState{}
-	w.resetAssistantResult()
 	w.rotatePreview(0)
 	w.stopTyping()
 	w.log.Info("prompt deferred behind a running turn", "event", "prompt_deferred", "reason", "runtime_busy", "inbox_id", q.id)
 	return true
+}
+
+func (w *worker) removeQueued(id int64) {
+	for i, item := range w.queue {
+		if item.id == id {
+			w.queue = append(w.queue[:i], w.queue[i+1:]...)
+			return
+		}
+	}
+}
+
+func (w *worker) failBusySubmission(q queued) {
+	w.busyRetryID = 0
+	w.busyRetryAt = time.Time{}
+	w.busyProbeErrors = 0
+	w.busyProbeCount = 0
+	w.removeQueued(q.id)
+	w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
+	if w.mark(q.id, "failed") {
+		w.logQueuedTaskComplete(q.id, "failed")
+		w.say(w.tr(i18n.Msg.PromptNotSubmittedSessionStayedBusy))
+	}
+}
+
+func busyProbeDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt > 4 {
+		attempt = 4
+	}
+	delay := busyProbeBackoffBase << (attempt - 1)
+	if delay > busyProbeBackoffMax {
+		delay = busyProbeBackoffMax
+	}
+	return delay
+}
+
+// maybeProbeBusyRetry confirms the runtime is idle before a deferred prompt is
+// resubmitted. It does not depend on a future terminal event arriving.
+func (w *worker) maybeProbeBusyRetry(now time.Time) {
+	if w.busyRetryID == 0 || w.busyProbeActive || w.pendingSubmission != nil || w.taskActive() || w.client == nil {
+		return
+	}
+	if now.Before(w.busyRetryAt) {
+		return
+	}
+	if len(w.queue) == 0 || w.queue[0].id != w.busyRetryID {
+		w.busyRetryID = 0
+		return
+	}
+	client := w.client
+	w.busyProbeActive = true
+	w.startOperation("busy_state", client, func(ctx context.Context) (json.RawMessage, error) {
+		probeCtx, cancel := context.WithTimeout(ctx, idleProbeTimeout)
+		defer cancel()
+		return client.Call(probeCtx, "get_state", nil)
+	}, 0, "")
+}
+
+func (w *worker) busyProbeFinished(result operationResult) {
+	w.busyProbeActive = false
+	if w.busyRetryID == 0 {
+		return
+	}
+	if result.err != nil || result.cancelled {
+		w.busyProbeErrors++
+		if w.busyProbeErrors >= maxBusyProbeErrors {
+			if len(w.queue) != 0 && w.queue[0].id == w.busyRetryID {
+				w.failBusySubmission(w.queue[0])
+			} else {
+				w.busyRetryID = 0
+			}
+			return
+		}
+		w.busyRetryAt = time.Now().Add(busyProbeDelay(w.busyProbeErrors))
+		return
+	}
+	idle, settled, pending := rpcIdleState(result.data)
+	if idle && settled && !pending {
+		if w.externalTurn && !w.externalDelivered && strings.TrimSpace(w.externalAssistant) != "" {
+			w.deliverExternalText(w.externalAssistant)
+		}
+		w.externalTurn = false
+		w.busyRetryID = 0
+		w.busyRetryAt = time.Time{}
+		w.busyProbeErrors = 0
+		w.busyProbeCount = 0
+		return
+	}
+	w.busyProbeErrors = 0
+	w.busyProbeCount++
+	w.busyRetryAt = time.Now().Add(busyProbeDelay(w.busyProbeCount))
+	if !w.externalTurn {
+		w.externalTurn = true
+	}
 }
 
 func (w *worker) beginRootSubmission(q queued) {
@@ -4480,6 +4767,19 @@ func (w *worker) drainPreviewResults() {
 		}
 	}
 }
+
+// ingestEvent holds runtime events while a prompt acknowledgment is in
+// flight, so activity that precedes the acknowledgment cannot be attributed
+// to the prompt being submitted. The result handler replays the exact
+// pre-admission prefix before deciding ownership.
+func (w *worker) ingestEvent(raw []byte) {
+	if p := w.pendingSubmission; p != nil && !w.taskActive() {
+		p.held = append(p.held, append([]byte(nil), raw...))
+		return
+	}
+	w.event(raw)
+}
+
 func (w *worker) event(raw []byte) {
 	w.rpcEventsConsumed++
 	defer w.beginConsumerPhase("rpc_event", "event").end()
@@ -4621,6 +4921,12 @@ func (w *worker) event(raw []byte) {
 				// extension's automatic continue). Keep queued prompts behind it
 				// instead of racing the session with a prompt omp rejects as busy.
 				w.externalTurn = true
+				w.externalTurnQueueID = 0
+				if len(w.queue) != 0 {
+					w.externalTurnQueueID = w.queue[0].id
+				}
+				w.externalAssistant = ""
+				w.externalDelivered = false
 				w.resetAssistantResult()
 			}
 			return
@@ -4651,6 +4957,7 @@ func (w *worker) event(raw []byte) {
 		if w.externalTurn && !w.taskActive() && !w.research.root {
 			if e.IsTerminal == nil || *e.IsTerminal {
 				w.externalTurn = false
+				w.externalTurnQueueID = 0
 				w.deliverExternalAssistant(e)
 			}
 			w.resetAssistantResult()

@@ -14,7 +14,10 @@ func TestIsBusyRejection(t *testing.T) {
 		{name: "nil"},
 		{name: "busy code", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Code: "session_busy"}}, want: true},
 		{name: "busy message", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Message: "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion."}}, want: true},
-		{name: "wrapped busy", err: fmt.Errorf("wrapped: %w", &CommandRejection{Message: "already processing"}), want: true},
+		{name: "wrapped busy", err: fmt.Errorf("wrapped: %w", &CommandRejection{Command: "prompt", Message: "already processing"}), want: true},
+		{name: "busy message other command", err: &CommandRejection{Command: "steer", Message: "already processing"}},
+		{name: "busy code other command", err: &CommandRejection{Command: "compact", Code: "session_busy"}},
+		{name: "missing command", err: &CommandRejection{Message: "already processing"}},
 		{name: "other rejection", err: &classifiedError{kind: "rejected", err: &CommandRejection{Command: "prompt", Message: "unknown command"}}},
 		{name: "unrelated error", err: fmt.Errorf("omp: RPC output ended")},
 	} {

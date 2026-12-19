@@ -60,8 +60,6 @@ var (
 
 type Store struct {
 	DB *sql.DB
-	// recoveredInputs lists inbox rows that were submitted to omp when the previous daemon stopped abruptly.
-	recoveredInputs []RecoveredInput
 }
 type Binding struct {
 	Bot, Chat, Thread             int64
@@ -87,16 +85,6 @@ type StartIntent struct {
 type Input struct {
 	ID  int64
 	Raw json.RawMessage
-}
-
-// RecoveredInput identifies a prompt that was in flight across an abrupt daemon restart.
-type RecoveredInput struct {
-	ID, Chat, Thread int64
-}
-
-// RecoveredInputs reports prompts that were submitted when the previous daemon stopped abruptly.
-func (s *Store) RecoveredInputs() []RecoveredInput {
-	return s.recoveredInputs
 }
 
 type Output struct {
@@ -247,19 +235,18 @@ func Open(dir string) (*Store, error) {
 	}
 	// Keep one connection for a simple, ordered SQLite lifecycle. Context-aware diagnostic queries may still cause a bounded stall here; a second connection would not remove SQLite file-lock contention without measurements.
 	db.SetMaxOpenConns(1)
-	var recovered []RecoveredInput
 	_, e = db.Exec(`PRAGMA busy_timeout=5000;`)
 	if e == nil {
-		e = initialize(db, &recovered)
+		e = initialize(db)
 	}
 	if e != nil {
 		db.Close()
 		return nil, e
 	}
-	return &Store{DB: db, recoveredInputs: recovered}, nil
+	return &Store{DB: db}, nil
 }
 
-func initialize(db *sql.DB, recovered *[]RecoveredInput) error {
+func initialize(db *sql.DB) error {
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
@@ -539,12 +526,8 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 		}
 	}
 	now := time.Now().Unix()
-	if recovered != nil {
-		inputs, err := submittedInputs(tx)
-		if err != nil {
-			return err
-		}
-		*recovered = inputs
+	if e = markSubmittedBindingsInterrupted(tx); e != nil {
+		return e
 	}
 	if _, e = tx.Exec(`UPDATE inbox SET state='uncertain',updated_at=? WHERE state='submitted';
  UPDATE inbox SET state='cancelled',updated_at=? WHERE state='pending' AND EXISTS(SELECT 1 FROM final_actions WHERE consumed=1 AND consumed_by=inbox.id);
@@ -559,33 +542,75 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 	return tx.Commit()
 }
 
-func submittedInputs(tx *sql.Tx) ([]RecoveredInput, error) {
-	rows, err := tx.Query("SELECT id,raw FROM inbox WHERE state='submitted' ORDER BY id")
+// markSubmittedBindingsInterrupted durably records the conversations whose
+// prompt was already submitted when the previous daemon stopped abruptly.
+// The notice then survives another exit before it reaches the outbox.
+func markSubmittedBindingsInterrupted(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT raw FROM inbox WHERE state='submitted'")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var inputs []RecoveredInput
+	type conversation struct{ chat, thread int64 }
+	var targets []conversation
+	seen := make(map[conversation]bool)
 	for rows.Next() {
-		var id int64
 		var raw []byte
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
+		if err := rows.Scan(&raw); err != nil {
+			return err
 		}
-		var update struct {
+		chat, thread, ok := updateConversation(raw)
+		if !ok {
+			continue
+		}
+		key := conversation{chat, thread}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		targets = append(targets, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if _, err := tx.Exec("UPDATE bindings SET interrupted=1 WHERE chat=? AND thread=? AND running=1", target.chat, target.thread); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// updateConversation resolves the conversation addressed by a supported
+// update. Callback-triggered tasks carry their chat and topic in
+// callback_query.message, so they are resolved the same way as messages.
+func updateConversation(raw []byte) (chat, thread int64, ok bool) {
+	var update struct {
+		Message *struct {
+			Chat struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+			MessageThreadID int64 `json:"message_thread_id"`
+		} `json:"message"`
+		CallbackQuery *struct {
 			Message *struct {
 				Chat struct {
 					ID int64 `json:"id"`
 				} `json:"chat"`
 				MessageThreadID int64 `json:"message_thread_id"`
 			} `json:"message"`
-		}
-		if json.Unmarshal(raw, &update) != nil || update.Message == nil || update.Message.Chat.ID == 0 {
-			continue
-		}
-		inputs = append(inputs, RecoveredInput{ID: id, Chat: update.Message.Chat.ID, Thread: update.Message.MessageThreadID})
+		} `json:"callback_query"`
 	}
-	return inputs, rows.Err()
+	if json.Unmarshal(raw, &update) != nil {
+		return 0, 0, false
+	}
+	if update.Message != nil && update.Message.Chat.ID != 0 {
+		return update.Message.Chat.ID, update.Message.MessageThreadID, true
+	}
+	if update.CallbackQuery != nil && update.CallbackQuery.Message != nil && update.CallbackQuery.Message.Chat.ID != 0 {
+		return update.CallbackQuery.Message.Chat.ID, update.CallbackQuery.Message.MessageThreadID, true
+	}
+	return 0, 0, false
 }
 
 // Unknown legacy chats remain durable until their own inbox/outbox context identifies them.
@@ -1897,6 +1922,35 @@ func (s *Store) PendingStarts(bot int64) ([]StartIntent, error) {
 		intents = append(intents, intent)
 	}
 	return intents, rows.Err()
+}
+
+// EnqueueInterruptedNotice atomically queues the interruption notice and
+// clears the binding's interrupted marker, so the notice survives another
+// exit and is not enqueued twice.
+func (s *Store) EnqueueInterruptedNotice(b Binding, chat, thread int64, parts []string) error {
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE bindings SET interrupted=0 WHERE bot=? AND chat=? AND thread=? AND generation=? AND interrupted=1", b.Bot, b.Chat, b.Thread, b.Generation)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrStaleBinding
+	}
+	for _, part := range parts {
+		if _, err := tx.Exec("INSERT INTO outbox(chat,thread,text,state,created_at,updated_at,next_attempt_at,attempt_count) VALUES(?,?,?,'pending',?,?,?,0)", chat, thread, part, now, now, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Enqueue(chat, thread int64, text string) error {

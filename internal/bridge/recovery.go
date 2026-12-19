@@ -100,21 +100,17 @@ func (w *worker) restoreBinding() {
 		}
 		return
 	}
-	interrupted := w.binding.Interrupted
-	recovered := w.b.recoveredInputs[w.key]
-	if !interrupted && !recovered {
+	if !w.binding.Interrupted {
 		return
 	}
-	if interrupted {
-		if err := w.b.db.SetInterrupted(w.binding, false); err != nil {
-			w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "clear_interrupted", "error_kind", "persistence")
-			w.b.fail(err)
-			w.cancel()
-			return
-		}
-		w.binding.Interrupted = false
+	parts := telegram.SplitForTelegram(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted), telegram.MaxMessageUTF16)
+	if err := w.b.db.EnqueueInterruptedNotice(w.binding, w.key.chat, w.key.thread, parts); err != nil {
+		w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "interrupted_notice", "error_kind", "persistence")
+		w.b.fail(err)
+		w.cancel()
+		return
 	}
-	w.say(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted))
+	w.binding.Interrupted = false
 }
 
 func (b *Bridge) restoreWorkers(ctx context.Context, workers map[target]*worker) error {
@@ -148,14 +144,6 @@ func (b *Bridge) restoreWorkers(ctx context.Context, workers map[target]*worker)
 	if err := b.cancelPendingPrompts("restore"); err != nil {
 		return err
 	}
-	recovered := make(map[target]bool)
-	for _, input := range b.db.RecoveredInputs() {
-		if input.Chat == 0 || !slices.Contains(b.cfg.AllowedChats, input.Chat) {
-			continue
-		}
-		recovered[target{input.Chat, input.Thread}] = true
-	}
-	b.recoveredInputs = recovered
 	restored := make([]*worker, 0, len(bindings)+len(migrations))
 	// Reserve every migration before claiming any ordinary running binding.
 	// Closed sources still need a locked actor, but must not launch native OMP.

@@ -2,12 +2,19 @@ package bridge
 
 import (
 	"context"
-	"strings"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 )
+
+const busyMessage = "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion."
+
+func busyRejection() error {
+	return &omp.CommandRejection{Command: "prompt", Message: busyMessage}
+}
 
 func TestBusyPromptRejectionKeepsPromptQueued(t *testing.T) {
 	db, err := store.Open(t.TempDir())
@@ -20,23 +27,34 @@ func TestBusyPromptRejectionKeepsPromptQueued(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
-	w.active, w.busy = 10, true
-	q := queued{id: 10, text: "Continue"}
-	w.pendingSubmission = &q
-	w.operationReturned(operationResult{kind: "prompt", err: &omp.CommandRejection{
-		Command: "prompt",
-		Message: "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
-	}})
+	dir := t.TempDir()
+	attachment := filepath.Join(dir, "photo.jpg")
+	if err := os.WriteFile(attachment, []byte("image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w.b.retainIncoming(dir)
+	q := queued{id: 10, text: "Continue", directory: dir}
+	w.pendingSubmission = &pendingSubmission{q: q}
+	w.operationReturned(operationResult{kind: "prompt", err: busyRejection()})
 	var state string
 	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
 	if state != "pending" {
 		t.Fatalf("inbox state after busy rejection = %q, want pending", state)
 	}
-	if len(w.queue) != 1 || w.queue[0].id != 10 || w.queue[0].text != "Continue" {
+	if len(w.queue) != 1 || w.queue[0].id != 10 || w.queue[0].text != "Continue" || w.queue[0].busyRetries != 1 {
 		t.Fatalf("queued prompt after busy rejection = %+v", w.queue)
 	}
-	if !w.externalTurn || w.taskActive() || w.pendingSubmission != nil {
-		t.Fatalf("busy rejection state: externalTurn=%t active=%d pending=%v", w.externalTurn, w.active, w.pendingSubmission)
+	if w.externalTurn || w.taskActive() || w.pendingSubmission != nil || w.busyRetryID != 10 {
+		t.Fatalf("busy rejection state: external=%t active=%d pending=%v gate=%d", w.externalTurn, w.active, w.pendingSubmission, w.busyRetryID)
+	}
+	if _, err := os.Stat(attachment); err != nil {
+		t.Fatalf("busy rejection removed attachment: %v", err)
+	}
+	w.b.incomingMu.Lock()
+	_, retained := w.b.incomingInUse[dir]
+	w.b.incomingMu.Unlock()
+	if !retained {
+		t.Fatal("busy rejection released attachment retention")
 	}
 }
 
@@ -66,34 +84,33 @@ func TestExternalTurnDeliversOnlyCompletedFinalReport(t *testing.T) {
 	}
 }
 
-func TestExternalTurnDefersQueuedPromptUntilAgentEnd(t *testing.T) {
+func TestBusyRejectionReplaysPreAdmissionTurnAsExternal(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	w.b.cfg.QueueCapacity = 4
 	command("/new " + t.TempDir())
-	w.event([]byte(`{"type":"agent_start"}`))
-	if !w.externalTurn {
-		t.Fatal("unsolicited agent_start did not mark the external turn")
+	requireStoreOK(t, w.b.db.Accept(910, []byte(`{"update_id":910}`)))
+	requireStoreOK(t, w.b.db.Submit(910, 0))
+	q := queued{id: 910, text: "queued prompt"}
+	w.pendingSubmission = &pendingSubmission{q: q}
+	w.ingestEvent([]byte(`{"type":"agent_start"}`))
+	w.ingestEvent([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"external done"}]}}`))
+	w.ingestEvent([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	res := operationResult{kind: "prompt", generation: w.binding.Generation, events: w.rpcEventsConsumed + 3, err: busyRejection()}
+	w.operationReturned(res)
+	if w.externalTurn || w.taskActive() || w.active != 0 || w.pendingSubmission != nil {
+		t.Fatalf("pre-admission turn leaked into task state: external=%t active=%d", w.externalTurn, w.active)
 	}
-	command("deferred behind external turn")
-	if w.client == nil {
-		t.Fatal("prompt preparation did not start the runtime")
+	if len(w.queue) != 1 || w.queue[0].id != 910 || w.busyRetryID != 910 {
+		t.Fatalf("queue=%+v gate=%d", w.queue, w.busyRetryID)
 	}
-	if len(w.queue) != 1 || w.active != 0 {
-		t.Fatalf("prompt raced an external turn: queue=%d active=%d", len(w.queue), w.active)
+	var notices int
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE chat=? AND thread=? AND text=?", w.key.chat, w.key.thread, "external done").Scan(&notices))
+	if notices != 1 {
+		t.Fatalf("pre-admission external report delivered %d times", notices)
 	}
-	w.event([]byte(`{"type":"agent_end","isTerminal":false,"messages":[]}`))
-	if !w.externalTurn {
-		t.Fatal("yielded external turn released the runtime gate early")
-	}
-	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
-	if w.externalTurn {
-		t.Fatal("terminal external agent_end kept the runtime gate")
-	}
-	w.dispatch()
-	if len(w.queue) != 0 || w.active == 0 {
-		t.Fatalf("prompt not dispatched after external turn ended: queue=%d active=%d", len(w.queue), w.active)
-	}
-	if w.pendingSubmission == nil || !strings.Contains(w.pendingSubmission.text, "deferred behind external turn") {
-		t.Fatalf("dispatched prompt = %+v", w.pendingSubmission)
+	var state string
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT state FROM inbox WHERE id=910").Scan(&state))
+	if state != "pending" {
+		t.Fatalf("inbox state = %q, want pending", state)
 	}
 }
