@@ -3214,6 +3214,26 @@ func TestProgressOffKeepsInternalTextWithoutLiveDelivery(t *testing.T) {
 	}
 }
 
+func TestProgressTypingOnlySuppressesMessagesButSendsTyping(t *testing.T) {
+	w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{ProgressMode: "typing-only"}, tg: newTestTelegram(t)}), taskState: taskState{busy: true}})
+	w.ctx = context.Background()
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"checking bridge"}}`))
+	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"read-1","toolName":"read","args":{"path":"private"}}`))
+	w.event([]byte(`{"type":"tool_execution_update","toolCallId":"read-1","partialResult":"private output"}`))
+	w.flushPreview()
+	w.typing()
+	if w.stream.String() != "checking bridge" || len(w.progress.ActiveTools) != 1 || w.progress.ActiveTools["read-1"].Args != "" || w.progress.ActiveTools["read-1"].Detail != "" {
+		t.Fatal("typing-only mode changed internal progress tracking")
+	}
+	if w.previewBusy || w.previewID != 0 || w.lastPreview != "" {
+		t.Fatal("typing-only mode started live progress delivery")
+	}
+	if w.lastTyping.IsZero() {
+		t.Fatal("typing-only mode did not send a typing action")
+	}
+	w.background.Wait()
+}
+
 func TestProgressRenderingTracksConcurrentToolsAndLifecycle(t *testing.T) {
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{ProgressMode: "summary"}}), taskState: taskState{active: 10, busy: true}})
 	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"PRIVATE"}}`))

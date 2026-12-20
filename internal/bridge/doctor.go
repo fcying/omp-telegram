@@ -189,7 +189,7 @@ func checkDoctorConfig(cfg config.Config) doctorCheck {
 		return doctorCheck{Name: i18n.Msg.Config, Level: doctorFail, Message: i18n.Msg.InvalidRuntimeConfiguration}
 	}
 	switch cfg.ProgressMode {
-	case "off", "summary", "verbose":
+	case "off", "typing-only", "summary", "verbose":
 		return doctorCheck{Name: i18n.Msg.Config, Level: doctorOK}
 	default:
 		return doctorCheck{Name: i18n.Msg.Config, Level: doctorFail, Message: i18n.Msg.InvalidRuntimeConfiguration}

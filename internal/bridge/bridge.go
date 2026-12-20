@@ -4692,6 +4692,9 @@ func (w *worker) event(raw []byte) {
 	}
 }
 func (w *worker) typing() {
+	// Only "off" suppresses typing actions; "typing-only" keeps them while
+	// hiding progress messages, so this gate intentionally does not use
+	// ProgressMessagesDisabled().
 	if w.b.cfg.ProgressMode == "off" || w.replyStatus.pending != nil {
 		return
 	}
@@ -5135,7 +5138,7 @@ func (w *worker) previewFinished(result previewResult) {
 
 func (w *worker) flushPreview() {
 	w.refreshProgressNative(time.Now())
-	if w.b.cfg.ProgressMode == "off" || w.progressSuppressed || w.replyStatus.pending != nil {
+	if w.b.cfg.ProgressMessagesDisabled() || w.progressSuppressed || w.replyStatus.pending != nil {
 		return
 	}
 	if w.previewID == 0 && time.Since(w.progress.StartedAt) < progressInitialDelay {

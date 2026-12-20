@@ -100,7 +100,7 @@ func supportedProviderUsage(provider string) bool {
 
 func (w *worker) providerUsageEnabled() bool {
 	return w.b.cfg.StatusBar.Has("intermediate", "quota") || w.b.cfg.StatusBar.Has("final", "quota") ||
-		w.b.cfg.ProgressMode != "off" && w.b.cfg.StatusBar.Has("progress", "quota")
+		!w.b.cfg.ProgressMessagesDisabled() && w.b.cfg.StatusBar.Has("progress", "quota")
 }
 
 func (w *worker) readProviderUsageScope(ctx context.Context, client *omp.Client, state statusState) [32]byte {

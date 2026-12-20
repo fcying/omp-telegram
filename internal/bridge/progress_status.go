@@ -123,7 +123,7 @@ func (w *worker) refreshProgressNative(now time.Time) {
 		result := progressNativeResult{request: request}
 		raw, err := client.Call(ctx, "get_state", nil)
 		result.valid = err == nil && json.Unmarshal(raw, &result.state) == nil
-		quota := w.b.cfg.StatusBar.Has("intermediate", "quota") || w.b.cfg.ProgressMode != "off" && w.b.cfg.StatusBar.Has("progress", "quota")
+		quota := w.b.cfg.StatusBar.Has("intermediate", "quota") || !w.b.cfg.ProgressMessagesDisabled() && w.b.cfg.StatusBar.Has("progress", "quota")
 		if quota && result.valid && result.state.SessionID == request.sessionID {
 			result.account = w.readProviderUsageScope(ctx, client, result.state)
 		}
