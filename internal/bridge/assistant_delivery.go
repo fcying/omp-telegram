@@ -3,9 +3,11 @@ package bridge
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strings"
+	"time"
 
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/store"
@@ -102,7 +104,6 @@ func assistantReplyHasBody(parts []string, truncated bool) bool {
 
 func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalOnly bool) bool {
 	if !w.taskActive() {
-		w.recordExternalAssistantMessage(m)
 		return true
 	}
 	if !w.flushStagedAssistant() {
@@ -306,57 +307,73 @@ func (w *worker) reconcileAssistantMessages(e rpcEvent) bool {
 	return true
 }
 
-// recordExternalAssistantMessage retains a completed answer from a turn the
-// bridge did not submit, because agent_end may omit messages already sent
-// through message_end.
-func (w *worker) recordExternalAssistantMessage(m message) {
-	if m.Role != "assistant" || assistantTerminalState(m) != terminalDone {
-		return
-	}
-	text := assistantText(m)
-	if strings.TrimSpace(text) == "" {
-		text = w.stream.String()
-	}
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	w.externalAssistant = text
+func (w *worker) beginExternalTurn() {
+	w.externalTurn = true
+	w.externalAssistant = ""
+	w.busyProbeActive = false
+	w.busyProbeErrors = 0
+	w.busyRetryAt = time.Time{}
 }
 
-// deliverExternalAssistant forwards the final report of a turn the bridge did
-// not submit, such as an extension's automatic continue after a provider error.
-// Only a completed answer is delivered once; partial or failed turns stay private.
-func (w *worker) deliverExternalAssistant(e rpcEvent) {
-	if w.externalDelivered {
-		return
+// Keep external reports separate from the root's stream, attachment ownership
+// and research/steer state. A turn may straddle a successful prompt response.
+func (w *worker) externalTurnEvent(e rpcEvent, beforeAck bool) bool {
+	switch e.Type {
+	case "agent_start":
+		if !beforeAck && w.taskActive() {
+			w.externalTurn = false
+			w.externalAssistant = ""
+			return false
+		}
+		w.beginExternalTurn()
+	case "message_start", "message_update":
+		// A new stream invalidates the previous candidate, but cannot prove completion.
+		w.externalAssistant = ""
+	case "prompt_result":
+		return e.ID == ""
+	case "tool_execution_start", "tool_execution_update", "tool_execution_end":
+		// External tools do not contribute to the accepted root's progress.
+		w.externalAssistant = ""
+	case "message_end":
+		var m message
+		err := json.Unmarshal(e.Message, &m)
+		w.externalAssistant = ""
+		if err == nil && w.externalTurn {
+			w.externalAssistant = completedExternalText(m)
+		}
+	case "agent_end":
+		text := w.externalAssistant
+		w.externalAssistant = ""
+		if e.IsTerminal != nil && !*e.IsTerminal {
+			return true
+		}
+		w.externalTurn = false
+		if w.busyRetryID == 0 {
+			w.resetBusyRetry()
+		}
+		// RPC v2 can omit a message already sent in message_end. An explicit
+		// terminal snapshot overrides it, including errors and cancellations.
+		m, ok := lastAssistant(e.Messages)
+		if ok {
+			text = completedExternalText(m)
+		}
+		if strings.TrimSpace(text) != "" {
+			parts, _ := w.boundedAssistantReplies(text)
+			for _, part := range parts {
+				w.say(part)
+			}
+		}
+	default:
+		return false
 	}
-	text := ""
-	if m, ok := lastAssistant(e.Messages); ok && assistantTerminalState(m) == terminalDone {
-		text = assistantText(m)
-	}
-	if strings.TrimSpace(text) == "" {
-		text = w.externalAssistant
-	}
-	if strings.TrimSpace(text) == "" {
-		text = w.stream.String()
-	}
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	w.deliverExternalText(text)
+	return true
 }
 
-// deliverExternalText uses the same budget, chunking and durable outbox path as
-// normal assistant replies, without attaching the output to an inbox task.
-func (w *worker) deliverExternalText(text string) {
-	if w.externalDelivered || strings.TrimSpace(text) == "" {
-		return
+func completedExternalText(m message) string {
+	if m.Role != "assistant" || m.StopReason != "stop" || assistantTerminalState(m) != terminalDone {
+		return ""
 	}
-	w.externalDelivered = true
-	parts, _ := w.boundedAssistantReplies(text)
-	for _, part := range parts {
-		w.say(part)
-	}
+	return assistantText(m)
 }
 
 func assistantOutputText(output store.Output) string {

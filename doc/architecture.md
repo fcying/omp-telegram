@@ -181,6 +181,12 @@ Ask admission and response completion check the reader-authoritative catalog ses
 
 The root inbox is durably `submitted` before the request is sent. Steers first validate frame size, reserve an ID, persist submission, and register `(request, root, client, generation, turn, admission)` before sending. Asynchronous operation results carry client/generation/root/turn fences. Runtime release drops waiting old-client operations but does not free an already-running RPC lane until its result returns. If the process exits during that call, exit policy waits for its result; an old exit fence cannot block a replacement runtime.
 
+While a queued prompt awaits acknowledgment, the worker buffers events and drains the reader's pre-response prefix. Earlier external turn output cannot settle the new root, including managed research. Correlated local results keep their request ID. An unsolicited turn can publish a completed `stop` report without an inbox owner, never a partial stream or an idle-probe inference. Only a prompt rejection with `session_busy` or OMP's exact uncoded `AgentBusyError` permits bounded retry after confirmed idle. Ambiguous submissions are not replayed.
+
+**Compatibility assumption:** an ordinary prompt's own `agent_start` follows its successful response on the RPC stream. [OMP's RPC contract](https://github.com/can1357/oh-my-pi/blob/v19.8.4/docs/rpc.md#L125-L126) orders the correlated `prompt_result`, not the uncorrelated `agent_start`. In an isolated session, `TestRealOMPBridgeCompatibility` requires the start ordinal to exceed the reader's response prefix for a fresh prompt, a queued follow-up and a prompt after resume, and checks final reply ownership. If this changes, the ACK boundary alone cannot distinguish the prompt from an unsolicited run.
+
+An unsolicited `agent_start` blocks every queue entry and session changes. Its idle check survives cancellation or exhaustion of the waiting prompt, even with an empty queue. A terminal event clears the external gate. A rejected prompt still requires an ordered `get_state` showing idle, settled and no pending native work, with no newer or unread events. Valid busy snapshots never consume the failure budget. Five consecutive failed or inconclusive probes retire the runtime, retaining the logical binding and unsubmitted queue for lazy resume.
+
 | Evidence | Ordinary-root outcome |
 | --- | --- |
 | Successful prompt acknowledgment | Accepted only; continue waiting unless explicit local completion applies. |
@@ -208,7 +214,7 @@ The bridge checks again before automatically pausing a goal. With OMP 19.4.11, t
 | --- | --- |
 | Physical RPC frame | At most 1 MiB, reduced to the negotiated limit. Oversized outgoing requests are rejected before writing. |
 | Reassembled logical frame | At most 64 MiB, with validated chunk framing/order/length. |
-| Buffered RPC resources | Shared 64 MiB credits for physical/reassembly capacity and queued event bytes; event credit returns when the worker receives it. Queue-slot or byte overflow fails the client. |
+| Buffered RPC resources | Shared 64 MiB credits for physical/reassembly capacity and queued event bytes; event credit returns on receipt. The worker separately limits pre-ACK storage to 128 events and 64 MiB of retained capacity, including the response prefix. Overflow retires the client and makes the submission uncertain. |
 | Pre-terminal assistant text | 4 MiB logical finalized-plus-pending output and a separate 4 MiB retained stream cap. Finalized messages replace their streamed contribution to logical accounting. Overflow before completion is uncertain, not successful display truncation. |
 | Confirmed final display | At most 1 MiB and 32 Telegram messages, including header/notices; explicit truncation does not turn a confirmed task into failure. |
 
@@ -663,7 +669,7 @@ A user-requested start follows two durable publication boundaries:
 
 1. Reserve a runtime slot, unless replacing an already-connected runtime, and prepare the directory for `/new`.
 2. `PrepareStart` saves the target, kind and next generation in `startup_intents`. Its transaction checks the expected prior binding or genuinely unbound target and makes any prior running binding ineligible for lazy restore. Replacement tears down the old runtime only after this preparation succeeds.
-3. Start OMP using a frozen argv snapshot. Obtain `get_state` identity and local `/session info` metadata before submitting user work. Validate the native session ID, absolute session-file path and available CWD; additional status lines after the three identity lines are ignored. Resume checks the requested ID prefix; lazy restore checks the original file identity and full ID; an expected workspace must match canonically.
+3. Start OMP using a frozen argv snapshot. Obtain `get_state` identity and local `/session info` metadata before submitting user work. Validate the native session ID, absolute session-file path and available CWD; additional status lines after the three identity lines are ignored. Resume checks the requested ID prefix; lazy restore checks the original file identity and full ID; an expected workspace must match canonically. If OMP opens a continuation, follow only explicit `continuationOf` links, not ordinary forks. For lazy restore, the saved file and full ID must match the same ancestor.
 4. Acquire the validated native session claim, query optional configured thinking, and register mandatory Telegram host tools.
 5. `CommitStart` publishes the validated binding with `running=true` and removes the intent. Only then is the new logical session ready. Lazy restore instead retains the existing committed binding and generation.
 

@@ -41,11 +41,25 @@ func TestSessionContinuesFromForkChain(t *testing.T) {
 	if sessionContinuesFrom(c, "") {
 		t.Fatal("empty request accepted")
 	}
-	if !sessionFileContinuesFrom(c, a) || !sessionFileContinuesFrom(c, b) || !sessionFileContinuesFrom(c, c) {
+	if !sessionFileContinuesFrom(c, a, idA) || !sessionFileContinuesFrom(c, b, idB) || !sessionFileContinuesFrom(c, c, idC) {
 		t.Fatal("file chain did not accept ancestor file")
 	}
-	if sessionFileContinuesFrom(a, c) {
+	if sessionFileContinuesFrom(a, c, idC) {
 		t.Fatal("ancestor file accepted descendant target")
+	}
+	if sessionFileContinuesFrom(c, a, idB) || sessionFileContinuesFrom(c, b, idA) {
+		t.Fatal("path and ID from different ancestors accepted as a saved session")
+	}
+	fork := filepath.Join(dir, "fork.jsonl")
+	for _, header := range []string{
+		`{"type":"session","id":"fork","parentSession":"` + idA + `"}`,
+		`{"type":"session","id":"fork","parentSession":"` + idA + `","continuationOf":"` + idB + `"}`,
+	} {
+		err := os.WriteFile(fork, []byte(header), 0600)
+		requireStoreOK(t, err)
+		if sessionContinuesFrom(fork, idA) || sessionFileContinuesFrom(fork, a, idA) {
+			t.Fatal("ordinary fork or conflicting ancestry replaced the saved session")
+		}
 	}
 
 	missing := writeSessionHeader(t, dir, "missing.jsonl", "44444444-4444-4444-8444-444444444444", "99999999-9999-4999-8999-999999999999")

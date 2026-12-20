@@ -95,21 +95,47 @@ func (w *worker) stuckTaskEligible() bool {
 	return true
 }
 
+type runtimeActivity struct {
+	Streaming    *bool `json:"isStreaming"`
+	Compacting   *bool `json:"isCompacting"`
+	Settled      *bool `json:"isSettled"`
+	PendingAsync *bool `json:"hasPendingAsyncWork"`
+	Queued       *int  `json:"queuedMessageCount"`
+}
+
+func (s runtimeActivity) pending() bool {
+	return s.PendingAsync != nil && *s.PendingAsync || s.Queued != nil && *s.Queued > 0
+}
+
 func rpcIdleState(raw json.RawMessage) (idle, settled, pendingNative bool) {
-	var state struct {
-		Streaming    *bool `json:"isStreaming"`
-		Compacting   *bool `json:"isCompacting"`
-		Settled      *bool `json:"isSettled"`
-		PendingAsync *bool `json:"hasPendingAsyncWork"`
-		Queued       *int  `json:"queuedMessageCount"`
-	}
-	if json.Unmarshal(raw, &state) != nil {
+	var state runtimeActivity
+	err := json.Unmarshal(raw, &state)
+	if err != nil {
 		return false, false, false
 	}
 	idle = state.Streaming != nil && !*state.Streaming && state.Compacting != nil && !*state.Compacting
 	settled = state.Settled != nil && *state.Settled
-	pendingNative = state.PendingAsync != nil && *state.PendingAsync || state.Queued != nil && *state.Queued > 0
-	return idle, settled, pendingNative
+	return idle, settled, state.pending()
+}
+
+// Positive activity is evidence to wait even when another field is absent.
+// A partial snapshot without such evidence cannot establish idle or busy.
+func confirmedRuntimeIdle(raw json.RawMessage) (idle, valid bool) {
+	var state runtimeActivity
+	err := json.Unmarshal(raw, &state)
+	if err != nil {
+		return false, false
+	}
+	streaming := state.Streaming != nil && *state.Streaming
+	compacting := state.Compacting != nil && *state.Compacting
+	unsettled := state.Settled != nil && !*state.Settled
+	if state.pending() || streaming || compacting || unsettled {
+		return false, true
+	}
+	if state.Streaming == nil || state.Compacting == nil || state.Settled == nil {
+		return false, false
+	}
+	return true, true
 }
 
 func (w *worker) probeStuckTask(now time.Time) {

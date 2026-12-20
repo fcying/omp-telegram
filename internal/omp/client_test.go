@@ -167,7 +167,7 @@ func TestMain(m *testing.M) {
 				const margin = 4 << 10
 				frame := []byte(`{"type":"agent_start","padding":"` + strings.Repeat("x", 2*margin) + `"}` + "\n")
 				_, _ = os.Stdout.Write(frame)
-				length := maxRPCBufferedBytes - margin
+				length := MaxRPCBufferedBytes - margin
 				count := (length + chunkPayload - 1) / chunkPayload
 				fmt.Println(string(chunkFrame("byte-budget", 0, count, length, []byte("{"))))
 			default:
@@ -1216,7 +1216,7 @@ func TestConsumerPhaseRestorationAndRedaction(t *testing.T) {
 
 func TestPhysicalReadBudgetFailureRetainsPreReleaseSnapshot(t *testing.T) {
 	var budget byteBudget
-	initial := int64(maxRPCBufferedBytes - 24)
+	initial := int64(MaxRPCBufferedBytes - 24)
 	if _, ok := budget.reserve(int(initial)); !ok {
 		t.Fatal("cannot reserve initial byte credit")
 	}
@@ -1235,7 +1235,7 @@ func TestReadAheadFlagPreservesFrameBudget(t *testing.T) {
 		t.Run(fmt.Sprintf("prefetched=%t", prefetched), func(t *testing.T) {
 			c := &Client{}
 			wire := "{\"type\":\"extension_ui_request\",\"id\":\"next-dialog\",\"method\":\"ask\",\"questions\":[]}\n"
-			initial := maxRPCBufferedBytes - len(wire)
+			initial := MaxRPCBufferedBytes - len(wire)
 			if _, ok := c.bytes.reserve(initial); !ok {
 				t.Fatal("cannot reserve boundary credit")
 			}
@@ -1249,10 +1249,10 @@ func TestReadAheadFlagPreservesFrameBudget(t *testing.T) {
 			if json.Unmarshal(frame, &event) != nil || event.Type != "extension_ui_request" || string(frame) != strings.TrimSuffix(wire, "\n") {
 				t.Fatal("budget-boundary native dialog was corrupted")
 			}
-			if used, ok := c.bytes.reserve(1); ok || used != maxRPCBufferedBytes {
+			if used, ok := c.bytes.reserve(1); ok || used != MaxRPCBufferedBytes {
 				t.Fatalf("full budget reservation returned used=%d ok=%t", used, ok)
 			}
-			if c.bytes.usedBytes() != maxRPCBufferedBytes || !c.BufferedOutput() {
+			if c.bytes.usedBytes() != MaxRPCBufferedBytes || !c.BufferedOutput() {
 				t.Fatal("full frame credit was not visible to the consumer")
 			}
 			c.bytes.release(cap(frame))
@@ -1264,15 +1264,15 @@ func TestReadAheadFlagPreservesFrameBudget(t *testing.T) {
 			if c.BufferedOutput() {
 				t.Fatal("clearing prefetch left permanent buffered occupancy")
 			}
-			if used, ok := c.bytes.reserve(maxRPCBufferedBytes); !ok || used != 0 {
+			if used, ok := c.bytes.reserve(MaxRPCBufferedBytes); !ok || used != 0 {
 				t.Fatalf("handoff corrupted reusable frame budget: used=%d ok=%t", used, ok)
 			}
 			c.bytes.setReadAhead(true)
 			c.bytes.setReadAhead(false)
-			if c.bytes.usedBytes() != maxRPCBufferedBytes || !c.BufferedOutput() {
+			if c.bytes.usedBytes() != MaxRPCBufferedBytes || !c.BufferedOutput() {
 				t.Fatal("prefetch flag update destroyed frame credit")
 			}
-			c.bytes.release(maxRPCBufferedBytes)
+			c.bytes.release(MaxRPCBufferedBytes)
 			if c.BufferedOutput() {
 				t.Fatal("reused frame budget retained occupancy after release")
 			}
@@ -1301,8 +1301,8 @@ func TestReadLoopOverflowDiagnosticsAtInfo(t *testing.T) {
 	}{
 		{name: "event slots known kind", reason: "event_slots", stage: "event_enqueue", kind: "message_update", frames: [][]byte{known, known}, rejectedUsed: int64(2 * len(known)), rejected: len(known), queued: 1, current: int64(len(known))},
 		{name: "event slots private kind", reason: "event_slots", stage: "event_enqueue", kind: "other", frames: [][]byte{known, unknown}, rejectedUsed: int64(len(known) + len(unknown)), rejected: len(unknown), queued: 1, current: int64(len(known))},
-		{name: "physical bytes", reason: "byte_budget", stage: "physical_read", kind: "other", frames: [][]byte{large}, initial: maxRPCBufferedBytes - 1024, rejectedUsed: maxRPCBufferedBytes - 1024, rejected: len(large), current: maxRPCBufferedBytes - 1024},
-		{name: "chunk bytes", reason: "byte_budget", stage: "chunk_reassembly", kind: "rpc_chunk", frames: [][]byte{chunk}, initial: maxRPCBufferedBytes - 2048, rejectedUsed: int64(maxRPCBufferedBytes - 2048 + len(chunk)), rejected: 2 << 20, current: maxRPCBufferedBytes - 2048},
+		{name: "physical bytes", reason: "byte_budget", stage: "physical_read", kind: "other", frames: [][]byte{large}, initial: MaxRPCBufferedBytes - 1024, rejectedUsed: MaxRPCBufferedBytes - 1024, rejected: len(large), current: MaxRPCBufferedBytes - 1024},
+		{name: "chunk bytes", reason: "byte_budget", stage: "chunk_reassembly", kind: "rpc_chunk", frames: [][]byte{chunk}, initial: MaxRPCBufferedBytes - 2048, rejectedUsed: int64(MaxRPCBufferedBytes - 2048 + len(chunk)), rejected: 2 << 20, current: MaxRPCBufferedBytes - 2048},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var output bytes.Buffer
@@ -1351,7 +1351,7 @@ func TestReadLoopOverflowDiagnosticsAtInfo(t *testing.T) {
 					t.Errorf("%s = %v, want %q", key, record[key], want)
 				}
 			}
-			for key, want := range map[string]int64{"queued_events": int64(test.queued), "queue_capacity": 1, "buffered_bytes": test.current, "buffer_limit_bytes": maxRPCBufferedBytes, "rejected_bytes": int64(test.rejected), "rejected_used_bytes": test.rejectedUsed, "forward_wait_ms": 0} {
+			for key, want := range map[string]int64{"queued_events": int64(test.queued), "queue_capacity": 1, "buffered_bytes": test.current, "buffer_limit_bytes": MaxRPCBufferedBytes, "rejected_bytes": int64(test.rejected), "rejected_used_bytes": test.rejectedUsed, "forward_wait_ms": 0} {
 				if record[key] != float64(want) {
 					t.Errorf("%s = %v, want %d", key, record[key], want)
 				}

@@ -330,26 +330,27 @@ func TestLateAgentStartDoesNotWedgeIdleQueue(t *testing.T) {
 	w.b.cfg.QueueCapacity = 2
 	w.b.cfg.ProgressMode = "summary"
 	command("/new " + t.TempDir())
-	command("missing-terminal")
+	command("first task")
 	w.dispatch()
-	drainWatchdogEvents(t, w)
-	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[{"role":"assistant","content":[{"type":"text","text":"done"}]}]}`))
-	awaitReplyStatus(t, w)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 2) == "done" })
 	if w.active != 0 || w.busy {
 		t.Fatal("terminal event did not release the task")
 	}
 	command("next task")
-	w.event([]byte(`{"type":"agent_start"}`))
-	if w.taskOrSessionBusy() {
-		t.Fatal("late agent start made the idle worker busy")
+	startUnterminatedExternalTurn(t, w)
+	w.dispatch()
+	if !w.taskOrSessionBusy() || w.taskActive() || len(w.queue) != 1 {
+		t.Fatal("queued prompt bypassed an unconfirmed external turn")
 	}
 	w.typing()
 	if !w.lastTyping.IsZero() {
 		t.Fatal("late agent start resumed typing")
 	}
+	w.maybeProbeBusyRuntime(time.Now())
+	w.operationReturned(waitOperation(t, w))
 	w.dispatch()
 	if w.active == 0 || len(w.queue) != 0 {
-		t.Fatal("late agent start prevented queued prompt dispatch")
+		t.Fatal("late agent start prevented queued prompt dispatch after confirmed idle")
 	}
 }
 

@@ -251,6 +251,8 @@ Ask questions and completed native-selection receipts use compact section spacin
 
 Ordinary text starts a task when the conversation is idle. While an OMP task is active, OMP may accept ordinary text as a steer. Use `/followup <message>` to queue a separate prompt instead. Attachments, `/review`, and native commands without dedicated control handling use the conversation queue and run sequentially. Different conversations can run concurrently up to the configured worker capacity.
 
+If OMP starts a turn on its own, even prompts already queued wait for it to finish. A long-running turn does not expire waiting prompts. If the end event is missing, the bridge checks for idle before resuming. It never automatically replays a prompt whose acceptance is uncertain.
+
 ### Native OMP commands
 
 Bridge commands take precedence over OMP commands; commands addressed to another bot are ignored. Bridge and builtin arguments may use spaces or `:`, for example `/handoff:focus` and `/fast:on`. `/compact` accepts no arguments.

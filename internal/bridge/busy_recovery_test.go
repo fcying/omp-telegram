@@ -34,7 +34,7 @@ func TestBusyRejectionResubmitsWithAttachments(t *testing.T) {
 		t.Fatalf("busy rollback removed attachment: %v", err)
 	}
 	w.busyProbeActive = true
-	w.operationReturned(operationResult{kind: "busy_state", data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)})
+	w.operationReturned(operationResult{kind: "busy_state", active: q.id, clientID: w.client.ID(), generation: w.binding.Generation, turn: w.turn, events: w.rpcEventsConsumed, data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)})
 	if w.busyRetryID != 0 {
 		t.Fatalf("idle probe kept retry gate %d", w.busyRetryID)
 	}
@@ -47,6 +47,28 @@ func TestBusyRejectionResubmitsWithAttachments(t *testing.T) {
 	}
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("resubmission removed attachment: %v", err)
+	}
+}
+
+func TestBusyRollbackFailureStopsWorkerAndReleasesAttachment(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	w.b.fatal = make(chan error, 1)
+	q := queued{id: 921, text: "photo", directory: t.TempDir()}
+	w.b.retainIncoming(q.directory)
+	requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":921}`)))
+	requireStoreOK(t, w.b.db.Submit(q.id, 0))
+	_, err := w.b.db.DB.Exec(`CREATE TRIGGER reject_reopen BEFORE UPDATE OF state ON inbox
+WHEN OLD.id=921 AND NEW.state='pending' BEGIN SELECT RAISE(ABORT,'rollback rejected'); END`)
+	requireStoreOK(t, err)
+	w.beginRootSubmission(q)
+	w.pendingSubmission = &pendingSubmission{q: q}
+	w.operationReturned(operationResult{kind: "prompt", generation: w.binding.Generation, active: q.id, err: busyRejection()})
+	w.b.incomingMu.Lock()
+	_, retained := w.b.incomingInUse[q.directory]
+	w.b.incomingMu.Unlock()
+	if retained || len(w.b.fatal) != 1 || w.ctx.Err() == nil || len(w.queue) != 0 || queueState(t, w, q.id) != "submitted" {
+		t.Fatal("failed rollback silently dropped or replayed the task, or leaked its attachment")
 	}
 }
 
@@ -65,7 +87,7 @@ func TestNonBusyPromptRejectionStaysUncertain(t *testing.T) {
 	q := queued{id: 10, text: "Continue"}
 	w.beginRootSubmission(q)
 	w.pendingSubmission = &pendingSubmission{q: q}
-	w.operationReturned(operationResult{kind: "prompt", err: &omp.CommandRejection{Command: "prompt", Code: "invalid_request", Message: "bad input"}})
+	w.operationReturned(operationResult{kind: "prompt", err: &omp.CommandRejection{Command: "prompt", Message: "Extension is already processing this request"}})
 	var state string
 	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
 	if state != "uncertain" {

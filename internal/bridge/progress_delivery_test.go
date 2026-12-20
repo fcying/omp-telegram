@@ -200,6 +200,15 @@ func TestLocalCommandProgressRetiresWithoutAssistantReplies(t *testing.T) {
 			if scenario == "completion" {
 				nativeRPC(t, w, "fixture_finish_local", nil)
 			}
+			if scenario == "late-preview" {
+				// Make the ACK overtake the earlier command_output while Telegram
+				// still holds the preview identity. Do not race the two channels.
+				result := waitOperation(t, w)
+				if result.kind != "native_prompt" || result.events <= w.rpcEventsConsumed {
+					t.Fatal("local ACK did not cover unread command output")
+				}
+				w.operationReturned(result)
+			}
 			nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
 			if scenario == "late-preview" {
 				if transport.requestCtx.Err() != nil {
@@ -235,7 +244,11 @@ func TestLocalCommandProgressRetiresWithoutAssistantReplies(t *testing.T) {
 			if replies != 0 || w.taskActive() {
 				t.Fatalf("local cleanup invented an assistant reply or retained ownership: replies=%d", replies)
 			}
-			for _, id := range f.deletedMessageIDs() {
+			deleted := f.deletedMessageIDs()
+			if len(deleted) == 0 {
+				t.Fatal("preview association disappeared without a Telegram delete")
+			}
+			for _, id := range deleted {
 				if id != preview.id {
 					t.Fatalf("local cleanup deleted another message: %d", id)
 				}

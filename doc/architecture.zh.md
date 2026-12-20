@@ -181,6 +181,12 @@ Ask 接纳及 response 完成同时检查 reader 权威 catalog 的 session ID �
 
 Root 请求发送前, inbox 必须已持久标记为 `submitted`. Steer 先验证帧大小, 预留 ID, 持久提交, 再注册 `(request, root, client, generation, turn, admission)`, 最后发送. 异步 operation 结果携带 client/generation/root/turn 围栏. 释放 runtime 会丢弃等待中的旧 client operation, 但正在执行的 RPC 通道须等结果返回才能释放. 进程在调用期间退出时, 退出策略也等待其结果; 旧退出围栏不能阻塞替换 runtime.
 
+排队 prompt 等待确认期间, worker 缓存事件并补齐 reader 在响应前计数的事件. 此前的外部回合不能结算新 root, 包括托管研究. 关联的本地结果仍按请求 ID 处理. 外部回合只能独立投递正常 `stop` 的完成报告, 不能根据部分输出或空闲探测推断成功. 仅当 prompt 被拒绝且错误码为 `session_busy` 或无错误码且精确匹配 OMP 的 `AgentBusyError` 时, 才允许在确认空闲后有限重试. 结果不明的提交不重放.
+
+**兼容性假设:** 普通 prompt 自身的 `agent_start` 在 RPC 流中晚于成功响应. [OMP RPC 契约](https://github.com/can1357/oh-my-pi/blob/v19.8.4/docs/rpc.md#L125-L126) 只明确约束带请求 ID 的 `prompt_result`, 不约束无关联 ID 的 `agent_start`. `TestRealOMPBridgeCompatibility` 在隔离会话中检查首条普通 prompt, 排队的后续输入和恢复后的首条 prompt, 要求启动事件序号大于 reader 在响应时记录的事件数, 同时验证最终回复归属. 如果顺序改变, 单靠 ACK 边界无法区分当前请求和外部回合.
+
+外部 `agent_start` 阻塞所有队列项和会话切换. 取消等待任务或耗尽提交次数后, 即使队列为空, 也继续探测外部回合. 终态事件解除外部回合的阻塞. 被拒绝的 prompt 仍需有序 `get_state` 确认空闲, 已结算, 无待处理原生工作且没有更新或未读事件. 正常忙碌不消耗失败次数. 连续 5 次探测失败或无法判定时退役运行时, 保留逻辑绑定和未提交的队列, 按需恢复.
+
 | 证据 | 普通 root 结果 |
 | --- | --- |
 | prompt acknowledgment 成功 | 仅表示接受; 除明确 local completion 外继续等待. |
@@ -208,7 +214,7 @@ Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停�
 | --- | --- |
 | 物理 RPC 帧 | 最大 1 MiB, 按协商值进一步缩小. 出站超大请求在写入前拒绝. |
 | 重组逻辑帧 | 最大 64 MiB, 验证 chunk 帧结构/顺序/长度. |
-| RPC 缓冲资源 | 物理/重组容量及排队事件字节共享 64 MiB credit; worker 接收事件后归还其 credit. 队列槽位或字节超限使 client 失败. |
+| RPC 缓冲资源 | 物理/重组容量及排队事件字节共享 64 MiB credit; worker 接收事件后归还其 credit. 等待 ACK 的独立缓存最多保留 128 帧且底层容量合计不超过 64 MiB, 包括补读的响应前事件. 超限时退役 client, 提交按结果不确定处理. |
 | terminal 前 assistant 文本 | finalized 加 pending 输出有 4 MiB 逻辑上限, 保留的 stream 另有 4 MiB 上限. Finalized 消息替换其对应流式文本的逻辑计数. 完成前超限是 uncertain, 不是成功后的显示截断. |
 | 已确认最终显示 | 含 header/通知最多 1 MiB 和 32 条 Telegram 消息; 明确截断不会把确认完成的任务变为失败. |
 
@@ -663,7 +669,7 @@ Clear 要求实例空闲, 队列为空, 没有未解决引导, 并取得绑定�
 
 1. 预留运行时名额, 替换已有连接时可复用名额; `/new` 还要准备目录.
 2. `PrepareStart` 将目标, 类型和下一代际写入 `startup_intents`. 事务核对预期旧绑定或确实未绑定的目标, 并使旧运行中绑定不再可惰性恢复. 只有准备成功后才拆除被替换的旧运行时.
-3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; 忽略三行身份信息之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配.
+3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; 忽略三行身份信息之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配. 如果 OMP 打开续接会话, 只跟随明确的 `continuationOf` 链, 不接受普通 fork. 惰性恢复时保存的文件和完整 ID 必须匹配同一个祖先.
 4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools.
 5. `CommitStart` 发布 `running=true` 的已验证绑定并删除意图. 至此新逻辑会话才就绪. 惰性恢复则保留已有绑定与代际.
 

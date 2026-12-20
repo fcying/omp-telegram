@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	maxFrame            = 1 << 20
-	maxLogical          = 64 << 20
-	maxRPCBufferedBytes = 64 << 20
-	chunkPayload        = 256 << 10
+	maxFrame   = 1 << 20
+	maxLogical = 64 << 20
+	// The transport and the worker's pre-ACK buffer each enforce both limits.
+	MaxRPCBufferedEvents = 128
+	MaxRPCBufferedBytes  = 64 << 20
+	chunkPayload         = 256 << 10
 )
 
 var errQueueOverflow = errors.New("omp: RPC byte budget exceeded; execution state uncertain")
@@ -53,10 +55,12 @@ func IsBusyRejection(err error) bool {
 	if rejection.Command != "prompt" {
 		return false
 	}
-	if rejection.Code == "session_busy" {
-		return true
+	if rejection.Code != "" {
+		return rejection.Code == "session_busy"
 	}
-	return strings.Contains(strings.ToLower(rejection.Message), "already processing")
+	// OMP's uncoded AgentBusyError has a fixed diagnostic. Arbitrary
+	// extension/provider errors containing the same words are not admission proof.
+	return rejection.Message == "Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion."
 }
 
 func rejectionMessage(raw json.RawMessage) string {
@@ -110,7 +114,7 @@ func (b *byteBudget) reserve(n int) (int64, bool) {
 	for {
 		state := b.state.Load()
 		used := state &^ readAheadFlag
-		if int64(n) > maxRPCBufferedBytes-used {
+		if int64(n) > MaxRPCBufferedBytes-used {
 			return used, false
 		}
 		if b.state.CompareAndSwap(state, state+int64(n)) {
@@ -366,7 +370,7 @@ func startOnce(ctx context.Context, cfg Config, rpcLogger *slog.Logger) (*Client
 	inRead.Close()
 	outWrite.Close()
 	stderr.Close()
-	c := &Client{id: clientID, log: rpcLogger.With("client_id", clientID), cmd: cmd, stdin: inWrite, stdout: outRead, events: make(chan json.RawMessage), queuedEvents: make(chan json.RawMessage, 128), ready: make(chan struct{}), readDone: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{}), writeGate: make(chan struct{}, 1), pending: make(map[string]request)}
+	c := &Client{id: clientID, log: rpcLogger.With("client_id", clientID), cmd: cmd, stdin: inWrite, stdout: outRead, events: make(chan json.RawMessage), queuedEvents: make(chan json.RawMessage, MaxRPCBufferedEvents), ready: make(chan struct{}), readDone: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{}), writeGate: make(chan struct{}, 1), pending: make(map[string]request)}
 	c.consumerPhase = ConsumerPhaseState{phase: "idle", started: time.Now()}
 	c.resumeDiagnostics = diagnostics
 	diagnostics = nil // The supervisor now owns the collector.
@@ -862,7 +866,7 @@ func (c *Client) queueOverflow(err error, details queueOverflowDetails) {
 			slog.Int("queued_events", details.queued),
 			slog.Int("queue_capacity", cap(c.queuedEvents)),
 			slog.Int64("buffered_bytes", c.bytes.usedBytes()),
-			slog.Int("buffer_limit_bytes", maxRPCBufferedBytes),
+			slog.Int("buffer_limit_bytes", MaxRPCBufferedBytes),
 			slog.Int("rejected_bytes", details.budget.requested),
 			slog.Int64("rejected_used_bytes", details.budget.used),
 			slog.Int64("forward_wait_ms", forwardWaitMS),

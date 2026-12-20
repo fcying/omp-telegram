@@ -254,7 +254,7 @@ func realOMPBatchUntil(t *testing.T, w *worker, provider *realOMPProvider, hostS
 			if json.Unmarshal(event, &e) == nil && e.Type == "host_tool_call" && e.ToolName == "telegram_send" {
 				*hostSeen = true
 			}
-			w.event(event)
+			w.ingestEvent(event)
 		case <-w.ctx.Done():
 			t.Fatal("real OMP batch smoke context ended")
 		case <-timer.C:

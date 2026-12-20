@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"omp-telegram/internal/store"
 )
@@ -25,8 +26,14 @@ func TestBusyProbeRecoversWithoutTerminalEvent(t *testing.T) {
 	if !w.externalTurn || w.busyRetryID != 10 {
 		t.Fatalf("busy deferral: external=%t gate=%d", w.externalTurn, w.busyRetryID)
 	}
+	w.event([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"unconfirmed report"}]}}`))
 	w.busyProbeActive = true
-	w.operationReturned(operationResult{kind: "busy_state", data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)})
+	w.operationReturned(operationResult{kind: "busy_state", active: 10, events: w.rpcEventsConsumed, data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)})
+	var reports int
+	requireStoreOK(t, db.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE text='unconfirmed report'").Scan(&reports))
+	if reports != 0 {
+		t.Fatal("idle probe delivered a report without terminal confirmation")
+	}
 	if w.externalTurn || w.busyRetryID != 0 || w.busyProbeActive {
 		t.Fatalf("idle probe did not release the gate: external=%t gate=%d active=%t", w.externalTurn, w.busyRetryID, w.busyProbeActive)
 	}
@@ -46,7 +53,7 @@ func TestBusyRetriesAreBounded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
-	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue", busyRetries: maxBusySubmissionAttempts}}
+	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue", busyRetries: maxBusySubmissionAttempts - 1}}
 	w.operationReturned(operationResult{kind: "prompt", err: busyRejection()})
 	var state string
 	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
@@ -127,44 +134,180 @@ func TestExternalTurnDefersQueuedPromptUntilAgentEnd(t *testing.T) {
 	}
 }
 
-func TestExternalTurnBlocksTaskOrSessionBusyWithoutQueue(t *testing.T) {
+func TestExternalTurnBlocksExistingQueueHead(t *testing.T) {
 	w := &worker{externalTurn: true}
 	if !w.taskOrSessionBusy() || !w.sessionControlBusy() {
 		t.Fatal("unsolicited turn with an empty queue was not treated as busy")
 	}
 	w.queue = []queued{{id: 5}}
-	w.externalTurnQueueID = 5
-	if w.taskOrSessionBusy() || w.sessionControlBusy() {
-		t.Fatal("a stale unsolicited start blocked a prompt that predated it")
+	if !w.taskOrSessionBusy() || !w.sessionControlBusy() || w.canDispatch() {
+		t.Fatal("external turn exempted an existing queue head")
 	}
 }
 
-func TestBusyProbesAreBounded(t *testing.T) {
-	db, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+func TestBusyProbeCannotReleaseAnotherPromptOrOvertakeEvents(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	w.b.cfg.QueueCapacity = 4
+	command("first")
+	command("second")
+	w.busyRetryID, w.busyProbeActive = 2, true
+	idle := operationResult{kind: "busy_state", active: 2, generation: w.binding.Generation, clientID: w.client.ID(), turn: w.turn, events: w.rpcEventsConsumed,
+		data: []byte(`{"isStreaming":false,"isCompacting":false,"isSettled":true}`)}
+	w.cancelQueuedTask(2)
+	if !w.canDispatch() {
+		t.Fatal("cancelled retry still blocked the queue")
 	}
-	defer db.Close()
-	requireStoreOK(t, db.Accept(10, []byte(`{"update_id":10}`)))
-	requireStoreOK(t, db.Submit(10, 0))
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db}), ctx: ctx, cancel: cancel, confirms: map[string]confirmation{}})
-	w.pendingSubmission = &pendingSubmission{q: queued{id: 10, text: "Continue"}}
-	w.operationReturned(operationResult{kind: "prompt", err: busyRejection()})
-	if w.busyRetryID != 10 {
-		t.Fatalf("busy rejection gate = %d", w.busyRetryID)
+	w.busyRetryID, w.busyProbeActive = 3, true
+	w.operationFinished(idle)
+	if !w.busyProbeActive || w.canDispatch() {
+		t.Fatal("cancelled prompt's probe released its successor")
 	}
-	for i := 0; i < maxBusyProbes; i++ {
+	idle.active = 3
+	stale := idle
+	stale.clientID++
+	w.operationFinished(stale)
+	stale = idle
+	stale.generation++
+	w.operationFinished(stale)
+	stale = idle
+	stale.turn++
+	w.operationFinished(stale)
+	if !w.busyProbeActive || w.canDispatch() {
+		t.Fatal("stale runtime probe released the current retry")
+	}
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.operationFinished(idle)
+	if !w.externalTurn || w.busyRetryID != 3 || w.busyProbeActive {
+		t.Fatal("an older idle result erased newer native activity")
+	}
+	w.event([]byte(`{"type":"agent_end","isTerminal":true}`))
+	w.busyProbeActive = true
+	idle.events = w.rpcEventsConsumed + 1
+	w.operationFinished(idle)
+	if w.canDispatch() {
+		t.Fatal("idle probe overtook an unread event")
+	}
+}
+
+// Use the RPC pipe so the reader and actor agree on the get_state boundary.
+func startUnterminatedExternalTurn(t *testing.T, w *worker) {
+	t.Helper()
+	nativeRPC(t, w, "fixture_external_start", nil)
+	nativeUntil(t, w, func() bool { return w.externalTurn })
+}
+
+func TestBusyProbesWaitForConfirmedIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		state    string
+		external bool
+	}{
+		{"streaming", `{"isStreaming":true,"isCompacting":false,"isSettled":false}`, true},
+		{"compaction", `{"isStreaming":false,"isCompacting":true,"isSettled":false}`, false},
+		{"async", `{"isStreaming":false,"isCompacting":false,"isSettled":true,"hasPendingAsyncWork":true}`, true},
+		{"queued", `{"isStreaming":false,"isCompacting":false,"isSettled":true,"queuedMessageCount":1}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _, command := setupWorkspaceWorker(t)
+			command("/new " + t.TempDir())
+			w.b.cfg.QueueCapacity = 2
+			command("deferred")
+			w.busyRetryID = 2
+			if tc.external {
+				startUnterminatedExternalTurn(t, w)
+			}
+			result := operationResult{kind: "busy_state", active: 2, generation: w.binding.Generation, clientID: w.client.ID(), turn: w.turn, events: w.rpcEventsConsumed, data: []byte(tc.state)}
+			for range 300 {
+				w.busyProbeActive = true
+				w.operationFinished(result)
+			}
+			if queueState(t, w, 2) != "pending" || w.canDispatch() || w.externalTurn != tc.external || w.client == nil {
+				t.Fatal("normal runtime activity failed or released the waiting prompt")
+			}
+			w.maybeProbeBusyRuntime(time.Now().Add(time.Minute))
+			w.operationReturned(waitOperation(t, w))
+			w.dispatch()
+			if w.active != 2 || len(w.queue) != 0 || w.externalTurn {
+				t.Fatal("confirmed idle did not resume the waiting prompt")
+			}
+		})
+	}
+}
+
+func TestExternalTurnRecoverySurvivesHeadRemoval(t *testing.T) {
+	for _, mode := range []string{"cancel", "exhaust", "empty"} {
+		t.Run(mode, func(t *testing.T) {
+			w, _, command := setupWorkspaceWorker(t)
+			w.b.cfg.QueueCapacity = 4
+			command("/new " + t.TempDir())
+			command("first")
+			if mode != "empty" {
+				command("second")
+			}
+			w.busyRetryID = 2
+			startUnterminatedExternalTurn(t, w)
+			w.maybeProbeBusyRuntime(time.Now())
+			old := waitOperation(t, w)
+			if mode == "exhaust" {
+				w.failBusySubmission(w.queue[0])
+			} else {
+				w.cancelQueuedTask(2)
+			}
+			w.operationReturned(old)
+			if !w.externalTurn || w.canDispatch() || !w.sessionControlBusy() {
+				t.Fatal("removing the head or its stale result released an external turn")
+			}
+			w.maybeProbeBusyRuntime(time.Now())
+			w.operationReturned(waitOperation(t, w))
+			if w.sessionControlBusy() {
+				t.Fatal("missing terminal wedged the runtime after head removal")
+			}
+			if mode == "empty" {
+				command("second")
+			}
+			w.dispatch()
+			if w.active != 3 {
+				t.Fatal("next task blocked after external recovery")
+			}
+		})
+	}
+}
+
+func TestBusyProbeConsecutiveFailuresRetireRuntimeAndKeepQueue(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	w.b.cfg.QueueCapacity = 2
+	command("waiting")
+	w.event([]byte(`{"type":"agent_start"}`))
+	w.event([]byte(`{"type":"auto_compaction_start"}`))
+	old, binding := w.client, w.binding
+	probe := operationResult{kind: "busy_state", generation: binding.Generation, clientID: old.ID(), turn: w.turn, events: w.rpcEventsConsumed}
+	for range maxBusyProbeErrors - 1 {
 		w.busyProbeActive = true
-		w.operationReturned(operationResult{kind: "busy_state", data: []byte(`{"isStreaming":true,"isCompacting":false,"isSettled":false}`)})
+		probe.err = context.DeadlineExceeded
+		w.operationFinished(probe)
 	}
-	var state string
-	requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
-	if state != "failed" {
-		t.Fatalf("persistently busy prompt state = %q, want failed", state)
+	w.busyProbeActive = true
+	probe.err, probe.data = nil, []byte(`{"isStreaming":true}`)
+	w.operationFinished(probe)
+	for range maxBusyProbeErrors - 1 {
+		w.busyProbeActive = true
+		probe.err = context.DeadlineExceeded
+		w.operationFinished(probe)
 	}
-	if len(w.queue) != 0 || w.busyRetryID != 0 {
-		t.Fatalf("bounded probes left queue=%d gate=%d", len(w.queue), w.busyRetryID)
+	if w.client != old || !w.externalTurn || w.canDispatch() {
+		t.Fatal("healthy busy state did not reset the consecutive failure budget")
+	}
+	w.busyProbeActive = true
+	probe.err, probe.data = nil, []byte(`{}`)
+	w.operationFinished(probe)
+	if w.client != nil || w.externalTurn || !sameBindingIdentity(w.binding, binding) || queueState(t, w, 2) != "pending" {
+		t.Fatal("unobservable runtime was retained or pending work was lost")
+	}
+	w.dispatch()
+	nativeUntil(t, w, func() bool { return w.active == 2 })
+	if w.client == old || queueState(t, w, 2) != "submitted" {
+		t.Fatal("waiting prompt did not resume on a fresh runtime")
 	}
 }

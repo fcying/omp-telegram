@@ -930,6 +930,8 @@ func TestMain(m *testing.M) {
 						heldAutoNameBarrier = nil
 					}
 				}
+			case "fixture_external_start":
+				emit(map[string]any{"type": "agent_start"})
 			case "fixture_get_state_update":
 				// Count only subsequent get_state calls in this fixture process.
 				getStateUpdateRemaining = 1
@@ -1754,6 +1756,11 @@ func TestMain(m *testing.M) {
 				}
 				if text == "delayed-prompt-ack" {
 					waitForFixtureFile(os.Getenv("OMP_TELEGRAM_FIXTURE_PROMPT_ACK_GATE"))
+				}
+				if text == "external-before-prompt-ack" {
+					emit(map[string]any{"type": "agent_start"})
+					emit(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "stopReason": "stop", "content": []any{map[string]any{"type": "text", "text": "external done"}}}})
+					emit(map[string]any{"type": "agent_end", "isTerminal": true, "messages": []any{}})
 				}
 				if text == "failed-prompt-ack" {
 					emit(map[string]any{"type": "agent_start"})
