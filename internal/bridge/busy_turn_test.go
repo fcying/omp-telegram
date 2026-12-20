@@ -92,9 +92,13 @@ func TestBusyRejectionReplaysPreAdmissionTurnAsExternal(t *testing.T) {
 	requireStoreOK(t, w.b.db.Submit(910, 0))
 	q := queued{id: 910, text: "queued prompt"}
 	w.pendingSubmission = &pendingSubmission{q: q}
+	w.beginRootSubmission(q)
 	w.ingestEvent([]byte(`{"type":"agent_start"}`))
 	w.ingestEvent([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"external done"}]}}`))
 	w.ingestEvent([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	if w.active != 910 || w.rpcEventsConsumed != 0 || len(w.pendingSubmission.held) != 3 {
+		t.Fatalf("pending submission did not buffer events while task active: active=%d consumed=%d held=%d", w.active, w.rpcEventsConsumed, len(w.pendingSubmission.held))
+	}
 	res := operationResult{kind: "prompt", generation: w.binding.Generation, events: w.rpcEventsConsumed + 3, err: busyRejection()}
 	w.operationReturned(res)
 	if w.externalTurn || w.taskActive() || w.active != 0 || w.pendingSubmission != nil {

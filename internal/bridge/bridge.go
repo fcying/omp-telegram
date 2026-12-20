@@ -154,7 +154,6 @@ const (
 	maxBusyProbes             = 10
 	busyProbeBackoffBase      = 500 * time.Millisecond
 	busyProbeBackoffMax       = 8 * time.Second
-	pendingPrefixTimeout      = 250 * time.Millisecond
 )
 
 type albumKey struct {
@@ -3863,8 +3862,8 @@ func (w *worker) dispatch() {
 		w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
 		return
 	}
-	w.beginRootSubmission(q)
 	w.pendingSubmission = &pendingSubmission{q: q}
+	w.beginRootSubmission(q)
 	fields := map[string]any{"message": q.text}
 	if len(q.images) > 0 {
 		fields["images"] = q.images
@@ -4054,8 +4053,7 @@ func (w *worker) acceptPendingSubmission(result operationResult) *pendingSubmiss
 
 // holdPendingPrefix reads every event the RPC reader counted before the
 // prompt acknowledgment. The actor may otherwise process the response first
-// and misattribute those pre-admission events to the new task. The wait is
-// bounded because some callers filter events before they reach the actor.
+// and misattribute those pre-admission events to the new task.
 func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
 	client := w.client
 	if w.rpcEventsConsumed+uint64(len(p.held)) >= through {
@@ -4064,8 +4062,6 @@ func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
 	if client == nil || w.client != client {
 		return false
 	}
-	timer := time.NewTimer(pendingPrefixTimeout)
-	defer timer.Stop()
 	for w.rpcEventsConsumed+uint64(len(p.held)) < through {
 		select {
 		case raw, open := <-client.Events():
@@ -4077,8 +4073,6 @@ func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
 			return false
 		case <-client.Done():
 			return false
-		case <-timer.C:
-			return true
 		}
 	}
 	return true
@@ -4832,7 +4826,7 @@ func (w *worker) drainPreviewResults() {
 // to the prompt being submitted. The result handler replays the exact
 // pre-admission prefix before deciding ownership.
 func (w *worker) ingestEvent(raw []byte) {
-	if p := w.pendingSubmission; p != nil && !w.taskActive() {
+	if p := w.pendingSubmission; p != nil {
 		p.held = append(p.held, append([]byte(nil), raw...))
 		return
 	}
