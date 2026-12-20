@@ -123,6 +123,45 @@ func TestProgressMode(t *testing.T) {
 	}
 }
 
+func TestShowThinkingOptIn(t *testing.T) {
+	path, source := configFixture(t)
+	cfg, err := loadSource(t, path, source)
+	if err != nil || cfg.ShowThinking {
+		t.Fatalf("omitted show_thinking = %t, err = %v", cfg.ShowThinking, err)
+	}
+	cfg, err = loadSource(t, path, setTOMLField(source, "telegram", "show_thinking", "true"))
+	if err != nil || !cfg.ShowThinking || len(cfg.UnknownFields) != 0 {
+		t.Fatalf("enabled show_thinking = %t, unknown = %v, err = %v", cfg.ShowThinking, cfg.UnknownFields, err)
+	}
+}
+
+func TestThinkingMaxLength(t *testing.T) {
+	path, source := configFixture(t)
+	cfg, err := loadSource(t, path, source)
+	if err != nil || cfg.ThinkingMaxLength != 1000 {
+		t.Fatalf("omitted thinking_max_length = %d, err = %v", cfg.ThinkingMaxLength, err)
+	}
+	t.Setenv("BRIDGE_TEST_THINKING_LENGTH", "500")
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"1", 1}, {"2200", 2200}, {"2201", 2200}, {"9223372036854775807", 2200},
+		{`"$BRIDGE_TEST_THINKING_LENGTH"`, 500},
+	} {
+		cfg, err = loadSource(t, path, setTOMLField(source, "telegram", "thinking_max_length", tc.value))
+		if err != nil || cfg.ThinkingMaxLength != tc.want || cfg.ShowThinking {
+			t.Fatalf("thinking_max_length %s: got %d, enabled %t, err = %v", tc.value, cfg.ThinkingMaxLength, cfg.ShowThinking, err)
+		}
+	}
+	for _, value := range []string{"-1", "0", "1.5", "true"} {
+		_, err = loadSource(t, path, setTOMLField(source, "telegram", "thinking_max_length", value))
+		if err == nil || !strings.Contains(err.Error(), "telegram.thinking_max_length") {
+			t.Fatalf("expected field error for %s, got %v", value, err)
+		}
+	}
+}
+
 func TestProgressMessagesDisabled(t *testing.T) {
 	for _, tc := range []struct {
 		mode string

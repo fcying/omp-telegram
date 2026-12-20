@@ -38,6 +38,8 @@ type Config struct {
 	QueueCapacity         int
 	DatabaseRetentionDays int
 	ProgressMode          string
+	ShowThinking          bool
+	ThinkingMaxLength     int
 	ProgressRecentTools   int
 	StatusBar             StatusBar
 	FinalActions          []FinalAction
@@ -59,6 +61,8 @@ const (
 	MaxWorkersLimit            = 64
 	MaxQueueCapacityLimit      = 1024
 	DefaultProgressRecentTools = 5
+	DefaultThinkingMaxLength   = 1000
+	ThinkingMaxLengthLimit     = 2200
 )
 
 // fileConfig accepts quoted environment references in otherwise numeric fields.
@@ -76,6 +80,8 @@ type telegramFileConfig struct {
 	AllowedUsers        []any               `toml:"allowed_users"`
 	AllowedChats        []any               `toml:"allowed_chats"`
 	ProgressMode        string              `toml:"progress_mode"`
+	ShowThinking        bool                `toml:"show_thinking"`
+	ThinkingMaxLength   any                 `toml:"thinking_max_length"`
 	ProgressRecentTools any                 `toml:"progress_recent_tools"`
 	StatusBar           statusBarFileConfig `toml:"status_bar"`
 	FinalActions        []FinalAction       `toml:"final_actions"`
@@ -146,6 +152,7 @@ func load(path, baseDir string) (Config, error) {
 		Telegram: telegramFileConfig{
 			Token:               "${OMP_TELEGRAM_BOT_TOKEN}",
 			ProgressRecentTools: int64(DefaultProgressRecentTools),
+			ThinkingMaxLength:   int64(DefaultThinkingMaxLength),
 		},
 		OMP: ompFileConfig{
 			Binary:      "omp",
@@ -364,6 +371,15 @@ func load(path, baseDir string) (Config, error) {
 		return c, errors.New("telegram.progress_recent_tools must be between 1 and 100")
 	}
 	c.ProgressRecentTools = int(recentTools)
+	c.ShowThinking = raw.Telegram.ShowThinking
+	thinkingLength, err := integer(raw.Telegram.ThinkingMaxLength, "telegram.thinking_max_length")
+	if err != nil {
+		return c, err
+	}
+	if thinkingLength < 1 {
+		return c, errors.New("telegram.thinking_max_length must be positive")
+	}
+	c.ThinkingMaxLength = int(min(thinkingLength, ThinkingMaxLengthLimit))
 	switch progressMode {
 	case "off", "typing-only", "summary", "verbose":
 		c.ProgressMode = progressMode

@@ -97,6 +97,8 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `telegram.token` | Telegram bot token. Prefer an environment reference. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | Required numeric ID allowlists. Values may be literal integers or comma-separated environment values. |
 | `telegram.progress_mode` | Live task progress: `off`, `typing-only`, `summary`, or `verbose`. The default reads `OMP_TELEGRAM_PROGRESS_MODE`; empty or invalid values fall back to `summary`. See [Progress UI](#progress-ui). |
+| `telegram.show_thinking` | Show the thinking phase and available provider summaries in `summary` and `verbose` progress. Default: `false`. |
+| `telegram.thinking_max_length` | Maximum length of the visible thinking summary in UTF-16 units. Default: `1000`. Must be positive. Values above `2200` use `2200`. |
 | `telegram.progress_recent_tools` | Maximum completed tools retained in verbose Recent history. Default: `5`; range: `1..100`. Display may show fewer to fit Telegram's message limit. |
 | `telegram.final_actions` | Optional ordered completion shortcuts `{ label, command }`. Omitted or `[]` disables them. At most six buttons; labels are nonempty, single-line and at most 64 UTF-16 units. Commands are one slash invocation with optional literal fixed arguments and no controls or line breaks. See [Completion shortcuts](#completion-shortcuts). |
 | `telegram.status_bar.progress`, `.intermediate`, `.final` | Ordered field arrays for Progress, intermediate assistant messages, and final results. Nested arrays group fields with spaces; outer items use ` \| `. `[]` disables that header. Omitted `intermediate` defaults to `[]`; `progress` and `final` default to `["status", ["thinking", "model", "fast"], "context", "speed"]`. See [Status bars](#status-bars). |
@@ -416,6 +418,8 @@ Very large output or many replies may be truncated with an explicit notice. OMP'
 - `typing-only` disables progress messages but keeps typing actions.
 - `summary` shows active tools, task state, and the current assistant text preview.
 - `verbose` additionally shows recent observable tool activity. Tool details are unredacted and may contain credentials or private content visible to everyone who can read the conversation.
+
+Set `show_thinking = true` under `[telegram]` to show **Thinking...** during reported thinking phases. The preview preserves line breaks in provider-marked summaries, skips blank lines and starts each new block on the next line. The preview drops whole lines from the top to fit `thinking_max_length`. Only if the newest line alone exceeds the limit does it show just the end of that line. The summary clears when output or a tool call begins. Everyone in the conversation can see the summaries. Without a marked summary, only the phase appears. This does not change `/thinking` or add text to formal replies.
 
 Progress appears after about three seconds and includes **Stop | Follow-up** in one row. **Stop** cancels the current task; **Follow-up** opens a reply prompt without pausing or steering it. With the `status` field selected, its **⚙️** marker shares the first line with available status fields. `/stop` also clears waiting tasks. Progress updates and cleanup are best-effort and do not delay formal replies. `progress_mode = "off"` and `"typing-only"` create neither button.
 
