@@ -648,10 +648,19 @@ func TestAutoresearchToggleResultWaitsForAcceptance(t *testing.T) {
 	w, _, trace := researchWorker(t, "autoresearch")
 	nativeRPC(t, w, "fixture_research_control_hold", map[string]any{"phase": "prompt"})
 	nativeInput(t, w, 100, "/autoresearch", false)
+	// The fixture holds the ACK but emits the correlated local result first.
+	// Wait for its arrival, not for replay, which must wait for the ACK.
 	nativeUntil(t, w, func() bool {
-		return w.research.control != nil && w.research.control.phase == "acceptance"
+		p := w.pendingSubmission
+		if p == nil || len(p.held) == 0 {
+			return false
+		}
+		var e rpcEvent
+		err := json.Unmarshal(p.held[len(p.held)-1], &e)
+		requireStoreOK(t, err)
+		return e.Type == "prompt_result" && e.ID == w.rootRequestID
 	})
-	if queueState(t, w, 100) != "submitted" || w.research.control.accepted {
+	if queueState(t, w, 100) != "submitted" || w.research.accepted || w.research.enabled {
 		t.Fatal("local toggle result completed the submission before acceptance")
 	}
 	nativeRPC(t, w, "fixture_research_control_release", nil)

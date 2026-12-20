@@ -99,7 +99,31 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	}
 	binding, client := w.binding, w.client
 
+	// This isolated session has no unsolicited runs. Read the ACK first on
+	// purpose: operationReturned drains the reader's prefix, regardless of
+	// which channel became ready first. Compare ordinals on the same client.
+	checkPromptStart := func(id int64) {
+		t.Helper()
+		until(func() bool { return w.pendingSubmission != nil && w.active == id })
+		before, requestID := w.rpcEventsConsumed, w.rootRequestID
+		ack := waitOperation(t, w)
+		if ack.kind != "prompt" || ack.active != id || ack.clientID != w.client.ID() || ack.err != nil {
+			t.Fatalf("task %d: expected successful prompt ACK, got kind=%s active=%d success=%t", id, ack.kind, ack.active, ack.err == nil)
+		}
+		w.operationReturned(ack)
+		until(func() bool { return w.rpcLastAgentStart > before })
+		start := w.rpcLastAgentStart
+		t.Logf("task %d: ACK event prefix=%d, agent_start ordinal=%d", id, ack.events, start)
+		if start <= ack.events {
+			t.Fatalf("task %d: ordinary agent_start preceded its successful prompt ACK", id)
+		}
+		if w.active != id || w.rootRequestID != requestID || w.externalTurn || w.client.ID() != ack.clientID {
+			t.Fatalf("task %d: ordinary agent_start lost its submitted root", id)
+		}
+	}
+
 	input(100, "smoke root")
+	checkPromptStart(100)
 	until(func() bool { return provider.count() == 1 && !w.rpcOperationActive })
 	if w.active != 100 || !w.busy || queueState(t, w, 100) != "submitted" {
 		t.Fatal("prompt acceptance was confused with task completion")
@@ -118,6 +142,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		}
 	}
 	close(provider.root)
+	checkPromptStart(101)
 	until(func() bool { return queueState(t, w, 101) == "done" })
 	for id, want := range map[int64]string{100: "root-complete", 101: "followup-complete"} {
 		if queueState(t, w, id) != "done" || researchBody(t, w, id) != want {
@@ -182,6 +207,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 		t.Fatal("stop did not cancel active and queued work")
 	}
 	input(303, "smoke resumed")
+	checkPromptStart(303)
 	until(func() bool { return queueState(t, w, 303) == "done" })
 	if w.client == stoppedClient || !sameBindingIdentity(binding, w.binding) || provider.count() != 6 {
 		t.Fatal("stop/resume changed session identity or replayed old work")
@@ -482,7 +508,7 @@ func realOMPUntil(t *testing.T, w *worker, provider *realOMPProvider, ready func
 			if !ok {
 				t.Fatal("native RPC stream closed before contract completion")
 			}
-			w.event(event)
+			w.ingestEvent(event)
 		case <-w.ctx.Done():
 			t.Fatal("real OMP smoke context ended")
 		case <-timer.C:

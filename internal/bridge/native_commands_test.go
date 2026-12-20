@@ -58,7 +58,7 @@ func nativeUntil(t *testing.T, w *worker, ready func() bool) {
 			if !ok {
 				w.failed()
 			} else {
-				w.event(raw)
+				w.ingestEvent(raw)
 			}
 		case <-timer.C:
 			t.Fatal("native command actor did not reach expected state")

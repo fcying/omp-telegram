@@ -45,7 +45,7 @@ func findSessionFileByID(dir, id string) string {
 	suffix := "_" + strings.ToLower(id) + ".jsonl"
 	exact := strings.ToLower(id) + ".jsonl"
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if !entry.Type().IsRegular() {
 			continue
 		}
 		name := strings.ToLower(entry.Name())
@@ -81,12 +81,12 @@ func sessionContinuesFrom(file, requestedID string) bool {
 
 // sessionFileContinuesFrom reports whether file is target or a continuation
 // forked from the session saved at target.
-func sessionFileContinuesFrom(file, target string) bool {
-	if target == "" {
+func sessionFileContinuesFrom(file, target, targetID string) bool {
+	if target == "" || targetID == "" {
 		return false
 	}
-	return sessionChainMatches(file, func(_, path string) bool {
-		return sameSessionFile(path, target)
+	return sessionChainMatches(file, func(id, path string) bool {
+		return strings.EqualFold(id, targetID) && sameSessionFile(path, target)
 	})
 }
 
@@ -105,11 +105,10 @@ func sessionChainMatches(file string, match func(id, path string) bool) bool {
 			return false
 		}
 		seen[key] = true
-		parent := header.ParentSession
-		if parent == "" {
-			parent = header.ContinuationOf
-		}
-		if parent == "" {
+		// Ordinary user forks also have parentSession. Only continuationOf
+		// authorizes following the conversation to a different file.
+		parent := header.ContinuationOf
+		if parent == "" || header.ParentSession != "" && !strings.EqualFold(header.ParentSession, parent) {
 			return false
 		}
 		file = findSessionFileByID(filepath.Dir(file), parent)
