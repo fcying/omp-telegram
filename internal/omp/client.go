@@ -30,6 +30,43 @@ const (
 var errQueueOverflow = errors.New("omp: RPC byte budget exceeded; execution state uncertain")
 var errAskDialogUnsupported = errors.New("omp: native Ask dialog unsupported")
 
+// CommandRejection reports an RPC command that omp refused without starting work.
+type CommandRejection struct {
+	Command string
+	Code    string
+	Message string
+}
+
+// Error stays generic: rejection diagnostics can carry provider or request data.
+func (e *CommandRejection) Error() string {
+	return "omp: RPC command rejected"
+}
+
+// IsBusyRejection reports a prompt omp refused before admission because the
+// session was already processing another turn. Only the prompt command can
+// authorize an automatic requeue; other commands keep their failure semantics.
+func IsBusyRejection(err error) bool {
+	var rejection *CommandRejection
+	if !errors.As(err, &rejection) || rejection == nil {
+		return false
+	}
+	if rejection.Command != "prompt" {
+		return false
+	}
+	if rejection.Code == "session_busy" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(rejection.Message), "already processing")
+}
+
+func rejectionMessage(raw json.RawMessage) string {
+	var message string
+	if len(raw) == 0 || json.Unmarshal(raw, &message) != nil {
+		return ""
+	}
+	return message
+}
+
 // byteBudget shares one occupancy snapshot between the reader and event forwarder.
 // Low bits hold frame/event credit until delivery; the high flag tracks bytes
 // read into bufio, including incomplete physical lines, without charging credit.
@@ -672,6 +709,12 @@ func (c *Client) CallWithEventBoundary(ctx context.Context, typeName string, fie
 	return c.CallWithEventCutoff(ctx, typeName, fields, nil)
 }
 
+// CallWithIDAndEventBoundary is CallWithEventBoundary with a pre-reserved correlation ID.
+func (c *Client) CallWithIDAndEventBoundary(ctx context.Context, id, typeName string, fields map[string]any) (json.RawMessage, uint64, error) {
+	got := c.call(ctx, id, typeName, fields, nil)
+	return got.data, got.events, got.err
+}
+
 // CallWithEventCutoff is like CallWithEventBoundary, but also publishes the
 // count to cutoff before the result or any subsequent Event becomes visible.
 // cutoff may be nil.
@@ -727,6 +770,7 @@ type envelope struct {
 	Success  *bool            `json:"success"`
 	Data     json.RawMessage  `json:"data"`
 	Error    json.RawMessage  `json:"error"`
+	Code     string           `json:"code"`
 	Terminal terminalMetadata `json:"isTerminal"`
 }
 
@@ -1033,7 +1077,7 @@ func (c *Client) readLoop() {
 						rejection = goalAdmissionRejection(env.Error)
 					}
 					if rejection == nil {
-						rejection = errors.New("omp: RPC command rejected")
+						rejection = &CommandRejection{Command: env.Command, Code: env.Code, Message: rejectionMessage(env.Error)}
 					}
 					response.err = &classifiedError{kind: "rejected", err: rejection}
 				}

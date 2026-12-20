@@ -103,14 +103,14 @@ func (w *worker) restoreBinding() {
 	if !w.binding.Interrupted {
 		return
 	}
-	if err := w.b.db.SetInterrupted(w.binding, false); err != nil {
-		w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "clear_interrupted", "error_kind", "persistence")
+	parts := telegram.SplitForTelegram(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted), telegram.MaxMessageUTF16)
+	if err := w.b.db.EnqueueInterruptedNotice(w.binding, w.key.chat, w.key.thread, parts); err != nil {
+		w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "interrupted_notice", "error_kind", "persistence")
 		w.b.fail(err)
 		w.cancel()
 		return
 	}
 	w.binding.Interrupted = false
-	w.say(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted))
 }
 
 func (b *Bridge) restoreWorkers(ctx context.Context, workers map[target]*worker) error {

@@ -86,6 +86,7 @@ type Input struct {
 	ID  int64
 	Raw json.RawMessage
 }
+
 type Output struct {
 	ID, InboxID, Chat, Thread, ReplyTo int64
 	Text                               string
@@ -525,6 +526,9 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 		}
 	}
 	now := time.Now().Unix()
+	if e = markSubmittedBindingsInterrupted(tx); e != nil {
+		return e
+	}
 	if _, e = tx.Exec(`UPDATE inbox SET state='uncertain',updated_at=? WHERE state='submitted';
  UPDATE inbox SET state='cancelled',updated_at=? WHERE state='pending' AND EXISTS(SELECT 1 FROM final_actions WHERE consumed=1 AND consumed_by=inbox.id);
  UPDATE outbox SET state='uncertain',updated_at=? WHERE state='sending';
@@ -536,6 +540,77 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 		return e
 	}
 	return tx.Commit()
+}
+
+// markSubmittedBindingsInterrupted durably records the conversations whose
+// prompt was already submitted when the previous daemon stopped abruptly.
+// The notice then survives another exit before it reaches the outbox.
+func markSubmittedBindingsInterrupted(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT raw FROM inbox WHERE state='submitted'")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type conversation struct{ chat, thread int64 }
+	var targets []conversation
+	seen := make(map[conversation]bool)
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		chat, thread, ok := updateConversation(raw)
+		if !ok {
+			continue
+		}
+		key := conversation{chat, thread}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		targets = append(targets, key)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if _, err := tx.Exec("UPDATE bindings SET interrupted=1 WHERE chat=? AND thread=? AND running=1", target.chat, target.thread); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// updateConversation resolves the conversation addressed by a supported
+// update. Callback-triggered tasks carry their chat and topic in
+// callback_query.message, so they are resolved the same way as messages.
+func updateConversation(raw []byte) (chat, thread int64, ok bool) {
+	var update struct {
+		Message *struct {
+			Chat struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+			MessageThreadID int64 `json:"message_thread_id"`
+		} `json:"message"`
+		CallbackQuery *struct {
+			Message *struct {
+				Chat struct {
+					ID int64 `json:"id"`
+				} `json:"chat"`
+				MessageThreadID int64 `json:"message_thread_id"`
+			} `json:"message"`
+		} `json:"callback_query"`
+	}
+	if json.Unmarshal(raw, &update) != nil {
+		return 0, 0, false
+	}
+	if update.Message != nil && update.Message.Chat.ID != 0 {
+		return update.Message.Chat.ID, update.Message.MessageThreadID, true
+	}
+	if update.CallbackQuery != nil && update.CallbackQuery.Message != nil && update.CallbackQuery.Message.Chat.ID != 0 {
+		return update.CallbackQuery.Message.Chat.ID, update.CallbackQuery.Message.MessageThreadID, true
+	}
+	return 0, 0, false
 }
 
 // Unknown legacy chats remain durable until their own inbox/outbox context identifies them.
@@ -930,6 +1005,22 @@ func (s *Store) FinishSubmitted(id int64, state InboxState) error {
 	}
 	if changed != 1 {
 		return fmt.Errorf("%w: %s", ErrInboxStateTransition, state)
+	}
+	return nil
+}
+
+// ReopenSubmission returns a submitted inbox row to pending after omp refused the prompt before admitting it.
+func (s *Store) ReopenSubmission(id int64) error {
+	result, err := s.DB.Exec("UPDATE inbox SET state='pending',updated_at=? WHERE id=? AND state='submitted'", time.Now().Unix(), id)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrInboxStateTransition
 	}
 	return nil
 }
@@ -1831,6 +1922,35 @@ func (s *Store) PendingStarts(bot int64) ([]StartIntent, error) {
 		intents = append(intents, intent)
 	}
 	return intents, rows.Err()
+}
+
+// EnqueueInterruptedNotice atomically queues the interruption notice and
+// clears the binding's interrupted marker, so the notice survives another
+// exit and is not enqueued twice.
+func (s *Store) EnqueueInterruptedNotice(b Binding, chat, thread int64, parts []string) error {
+	now := time.Now().Unix()
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec("UPDATE bindings SET interrupted=0 WHERE bot=? AND chat=? AND thread=? AND generation=? AND interrupted=1", b.Bot, b.Chat, b.Thread, b.Generation)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrStaleBinding
+	}
+	for _, part := range parts {
+		if _, err := tx.Exec("INSERT INTO outbox(chat,thread,text,state,created_at,updated_at,next_attempt_at,attempt_count) VALUES(?,?,?,'pending',?,?,?,0)", chat, thread, part, now, now, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Enqueue(chat, thread int64, text string) error {

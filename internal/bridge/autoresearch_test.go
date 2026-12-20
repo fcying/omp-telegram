@@ -48,6 +48,7 @@ func researchEventBarrier(t *testing.T, w *worker) {
 			var event struct{ Type, Method, Message string }
 			if json.Unmarshal(raw, &event) == nil && event.Type == "extension_ui_request" && event.Method == "notify" && event.Message == marker {
 				// This test-only marker must not consume the root's notice budget.
+				w.rpcEventsConsumed++
 				return
 			}
 			w.event(raw)
