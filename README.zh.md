@@ -97,6 +97,8 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `telegram.token` | Telegram bot token. 推荐引用环境变量. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | 必填的数字 ID 白名单. 可直接填写整数, 或引用逗号分隔的环境变量值. |
 | `telegram.progress_mode` | 任务实时进度: `off`, `typing-only`, `summary` 或 `verbose`. 默认读取 `OMP_TELEGRAM_PROGRESS_MODE`; 为空或非法时回退到 `summary`. 见[进度界面](#进度界面). |
+| `telegram.show_thinking` | 在 `summary` 和 `verbose` 进度消息中显示思考阶段和可用的模型思考摘要. 默认 `false`. |
+| `telegram.thinking_max_length` | 思考摘要显示长度上限, 按 UTF-16 代码单元计. 默认 `1000`, 必须为正整数, 超过 `2200` 时按 `2200` 处理. |
 | `telegram.progress_recent_tools` | verbose Recent 历史保留的已完成工具上限. 默认 `5`, 范围 `1..100`; 受 Telegram 消息长度限制, 实际显示可能更少. |
 | `telegram.final_actions` | 可选的有序完成快捷按钮 `{ label, command }`. 省略或 `[]` 关闭. 最多六项; 标签非空, 单行, 最多 64 个 UTF-16 单位. Command 是一个 slash invocation, 可带固定字面参数, 不能含控制字符或换行. 见[完成快捷按钮](#完成快捷按钮). |
 | `telegram.status_bar.progress`, `.intermediate`, `.final` | 按顺序选择 Progress, 中间 assistant 消息和最终结果的字段. 内层数组中的字段用空格分隔, 外层各项用 ` \| ` 分隔. `[]` 关闭对应状态栏. 未配置时 `intermediate` 默认 `[]`, `progress` 和 `final` 默认 `["status", ["thinking", "model", "fast"], "context", "speed"]`. 见[状态栏](#状态栏). |
@@ -415,6 +417,8 @@ Extensions 仍独立支持基于 questions 的 `ui.askDialog` 和 `set_ask_dialo
 - `typing-only` - 关闭 progress 消息, 但保留 typing action.
 - `summary` - 显示活动工具, 任务状态及当前 assistant 正文预览.
 - `verbose` - 额外显示近期可观察的工具活动. 工具详情不脱敏, 可能含有凭据或私人内容, 能查看对话的人都可见.
+
+在 `[telegram]` 下设置 `show_thinking = true`, 收到思考事件时显示 **正在思考...**. 思考摘要保留原有换行, 去掉空行, 不同块之间只换行一次. 超出 `thinking_max_length` 时从顶部整行移除旧内容. 只有最新一行本身超限时才截取该行末尾. 开始输出正文或调用工具时清空摘要. 能查看对话的人都能看到摘要. 如果模型服务没有明确标记摘要, 则只显示思考阶段. 此选项不改变 `/thinking` 等级, 也不向正式回复添加内容.
 
 Progress 延迟约三秒显示, 同一行带有 **Stop | Follow-up** 按钮. **Stop** 中止当前任务; **Follow-up (后续输入)** 打开回复提示, 不暂停也不 steer 当前任务. 选择 `status` 字段后, **⚙️** 标记与可用状态字段位于同一首行. `/stop` 还会清空等待任务. 进度更新和清理属于尽力而为, 不延迟正式回复. `progress_mode = "off"` 和 `"typing-only"` 时两个按钮都不创建.
 

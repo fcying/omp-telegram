@@ -3215,8 +3215,13 @@ func TestProgressOffKeepsInternalTextWithoutLiveDelivery(t *testing.T) {
 }
 
 func TestProgressTypingOnlySuppressesMessagesButSendsTyping(t *testing.T) {
-	w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{ProgressMode: "typing-only"}, tg: newTestTelegram(t)}), taskState: taskState{busy: true}})
-	w.ctx = context.Background()
+	w, f, _ := setupWorkspaceWorker(t)
+	w.b.cfg.ProgressMode = "typing-only"
+	w.b.cfg.ShowThinking = true
+	w.active, w.busy = 10, true
+	allowInitialProgress(w)
+	w.previewResult = make(chan previewResult, 1)
+	f.typingRequests = make(chan context.Context, 1)
 	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"checking bridge"}}`))
 	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"read-1","toolName":"read","args":{"path":"private"}}`))
 	w.event([]byte(`{"type":"tool_execution_update","toolCallId":"read-1","partialResult":"private output"}`))
@@ -3228,10 +3233,190 @@ func TestProgressTypingOnlySuppressesMessagesButSendsTyping(t *testing.T) {
 	if w.previewBusy || w.previewID != 0 || w.lastPreview != "" {
 		t.Fatal("typing-only mode started live progress delivery")
 	}
-	if w.lastTyping.IsZero() {
-		t.Fatal("typing-only mode did not send a typing action")
+	select {
+	case <-f.typingRequests:
+		w.stopTyping()
+	case <-time.After(time.Second):
+		t.Fatal("typing-only mode did not reach sendChatAction")
 	}
+	w.previewID = 42
+	w.flushPreview()
 	w.background.Wait()
+	if w.previewBusy || f.messageCount() != 0 {
+		t.Fatal("typing-only mode sent or edited a progress message")
+	}
+}
+
+const progressSummaryEvent = `{"type":"message_update","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"thinking","thinking":"Reviewing files","summary":true,"thinkingSignature":"signature"}]},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":1,"delta":"untrusted delta"}}`
+
+func TestProgressThinkingVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		mode             string
+		enabled, visible bool
+	}{
+		{"summary", false, false}, {"verbose", false, false},
+		{"summary", true, true}, {"verbose", true, true},
+		{"off", true, false}, {"typing-only", true, false},
+	} {
+		w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
+		w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = tc.mode, tc.enabled
+		w.event([]byte(progressSummaryEvent))
+		preview := w.renderProgress()
+		if strings.Contains(preview, "Thinking...") != tc.visible || strings.Contains(preview, "Reviewing files") != tc.visible || strings.Contains(preview, "private") || strings.Contains(preview, "signature") || strings.Contains(preview, "untrusted delta") {
+			t.Fatalf("mode %s, enabled %t: unexpected preview %q", tc.mode, tc.enabled, preview)
+		}
+	}
+}
+
+func TestProgressThinkingOnlyShowsMarkedSummary(t *testing.T) {
+	w, f, _ := setupWorkspaceWorker(t)
+	w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "summary", true
+	w.active, w.busy = 10, true
+	w.previewResult = make(chan previewResult, 1)
+	requireStoreOK(t, w.b.db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, w.b.db.Mark(10, "submitted"))
+	w.event([]byte(progressSummaryEvent))
+	sendRealtimePreview(t, w)
+	if !f.has(11, "Reviewing files") {
+		t.Fatal("provider summary missing from Telegram progress")
+	}
+	for _, block := range []string{
+		`{"type":"thinking","thinking":"private","summary":false}`,
+		`{"type":"thinking","thinking":"private"}`,
+		`{"type":"redactedThinking","thinking":"private","summary":true}`,
+	} {
+		w.event([]byte(`{"type":"message_update","message":{"role":"assistant","content":[` + block + `]},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"private"}}`))
+		preview := w.renderProgress()
+		if !strings.Contains(preview, "Thinking...") || strings.Contains(preview, "private") || strings.Contains(preview, "Reviewing files") {
+			t.Fatalf("expected only the thinking phase: %q", preview)
+		}
+	}
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","content":"private"}}`))
+	if strings.Contains(w.renderProgress(), "Thinking") {
+		t.Fatal("thinking phase survived thinking_end")
+	}
+	w.event([]byte(progressSummaryEvent))
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}`))
+	sendRealtimePreview(t, w)
+	if strings.Contains(w.lastPreview, "Thinking") || !strings.Contains(w.lastPreview, "answer") {
+		t.Fatalf("stale thinking preview after answer: %q", w.lastPreview)
+	}
+}
+
+func TestProgressThinkingGroupsAdjacentSummaries(t *testing.T) {
+	w, f, _ := setupWorkspaceWorker(t)
+	w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "summary", true
+	w.active, w.busy = 10, true
+	w.previewResult = make(chan previewResult, 1)
+	requireStoreOK(t, w.b.db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, w.b.db.Mark(10, "submitted"))
+	w.event([]byte(progressSummaryEvent))
+	first := sendRealtimePreview(t, w)
+	const snapshot = `{"type":"message_update","message":{"role":"assistant","content":[
+		{"type":"thinking","summary":true,"thinking":"previous phase"},
+		{"type":"text","text":"answer"},
+		{"type":"thinking","summary":true,"thinking":"Reviewing files"},
+		{"type":"thinking","summary":false,"thinking":"private"},
+		{"type":"thinking","summary":true,"thinking":"NEXT"},
+		{"type":"thinking","summary":true,"thinking":"future"}]},
+		"assistantMessageEvent":{"type":"thinking_delta","contentIndex":4}}`
+	w.event([]byte(strings.NewReplacer("NEXT", "", "thinking_delta", "thinking_start").Replace(snapshot)))
+	if w.renderProgress() != first.text {
+		t.Fatal("empty new block erased the previous summary")
+	}
+	for _, tc := range []struct{ next, want string }{
+		{"Checking", "Checking"},
+		{"Checking results", "Checking results"},
+		{`Checking\nresults again`, "Checking\nresults again"},
+		{`**Checking results**\n\n**Verifying**\r\n \t\r\n\r\n**Done**`, "<b>Checking results</b>\n<b>Verifying</b>\n<b>Done</b>"},
+		{`**One**\n\u00a0\n  **Two**`, "<b>One</b>\n<b>Two</b>"},
+	} {
+		w.event([]byte(strings.Replace(snapshot, "NEXT", tc.next, 1)))
+		edited := sendRealtimePreview(t, w)
+		if edited.created || edited.id != first.id {
+			t.Fatal("summary update replaced the progress message")
+		}
+		f.mu.Lock()
+		text := f.messages[len(f.messages)-1]["text"].(string)
+		f.mu.Unlock()
+		_, summary, _ := strings.Cut(text, "Thinking summary:\n")
+		if summary != "Reviewing files\n"+tc.want {
+			t.Fatalf("unexpected Telegram summary: %q", summary)
+		}
+	}
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start"}}`))
+	if strings.Contains(w.renderProgress(), "Reviewing files") {
+		t.Fatal("tool call retained the previous thinking run")
+	}
+}
+
+func TestProgressThinkingConfiguredLength(t *testing.T) {
+	for _, limit := range []int{1, 7, 1500, 2200} {
+		w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
+		w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "summary", true
+		w.b.cfg.ThinkingMaxLength = limit
+		want := strings.Repeat("x", limit-1) + "Z"
+		w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", "prefix"+want, 1)))
+		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+		if summary != want {
+			t.Fatalf("limit %d: unexpected rendered summary length %d", limit, utf16Length(summary))
+		}
+	}
+}
+
+func TestProgressThinkingIgnoresTrimmedWhitespaceInBudget(t *testing.T) {
+	w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
+	w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "summary", true
+	for _, tc := range []struct {
+		limit int
+		input string
+		want  string
+	}{
+		{7, `old\n    new`, "old\nnew"},
+		{6, `old\n    new`, "new"},
+		{7, `old  \r\n\t\u00a0new  `, "old\nnew"},
+	} {
+		w.b.cfg.ThinkingMaxLength = tc.limit
+		w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", tc.input, 1)))
+		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+		if summary != tc.want {
+			t.Fatalf("limit %d, input %q: got %q, want %q", tc.limit, tc.input, summary, tc.want)
+		}
+	}
+}
+
+func TestProgressThinkingTailAndReset(t *testing.T) {
+	w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
+	w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "verbose", true
+	const maxThinkingUnits = config.DefaultThinkingMaxLength
+	long := strings.Replace(progressSummaryEvent, "Reviewing files", "old prefix"+strings.Repeat("\U00010000", maxThinkingUnits)+"tail", 1)
+	w.event([]byte(long))
+	preview := w.renderProgress()
+	if !strings.Contains(preview, "tail") || strings.Contains(preview, "old prefix") || strings.Contains(preview, "\uFFFD") || utf16Length(w.progress.Thinking.summary) > maxThinkingUnits {
+		t.Fatalf("unbounded or damaged thinking preview: %q", preview)
+	}
+	newest := strings.Repeat("x", maxThinkingUnits-3)
+	multi := strings.Replace(progressSummaryEvent, `"thinking":"private"`, `"summary":true,"thinking":"old\uD800\uDC00"`, 1)
+	w.event([]byte(strings.Replace(multi, "Reviewing files", newest, 1)))
+	if w.progress.Thinking.summary != newest {
+		t.Fatal("summary retained part of an older block")
+	}
+	exact := strings.Replace(multi, `old\uD800\uDC00`, `\uD800\uDC00`, 1)
+	w.event([]byte(strings.Replace(exact, "Reviewing files", newest, 1)))
+	if w.progress.Thinking.summary != "\U00010000\n"+newest {
+		t.Fatal("summary dropped a complete line that fit exactly")
+	}
+	w.b.cfg.ThinkingMaxLength = 23
+	w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", `**Older heading**\n**Latest**\n**Done**`, 1)))
+	_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+	if summary != "<b>Latest</b>\n<b>Done</b>" {
+		t.Fatalf("expected only complete recent headings, got %q", summary)
+	}
+	w.event([]byte(`{"type":"auto_retry_start"}`))
+	w.event([]byte(`{"type":"auto_retry_end"}`))
+	if strings.Contains(w.renderProgress(), "Thinking") {
+		t.Fatal("retry reused the old thinking preview")
+	}
 }
 
 func TestProgressRenderingTracksConcurrentToolsAndLifecycle(t *testing.T) {
@@ -3574,7 +3759,7 @@ func TestProgressAssociationFailureDeletesSentMessage(t *testing.T) {
 }
 
 func TestProgressModeDoesNotChangeDurableCompletion(t *testing.T) {
-	for _, mode := range []string{"off", "summary", "verbose"} {
+	for _, mode := range []string{"off", "typing-only", "summary", "verbose"} {
 		t.Run(mode, func(t *testing.T) {
 			db, err := store.Open(t.TempDir())
 			if err != nil {
@@ -3590,6 +3775,8 @@ func TestProgressModeDoesNotChangeDurableCompletion(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{ProgressMode: mode}, db: db}), ctx: ctx, cancel: cancel, taskState: taskState{active: 10, busy: true}, confirms: map[string]confirmation{}})
+			w.b.cfg.ShowThinking = true
+			w.event([]byte(progressSummaryEvent))
 			w.stream.WriteString("answer")
 			w.finish()
 			output, err := db.NextOutput()

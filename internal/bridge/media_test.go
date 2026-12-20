@@ -417,9 +417,13 @@ func TestPhotoAlbumAggregatesIntoOneTask(t *testing.T) {
 		if message["message_id"] != nil {
 			continue
 		}
-		if text, ok := message["text"].(string); ok && strings.Contains(text, "\n\nanswer: ") {
-			_, body, _ := strings.Cut(text, "\n")
-			answers = append(answers, strings.TrimLeft(body, "\n"))
+		// The final header may arrive as an edit after the initial body-only send.
+		body, _ := message["text"].(string)
+		if !strings.HasPrefix(body, "answer: ") {
+			_, body, _ = strings.Cut(body, "\n\n")
+		}
+		if strings.HasPrefix(body, "answer: ") {
+			answers = append(answers, body)
 		}
 	}
 	f.mu.Unlock()

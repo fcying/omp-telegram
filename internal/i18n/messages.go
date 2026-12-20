@@ -353,6 +353,8 @@ var Msg = struct {
 	RunOmpReviewReviewArguments                                               Message
 	RunSafeDiagnostics                                                        Message
 	Running                                                                   Message
+	ThinkingPhase                                                             Message
+	ThinkingSummary                                                           Message
 	ToolRunningPhase                                                          Message
 	RunningTools                                                              Message
 	Runtime                                                                   Message
@@ -928,6 +930,8 @@ var Msg = struct {
 	RunOmpReviewReviewArguments:                  message("Run omp review: /review [arguments]", "执行 omp 审查: /review [参数]"),
 	RunSafeDiagnostics:                           message("Run safe diagnostics", "运行安全诊断"),
 	Running:                                      message("Running", "运行中"),
+	ThinkingPhase:                                message("Thinking...", "正在思考..."),
+	ThinkingSummary:                              message("Thinking summary:", "思考摘要:"),
 	ToolRunningPhase:                             message("Running tool...", "正在运行工具..."),
 	RunningTools:                                 message("Running tools...", "正在运行多个工具..."),
 	Runtime:                                      message("Runtime", "运行时"),

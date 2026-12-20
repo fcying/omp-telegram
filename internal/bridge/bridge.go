@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -439,7 +440,13 @@ type progressState struct {
 	RecentTools  []progressToolResult
 	EarlierTools int
 	Retrying     bool
+	Thinking     thinkingPreview
 	NativeStatus string
+}
+
+type thinkingPreview struct {
+	active  bool
+	summary string
 }
 
 type progressTool struct {
@@ -509,36 +516,39 @@ const (
 )
 
 type rpcEvent struct {
-	Type                  string                       `json:"type"`
-	ID                    string                       `json:"id"`
-	Status                string                       `json:"status"`
-	SessionSettled        *bool                        `json:"sessionSettled"`
-	Goal                  *nativeGoal                  `json:"goal"`
-	Method                string                       `json:"method"`
-	TargetID              string                       `json:"targetId"`
-	Arguments             json.RawMessage              `json:"arguments"`
-	ThinkingLevel         string                       `json:"thinkingLevel"`
-	Configured            *string                      `json:"configured"`
-	Title                 string                       `json:"title"`
-	Message               json.RawMessage              `json:"message"`
-	Text                  string                       `json:"text"`
-	Options               []string                     `json:"options"`
-	OptionDetails         []askOption                  `json:"optionDetails"`
-	Questions             []askQuestion                `json:"questions"`
-	HTML                  string                       `json:"html"`
-	Secret                bool                         `json:"secret"`
-	Placeholder           string                       `json:"placeholder"`
-	Prefill               *string                      `json:"prefill"`
-	AgentInvoked          *bool                        `json:"agentInvoked"`
-	IsTerminal            *bool                        `json:"isTerminal"`
-	Success               bool                         `json:"success"`
-	Command               string                       `json:"command"`
-	ToolName              string                       `json:"toolName"`
-	ToolCallID            string                       `json:"toolCallId"`
-	IsError               bool                         `json:"isError"`
-	AssistantMessageEvent struct{ Type, Delta string } `json:"assistantMessageEvent"`
-	Messages              []message                    `json:"messages"`
-	MessageCount          *int                         `json:"messageCount"`
+	Type                  string          `json:"type"`
+	ID                    string          `json:"id"`
+	Status                string          `json:"status"`
+	SessionSettled        *bool           `json:"sessionSettled"`
+	Goal                  *nativeGoal     `json:"goal"`
+	Method                string          `json:"method"`
+	TargetID              string          `json:"targetId"`
+	Arguments             json.RawMessage `json:"arguments"`
+	ThinkingLevel         string          `json:"thinkingLevel"`
+	Configured            *string         `json:"configured"`
+	Title                 string          `json:"title"`
+	Message               json.RawMessage `json:"message"`
+	Text                  string          `json:"text"`
+	Options               []string        `json:"options"`
+	OptionDetails         []askOption     `json:"optionDetails"`
+	Questions             []askQuestion   `json:"questions"`
+	HTML                  string          `json:"html"`
+	Secret                bool            `json:"secret"`
+	Placeholder           string          `json:"placeholder"`
+	Prefill               *string         `json:"prefill"`
+	AgentInvoked          *bool           `json:"agentInvoked"`
+	IsTerminal            *bool           `json:"isTerminal"`
+	Success               bool            `json:"success"`
+	Command               string          `json:"command"`
+	ToolName              string          `json:"toolName"`
+	ToolCallID            string          `json:"toolCallId"`
+	IsError               bool            `json:"isError"`
+	AssistantMessageEvent struct {
+		Type, Delta  string
+		ContentIndex *int `json:"contentIndex"`
+	} `json:"assistantMessageEvent"`
+	Messages     []message `json:"messages"`
+	MessageCount *int      `json:"messageCount"`
 }
 
 type message struct {
@@ -4388,6 +4398,7 @@ func (w *worker) rotatePreview(replyTo int64) {
 		}
 		w.previewCancel = nil
 	}
+	w.progress.Thinking = thinkingPreview{}
 	w.previewEpoch++
 	w.previewBusy = false
 	w.previewID = 0
@@ -4487,6 +4498,9 @@ func (w *worker) event(raw []byte) {
 	w.logLifecycle(e)
 	if w.researchControlEvent(e) {
 		return
+	}
+	if w.b.cfg.ShowThinking && !w.b.cfg.ProgressMessagesDisabled() && w.taskRunning() {
+		w.updateThinkingPreview(e)
 	}
 	switch e.Type {
 	case "command_output":
@@ -4866,6 +4880,92 @@ func progressToolLine(language i18n.Language, tool progressTool) string {
 	return i18n.Text(language, i18n.Msg.RunningTool, tool.Name)
 }
 
+func (w *worker) thinkingPreviewLimit() int {
+	if w.b.cfg.ThinkingMaxLength == 0 {
+		return config.DefaultThinkingMaxLength
+	}
+	return w.b.cfg.ThinkingMaxLength
+}
+
+func (w *worker) updateThinkingPreview(e rpcEvent) {
+	switch e.Type {
+	case "agent_start", "agent_end", "message_start", "message_end", "auto_retry_start", "tool_execution_start":
+		w.progress.Thinking = thinkingPreview{}
+	case "message_update":
+		if w.research.root && !w.research.roundOpen {
+			return
+		}
+		update := e.AssistantMessageEvent
+		switch update.Type {
+		case "thinking_start", "thinking_delta", "thinking_end":
+			w.progress.Thinking = thinkingPreview{
+				active:  update.Type != "thinking_end",
+				summary: visibleThinkingSummary(e.Message, update.ContentIndex, w.thinkingPreviewLimit()),
+			}
+		case "start", "text_start", "text_delta", "toolcall_start":
+			w.progress.Thinking = thinkingPreview{}
+		}
+	}
+}
+
+// Rebuild the current run from the full snapshot, not incremental deltas.
+// Each block must independently identify its text as a provider summary.
+func visibleThinkingSummary(raw json.RawMessage, index *int, limit int) string {
+	if index == nil || *index < 0 {
+		return ""
+	}
+	var snapshot struct {
+		Role    string
+		Content []struct {
+			Type     string
+			Summary  bool
+			Thinking string
+		}
+	}
+	err := json.Unmarshal(raw, &snapshot)
+	if err != nil || snapshot.Role != "assistant" || *index >= len(snapshot.Content) {
+		return ""
+	}
+	remaining := limit
+	var parts []string
+	for i := *index; i >= 0 && remaining > 0; i-- {
+		block := snapshot.Content[i]
+		if block.Type != "thinking" {
+			break
+		}
+		if !block.Summary {
+			continue
+		}
+		// Keep one newline between nonempty lines, including across blocks.
+		text := strings.TrimSpace(block.Thinking)
+		for text != "" && remaining > 0 {
+			lineStart := strings.LastIndexAny(text, "\r\n") + 1
+			line := strings.TrimSpace(text[lineStart:])
+			start := len(line)
+			for start > 0 {
+				r, size := utf8.DecodeLastRuneInString(line[:start])
+				remaining -= utf16.RuneLen(r)
+				if remaining < 0 {
+					break
+				}
+				start -= size
+			}
+			if remaining < 0 {
+				// Only the newest line may be clipped. Drop older lines whole.
+				if len(parts) == 0 {
+					return strings.Clone(strings.TrimSpace(line[start:]))
+				}
+				break
+			}
+			parts = append(parts, line)
+			remaining-- // Reserve the newline before the next older line.
+			text = strings.TrimSpace(text[:lineStart])
+		}
+	}
+	slices.Reverse(parts)
+	return strings.Join(parts, "\n")
+}
+
 func (w *worker) progressStatus() string {
 	switch {
 	case w.progress.Retrying:
@@ -4876,6 +4976,8 @@ func (w *worker) progressStatus() string {
 		return w.tr(i18n.Msg.RunningTools)
 	case len(w.progress.ActiveTools) == 1:
 		return w.tr(i18n.Msg.ToolRunningPhase)
+	case w.progress.Thinking.active:
+		return w.tr(i18n.Msg.ThinkingPhase)
 	case w.busy:
 		return w.tr(i18n.Msg.Running)
 	default:
@@ -4925,8 +5027,13 @@ func (w *worker) renderProgress() string {
 	if status := w.progressStatus(); status != "" {
 		sections = append(sections, w.tr(i18n.Msg.StatusValue, status))
 	}
-	verbose := w.b != nil && w.b.cfg.ProgressMode == "verbose"
 	detailBudget := max(0, maxToolDetailsUnits-utf16Length(nativeStatus))
+	if w.progress.Thinking.summary != "" {
+		summary := w.tr(i18n.Msg.ThinkingSummary) + "\n" + telegram.TailForTelegram(w.progress.Thinking.summary, w.thinkingPreviewLimit())
+		sections = append(sections, summary)
+		detailBudget = max(0, detailBudget-utf16Length(summary)-2)
+	}
+	verbose := w.b != nil && w.b.cfg.ProgressMode == "verbose"
 	active := sortedProgressTools(w.progress.ActiveTools)
 	if len(active) > 0 {
 		lines := []string{w.tr(i18n.Msg.Tools)}
