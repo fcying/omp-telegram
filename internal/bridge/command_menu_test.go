@@ -830,6 +830,59 @@ func TestCommandMenuCatalogInvalidationRestoresBootstrap(t *testing.T) {
 	}
 }
 
+func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
+	for _, language := range []i18n.Language{i18n.English, i18n.Chinese} {
+		menu := localizedCommands(nil, language)
+		help := commandHelp(testAppVersion, language)
+		if utf16Length(help) > telegram.MaxMessageUTF16 {
+			t.Fatal("command help exceeds a single Telegram message")
+		}
+		lines := strings.Split(help, "\n")
+		if len(lines) != len(menu)+2 {
+			t.Fatalf("unexpected /help entry count: %d", len(lines)-2)
+		}
+		for index, entry := range menu {
+			if !telegramMenuCommandName(entry.Command) || entry.Description == "" || utf16Length(entry.Description) > 256 {
+				t.Fatalf("invalid Telegram command: %+v", entry)
+			}
+			usage, _, hasUsage := strings.Cut(entry.Description, " - ")
+			prefix := "/" + entry.Command + " "
+			if !hasUsage {
+				prefix += "- "
+			}
+			if lines[index+2] != prefix+entry.Description {
+				t.Fatalf("menu and help disagree for /%s: %q", entry.Command, entry.Description)
+			}
+			switch entry.Command {
+			case "new":
+				if usage != "[name | path]" {
+					t.Fatalf("missing workspace name or path: %q", entry.Description)
+				}
+			case "migrate":
+				if usage != "[recover (old | <session-id> | <file>)]" {
+					t.Fatalf("ambiguous migration recovery target: %q", entry.Description)
+				}
+			case "followup":
+				if usage != "<message>" {
+					t.Fatalf("missing required message: %q", entry.Description)
+				}
+			case "export":
+				if usage != "[html] [session-id]" {
+					t.Fatalf("incorrect export arguments: %q", entry.Description)
+				}
+			case "goal":
+				if usage != "[objective | status | resume | off | drop]" {
+					t.Fatalf("missing goal operations: %q", entry.Description)
+				}
+			case "thinking":
+				if entry.Description != i18n.Text(language, i18n.Msg.ChooseThinkingLevelSession) {
+					t.Fatalf("picker-only command gained arguments: %q", entry.Description)
+				}
+			}
+		}
+	}
+}
+
 func TestLocalizedCommandMenusPreserveOpaqueNativeDescriptions(t *testing.T) {
 	native := []telegram.BotCommand{
 		{Command: "empty"},
@@ -851,7 +904,11 @@ func TestLocalizedCommandMenusPreserveOpaqueNativeDescriptions(t *testing.T) {
 				t.Fatalf("menu length = %d", len(commands))
 			}
 			for index, command := range botCommands {
-				want := telegram.BotCommand{Command: command.Command, Description: i18n.Text(language, command.Description)}
+				description := i18n.Text(language, command.Description)
+				if command.Usage != "" {
+					description = command.Usage + " - " + description
+				}
+				want := telegram.BotCommand{Command: command.Command, Description: description}
 				if commands[index] != want {
 					t.Fatalf("Bridge command = %#v, want %#v", commands[index], want)
 				}

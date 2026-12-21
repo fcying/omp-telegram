@@ -271,6 +271,8 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 
 The Telegram menu lists up to 100 bridge and native commands. Menu command names can contain only lowercase English letters, digits, and underscores. You can still type supported commands that aren't listed.
 
+The menu and `/help` show bridge arguments before the description: `<arg>` is required, `[arg]` is optional, and `a | b` means choose one. Do not type the brackets. `/help` lists only bridge commands. Native menu entries use specific argument hints when OMP provides them.
+
 **Command aliases:** The bridge replaces `-` with `_` in supported native command names for Telegram autocomplete. The original command still works. Arguments are not renamed.
 
 **Skills:** Type `/skill_` to find skills. For example, `/skill_ui_bin_builder build a gallery` runs `/skill:ui-bin-builder build a gallery`.

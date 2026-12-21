@@ -471,6 +471,65 @@ func TestCommandCatalogDescriptionNormalization(t *testing.T) {
 	}
 }
 
+func TestCommandCatalogMenuUsage(t *testing.T) {
+	raw := []byte(`{"commands":[
+		{"source":"builtin","name":"reload","aliases":["refresh"],"description":"Reload","input":{"hint":"[tree] [keep]"},"subcommands":[{"name":"tree"},{"name":"keep"}]},
+		{"source":"builtin","name":"session","description":"Manage session","input":{"hint":"[info|delete|pin [account]|unpin]"},"subcommands":[{"name":"info"},{"name":"delete"},{"name":"pin","usage":"[account]"},{"name":"unpin"}]},
+		{"source":"builtin","name":"mode","input":{"hint":"<subcommand>"},"subcommands":[{"name":"get"},{"name":"set","usage":"<name>"}],"description":"Mode"},
+		{"source":"file","name":"format","input":{"hint":"[json|text]"},"description":"Format"},
+		{"source":"builtin","name":"many","input":{"hint":"<subcommand>"},"subcommands":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"},{"name":"e"},{"name":"f"}],"description":"Many"},
+		{"source":"builtin","name":"only","input":{"hint":"[path]"}},
+		{"source":"skill","name":"skill:demo","input":{"hint":"arguments"},"description":"Original skill"},
+		{"source":"custom","name":"missing","description":"Original custom"},
+		{"source":"builtin","name":"unmarked","subcommands":[{"name":"get"},{"name":"set"}],"description":"Original summary"},
+		{"source":"builtin","name":"optional","input":{"hint":"[subcommand]"},"subcommands":[{"name":"get"},{"name":"set"}],"description":"Optional mode"},
+		{"source":"mcp_prompt","name":"broken","input":{"hint":42},"subcommands":false,"description":"Still callable"},
+		{"source":"extension","name":"denied","input":{"hint":"<hidden>"},"description":"Hidden"}
+	]}`)
+	commands, err := parseCommandCatalog(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := CommandCatalog{State: CatalogReady, commands: commands}
+	for name, want := range map[string]string{
+		"reload": "[tree] [keep] - Reload", "refresh": "[tree] [keep] - Reload",
+		"session":  "[info | pin [account] | unpin] - Manage session",
+		"unmarked": "Original summary", "optional": "[get | set] - Optional mode",
+		"mode": "<get | set <name>> - Mode", "format": "[json | text] - Format",
+		"many": "<subcommand> - Many", "only": "[path]",
+		"skill:demo": "Original skill", "missing": "Original custom", "broken": "Still callable", "denied": "",
+	} {
+		got := catalog.CommandDescription(name)
+		if got != want {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestCommandCatalogHintRefreshAndLength(t *testing.T) {
+	client := &Client{}
+	description := strings.Repeat("界", 255) + "𐐀"
+	payload := func(hint string) []byte {
+		return []byte(fmt.Sprintf(`{"commands":[{"name":"native","source":"builtin","description":%q,"input":{"hint":%q}}]}`, description, hint))
+	}
+	err := client.receiveCommandCatalogUpdate(payload("[first]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := client.CommandCatalog()
+	query := &commandCatalogQuery{epoch: before.Epoch, updateRevision: client.catalogUpdateRevision}
+	success := true
+	err = client.receiveCommandCatalogResponse(query, envelope{Success: &success, Data: payload("<second>")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := client.CommandCatalog()
+	got := after.CommandDescription("native")
+	if after.Revision <= before.Revision || !strings.HasPrefix(before.CommandDescription("native"), "[first] - ") || got != "<second> - "+strings.Repeat("界", 245) {
+		t.Fatalf("hint-only update lost its prefix or exceeded Telegram's bound: %q", got)
+	}
+}
+
 func TestCommandCatalogOptionalDescriptionsDoNotRejectCommands(t *testing.T) {
 	for _, description := range []string{"", `,"description":null`, `,"description":true`, `,"description":42`, `,"description":[]`, `,"description":{"text":"private"}`} {
 		commands, err := parseCommandCatalog([]byte(`{"commands":[{"name":"native","source":"file","aliases":["alias"]` + description + `}]}`))

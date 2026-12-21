@@ -2761,7 +2761,7 @@ func TestHelpVersionAndHiddenStartAlias(t *testing.T) {
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db, fatal: make(chan error, 1), version: testAppVersion}), key: target{chat: -10, thread: 11}, ctx: ctx, cancel: cancel})
 	w.handle(incoming{id: 1, msg: &telegram.Message{Text: "/help"}})
 	help, err := db.NextOutput()
-	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n\n/new - ") || strings.Contains(help.Text, "\n/start - ") {
+	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n\n/new [name | path] - ") || strings.Contains(help.Text, "\n/start - ") {
 		t.Fatalf("versioned help = %#v, err = %v", help, err)
 	}
 	requireStoreOK(t, db.MarkOutput(help.ID, store.OutboxSending))

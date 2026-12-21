@@ -271,6 +271,8 @@ Bridge 命令优先于 OMP 命令; 发给其他 bot 的命令会被忽略. Bridg
 
 Telegram 菜单最多列出 100 个 Bridge 和原生命令. 菜单中的命令名只能包含小写英文字母, 数字和下划线. 未列出但受支持的命令仍可手动输入.
 
+菜单和 `/help` 在 Bridge 命令说明前显示参数. `<arg>` 表示必选, `[arg]` 表示可选, `a | b` 表示二选一. 输入时不加括号. `/help` 只列出 Bridge 命令. 原生命令在 OMP 提供具体参数提示时显示用法.
+
 **命令别名:** Bridge 会把受支持原生命令名中的 `-` 替换为 `_`, 方便 Telegram 自动补全. 仍可手动输入原命令, 参数中的字符不会被替换.
 
 **Skill 调用:** 输入 `/skill_` 即可查找 Skill. 例如 `/skill_ui_bin_builder 帮我生成图库` 会执行 `/skill:ui-bin-builder 帮我生成图库`.
