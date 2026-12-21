@@ -621,33 +621,36 @@ const (
 	terminalCancelled
 )
 
-var botCommands = []struct {
+type bridgeCommand struct {
 	Command     string
+	Usage       string
 	Description i18n.Message
-}{
-	{Command: "new", Description: i18n.Msg.NewSessionNewNameProjectPath},
+}
+
+var botCommands = []bridgeCommand{
+	{Command: "new", Usage: "[name | path]", Description: i18n.Msg.NewSessionNewNameProjectPath},
 	{Command: "stop", Description: i18n.Msg.StopTaskClearQueue},
-	{Command: "followup", Description: i18n.Msg.QueuePromptAfterCurrentTask},
+	{Command: "followup", Usage: "<message>", Description: i18n.Msg.QueuePromptAfterCurrentTask},
 	{Command: "queue", Description: i18n.Msg.ShowCancelPendingBridgeTasks},
-	{Command: "resume", Description: i18n.Msg.ChoosePinOmpSessionWorkingDirectory},
-	{Command: "args", Description: i18n.Msg.SelectOMPArgumentPresetArgsNumber},
-	{Command: "review", Description: i18n.Msg.RunOmpReviewReviewArguments},
+	{Command: "resume", Usage: "[session-id]", Description: i18n.Msg.ChoosePinOmpSessionWorkingDirectory},
+	{Command: "args", Usage: "[number]", Description: i18n.Msg.SelectOMPArgumentPresetArgsNumber},
+	{Command: "review", Usage: "[arguments]", Description: i18n.Msg.RunOmpReviewReviewArguments},
 	{Command: "close", Description: i18n.Msg.CloseOmpKeepWorkspaceSession},
-	{Command: "export", Description: i18n.Msg.ExportOmpSessionExportHtmlSessionId},
-	{Command: "bindings", Description: i18n.Msg.ListSavedBindingsBindingsOld},
+	{Command: "export", Usage: "[html] [session-id]", Description: i18n.Msg.ExportOmpSessionExportHtmlSessionId},
+	{Command: "bindings", Usage: "[old]", Description: i18n.Msg.ListSavedBindingsBindingsOld},
 	{Command: "status", Description: i18n.Msg.ShowSessionModelContextSpeedQueue},
 	{Command: "doctor", Description: i18n.Msg.RunSafeDiagnostics},
-	{Command: "name", Description: i18n.Msg.NameOmpSessionNameTitle},
-	{Command: "title", Description: i18n.Msg.RenameTelegramTopicTitle},
-	{Command: "model", Description: i18n.Msg.ChooseCycleRoleModelProviderModel},
+	{Command: "name", Usage: "<name>", Description: i18n.Msg.NameOmpSessionNameTitle},
+	{Command: "title", Usage: "<title>", Description: i18n.Msg.RenameTelegramTopicTitle},
+	{Command: "model", Usage: "[provider/model]", Description: i18n.Msg.ChooseCycleRoleModelProviderModel},
 	{Command: "thinking", Description: i18n.Msg.ChooseThinkingLevelSession},
-	{Command: "fast", Description: i18n.Msg.ToggleNativeFastMode},
-	{Command: "goal", Description: i18n.Msg.GoalCommand},
-	{Command: "move", Description: i18n.Msg.MoveCurrentSessionWorkspace},
+	{Command: "fast", Usage: "[on | ultra | off]", Description: i18n.Msg.ToggleNativeFastMode},
+	{Command: "goal", Usage: "[objective | status | resume | off | drop]", Description: i18n.Msg.GoalCommand},
+	{Command: "move", Usage: "<absolute-path>", Description: i18n.Msg.MoveCurrentSessionWorkspace},
 	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle},
-	{Command: "handoff", Description: i18n.Msg.RunNativeHandoffHandoffInstructions},
-	{Command: "migrate", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile},
-	{Command: "lang", Description: i18n.Msg.Language.CommandDescription},
+	{Command: "handoff", Usage: "[instructions]", Description: i18n.Msg.RunNativeHandoffHandoffInstructions},
+	{Command: "migrate", Usage: "[recover (old | <session-id> | <file>)]", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile},
+	{Command: "lang", Usage: "[en | zh]", Description: i18n.Msg.Language.CommandDescription},
 	{Command: "help", Description: i18n.Msg.CommandHelp},
 }
 

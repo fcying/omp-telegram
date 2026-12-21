@@ -72,6 +72,14 @@ func knownBridgeCommand(command string) bool {
 	return false
 }
 
+func (c bridgeCommand) menuDescription(language i18n.Language) string {
+	description := i18n.Text(language, c.Description)
+	if c.Usage == "" {
+		return description
+	}
+	return c.Usage + " - " + description
+}
+
 func commandHelp(version string, language i18n.Language) string {
 	var help strings.Builder
 	help.WriteString("omp-telegram ")
@@ -83,8 +91,11 @@ func commandHelp(version string, language i18n.Language) string {
 		}
 		help.WriteByte('/')
 		help.WriteString(command.Command)
-		help.WriteString(" - ")
-		help.WriteString(i18n.Text(language, command.Description))
+		if command.Usage == "" {
+			help.WriteString(" -")
+		}
+		help.WriteByte(' ')
+		help.WriteString(command.menuDescription(language))
 	}
 	return help.String()
 }
@@ -96,7 +107,7 @@ func localizedCommands(native []telegram.BotCommand, language i18n.Language) []t
 		if len(commands) == 100 {
 			break
 		}
-		commands = append(commands, telegram.BotCommand{Command: command.Command, Description: i18n.Text(language, command.Description)})
+		commands = append(commands, telegram.BotCommand{Command: command.Command, Description: command.menuDescription(language)})
 	}
 	for _, command := range native {
 		if len(commands) == 100 {

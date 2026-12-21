@@ -253,6 +253,8 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 			Aliases     json.RawMessage `json:"aliases"`
 			Source      json.RawMessage `json:"source"`
 			Description json.RawMessage `json:"description"`
+			Input       json.RawMessage `json:"input"`
+			Subcommands json.RawMessage `json:"subcommands"`
 		} `json:"commands"`
 	}
 	if json.Unmarshal(data, &payload) != nil || payload.Commands == nil {
@@ -283,9 +285,10 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 		}
 		if executableCommand(info.source) {
 			var description string
-			if json.Unmarshal(command.Description, &description) == nil {
-				info.description = normalizeCommandDescription(description)
+			if len(command.Description) != 0 {
+				_ = json.Unmarshal(command.Description, &description)
 			}
+			info.description = commandMenuDescription(command.Name, description, command.Input, command.Subcommands)
 		}
 		commands[command.Name] = info
 		// Skill projection and the autoresearch exception only apply to canonical names.
@@ -313,6 +316,78 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 		}
 	}
 	return commands, nil
+}
+
+// Optional display metadata must never invalidate an executable command.
+func commandMenuDescription(name, description string, input, subcommands json.RawMessage) string {
+	description = normalizeCommandDescription(description)
+	var args struct {
+		Hint string `json:"hint"`
+	}
+	if len(input) != 0 {
+		_ = json.Unmarshal(input, &args)
+	}
+	hint := strings.TrimSpace(args.Hint)
+	// OMP supplies this generic placeholder even for skills with no arguments.
+	if hint == "arguments" {
+		hint = ""
+	}
+	// Session's native hint also advertises deletion, which the bridge refuses.
+	if name == "session" && strings.Contains(strings.ToLower(hint), "delete") {
+		switch {
+		case strings.HasPrefix(hint, "[") && strings.HasSuffix(hint, "]"):
+			hint = "[subcommand]"
+		case strings.HasPrefix(hint, "<") && strings.HasSuffix(hint, ">"):
+			hint = "<subcommand>"
+		default:
+			return description
+		}
+	}
+	if len(subcommands) != 0 {
+		hint = expandSubcommandHint(name, hint, subcommands)
+	}
+	if hint == "" || len(hint) > 256 {
+		return description
+	}
+	hint = normalizeCommandDescription(strings.ReplaceAll(hint, "|", " | "))
+	if hint == "" || hint == description || strings.HasPrefix(description, hint+" - ") {
+		return description
+	}
+	if description == "" {
+		return hint
+	}
+	return normalizeCommandDescription(hint + " - " + description)
+}
+
+// A list of choices alone does not tell us whether a subcommand is required.
+func expandSubcommandHint(name, hint string, raw json.RawMessage) string {
+	if hint != "<subcommand>" && hint != "[subcommand]" {
+		return hint
+	}
+	var choices []struct {
+		Name  string `json:"name"`
+		Usage string `json:"usage"`
+	}
+	err := json.Unmarshal(raw, &choices)
+	if err != nil || len(choices) > 5 {
+		return hint
+	}
+	var options []string
+	for _, choice := range choices {
+		option := strings.TrimSpace(choice.Name)
+		if option == "" || name == "session" && strings.EqualFold(option, "delete") {
+			continue
+		}
+		if choice.Usage != "" {
+			option += " " + choice.Usage
+		}
+		options = append(options, option)
+	}
+	list := strings.Join(options, " | ")
+	if list == "" || len(list) > 128 {
+		return hint
+	}
+	return strings.Replace(hint, "subcommand", list, 1)
 }
 
 // Normalize in one pass, retaining at most Telegram's 256 UTF-16 code units.

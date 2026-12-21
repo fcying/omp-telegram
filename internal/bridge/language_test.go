@@ -24,12 +24,12 @@ func latestLanguageOutput(t *testing.T, w *worker) string {
 func TestLanguageCommandDefaultsAndPersistenceFailure(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	command("/help")
-	if got := latestLanguageOutput(t, w); !strings.Contains(got, "/lang - Set global language") {
+	if got := latestLanguageOutput(t, w); !strings.Contains(got, "/lang [en | zh] - Set global language") {
 		t.Fatalf("unconfigured help is not English: %q", got)
 	}
 	command("/lang zh")
 	command("/help")
-	if got := latestLanguageOutput(t, w); !strings.Contains(got, "/lang - 设置全局语言") {
+	if got := latestLanguageOutput(t, w); !strings.Contains(got, "/lang [en | zh] - 设置全局语言") {
 		t.Fatalf("help did not switch language: %q", got)
 	}
 	command("/lang invalid")
@@ -54,17 +54,17 @@ func TestLanguageCommandDefaultsAndPersistenceFailure(t *testing.T) {
 func TestGlobalLanguageReachesExistingWorkersAndSurvivesRestart(t *testing.T) {
 	d := newRecoveryDaemon(t, 1)
 	d.command(22, "/help")
-	waitFor(t, func() bool { return d.fake.has(22, "/lang - Set global language") })
+	waitFor(t, func() bool { return d.fake.has(22, "/lang [en | zh] - Set global language") })
 	d.command(11, "/lang zh")
 	d.command(22, "/help")
-	waitFor(t, func() bool { return d.fake.has(22, "/lang - 设置全局语言") })
+	waitFor(t, func() bool { return d.fake.has(22, "/lang [en | zh] - 设置全局语言") })
 	d.stop()
 	d.start()
 	d.command(33, "/help")
-	waitFor(t, func() bool { return d.fake.has(33, "/lang - 设置全局语言") })
+	waitFor(t, func() bool { return d.fake.has(33, "/lang [en | zh] - 设置全局语言") })
 	d.command(33, "/lang en")
 	d.command(11, "/help")
-	waitFor(t, func() bool { return d.fake.has(11, "/lang - Set global language") })
+	waitFor(t, func() bool { return d.fake.has(11, "/lang [en | zh] - Set global language") })
 	language, err := d.db.Language()
 	if err != nil || language != i18n.English {
 		t.Fatalf("global language = %q, %v", language, err)
