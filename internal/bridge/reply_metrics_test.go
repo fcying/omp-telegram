@@ -357,32 +357,35 @@ func TestSequentialReplyPreservesMarkdownAndUnicode(t *testing.T) {
 	}
 }
 
-func TestSequentialRepliesShareDisplayBudgetWithoutOrphanStatus(t *testing.T) {
+func TestTruncatedRepliesDoNotSuppressLaterBodies(t *testing.T) {
 	w, _, _, _ := replyStatusWorker(t)
-	for range maxFinalReplyMessages {
-		assistantMessage(t, w, strings.Repeat("x", telegram.MaxMessageUTF16))
+	start := 0
+	for _, text := range []string{
+		strings.Repeat("x", maxFinalReplyBytes+1),
+		strings.Repeat("y", telegram.MaxMessageUTF16*maxFinalReplyMessages),
+	} {
+		assistantMessage(t, w, text)
+		rows := researchReplies(t, w, 2)
+		parts := rows[start:]
+		assertReplyMetricsBudget(t, parts)
+		if len(parts) < 2 || parts[len(parts)-1] != replyTruncatedNotice || strings.Count(strings.Join(parts, "\n"), replyTruncatedNotice) != 1 {
+			t.Fatalf("oversized reply did not retain a body and one trailing notice: %d parts", len(parts))
+		}
+		if !strings.HasPrefix(replyBody(t, w, 2, start), text[:1]) || queueState(t, w, 2) != "submitted" {
+			t.Fatal("truncation lost the current reply or settled the task")
+		}
+		start = len(rows)
 	}
-	before := researchReplies(t, w, 2)
-	if queueState(t, w, 2) != "submitted" || strings.Count(strings.Join(before, "\n"), replyTruncatedNotice) != 1 {
-		t.Fatalf("display overflow settled task or omitted single notice: %d parts", len(before))
-	}
-	assistantMessage(t, w, "suppressed after overflow")
+	stoppedAssistantMessage(t, w, "Final summary")
 	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
 	awaitReplyStatus(t, w)
-	parts := researchReplies(t, w, 2)
-	assertReplyMetricsBudget(t, parts)
-	if queueState(t, w, 2) != "done" || len(parts) != len(before) || strings.Contains(strings.Join(parts, "\n"), "suppressed after overflow") {
-		t.Fatalf("overflow appended an orphan status or excess bodies: %d parts", len(parts))
+	rows := researchReplies(t, w, 2)
+	if len(rows) != start+1 || queueState(t, w, 2) != "done" {
+		t.Fatalf("missing or duplicated final reply after truncation: %d rows", len(rows))
 	}
-	for i := range before {
-		if parts[i] == before[i] {
-			continue
-		}
-		_, oldBody, oldHeader := strings.Cut(before[i], "\n\n")
-		_, newBody, newHeader := strings.Cut(parts[i], "\n\n")
-		if !oldHeader || !newHeader || oldBody != newBody {
-			t.Fatalf("final status rewrote immutable body part %d", i)
-		}
+	_, body := attachedReplyBody(t, rows[start])
+	if body != "Final summary" {
+		t.Fatalf("wrong final body after truncation: %q", body)
 	}
 }
 

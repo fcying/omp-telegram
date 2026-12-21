@@ -410,7 +410,7 @@ Dialogs that block OMP startup before connection are not supported: startup time
 
 Undo/rewind and redo, voice and transcription, automatic topic creation, and arbitrary terminal/editor interfaces are not supported. Native Ask, selection, confirmation, and plain-text input dialogs are supported as described above, but not every interactive tool approval is available remotely. Automatic approval is never enabled by the bridge.
 
-Very large output or many replies may be truncated with an explicit notice. OMP's native session history is not truncated.
+An oversized assistant reply is truncated with a notice. Later replies and the final summary have their own display limits. OMP's native session history is not truncated.
 
 ## Progress UI
 

@@ -399,35 +399,33 @@ func TestTerminalTruncationNoticeBodyReceivesLateQuota(t *testing.T) {
 	deliverReplies(t, w)
 }
 
-func TestBudgetExhaustedNoticeKeepsEarlierBodyTarget(t *testing.T) {
+func TestLongTaskKeepsFinalHeaderOnLatestReply(t *testing.T) {
 	for _, terminalOnly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("terminalOnly=%t", terminalOnly), func(t *testing.T) {
 			w, _, _, _ := replyStatusWorker(t)
 			w.b.cfg.StatusBar = config.StatusBar{Progress: [][]string{}, Intermediate: [][]string{}, Final: [][]string{{"status"}}}
-			for range maxFinalReplyMessages - 2 {
-				stoppedAssistantMessage(t, w, "body")
+			for range maxFinalReplyMessages {
+				stoppedAssistantMessage(t, w, "progress")
 			}
-			target := w.assistantDelivery.statusOutboxID
 			if terminalOnly {
-				endStatusBarBody(t, w, "over budget", "fixture")
+				endStatusBarBody(t, w, "summary", "fixture")
 			} else {
-				stoppedAssistantMessage(t, w, "over budget")
-				if w.assistantDelivery.statusOutboxID != target {
-					t.Fatal("synthetic notice replaced the earlier actual body target")
-				}
+				stoppedAssistantMessage(t, w, "summary")
 				w.event([]byte(`{"type":"agent_end","messages":[]}`))
 			}
 			awaitReplyStatus(t, w)
-			var header, body string
-			var editable bool
-			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT header,text,header_editable FROM outbox WHERE inbox_id=2 ORDER BY id DESC LIMIT 1").Scan(&header, &body, &editable))
-			if header != "" || body != w.tr(i18n.Msg.ReplyTruncated) || editable {
-				t.Fatalf("synthetic notice became the final header target: %q/%q/%t", header, body, editable)
-			}
-			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT header,text FROM outbox WHERE id=?", target).Scan(&header, &body))
 			rows := researchReplies(t, w, 2)
-			if header != assistantCompletedIcon || body != "body" || len(rows) != maxFinalReplyMessages-1 || queueState(t, w, 2) != "done" {
-				t.Fatalf("budget exhaustion lost earlier target, duplicated body or orphaned header: %q", rows)
+			if len(rows) != maxFinalReplyMessages+1 || queueState(t, w, 2) != "done" {
+				t.Fatalf("long task lost or duplicated replies: %q", rows)
+			}
+			for _, row := range rows[:maxFinalReplyMessages] {
+				if row != "progress" {
+					t.Fatalf("unexpected intermediate reply: %q", row)
+				}
+			}
+			header, body := attachedReplyBody(t, rows[maxFinalReplyMessages])
+			if header != assistantCompletedIcon || body != "summary" {
+				t.Fatalf("final header missed the summary: %q/%q", header, body)
 			}
 		})
 	}

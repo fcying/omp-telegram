@@ -87,8 +87,7 @@ func TestFinalActionsSuccessUsesLastHeaderlessBodySplit(t *testing.T) {
 func TestFinalActionsNeverTargetTruncationNotice(t *testing.T) {
 	w, _, _, _ := replyStatusWorker(t)
 	configureFinalActionFixture(w)
-	w.assistantDelivery.queuedParts = maxFinalReplyMessages - 3
-	w.stream.WriteString(strings.Repeat("x", telegram.MaxMessageUTF16*2))
+	w.stream.WriteString(strings.Repeat("x", telegram.MaxMessageUTF16*maxFinalReplyMessages))
 	w.finish()
 	rows, err := w.b.db.DB.Query("SELECT text,assistant_body,final_actions FROM outbox WHERE inbox_id=2 ORDER BY id")
 	requireStoreOK(t, err)
@@ -115,7 +114,7 @@ func TestFinalActionsNeverTargetTruncationNotice(t *testing.T) {
 		}
 	}
 	requireStoreOK(t, rows.Err())
-	if bodies != 1 || notices != 1 || buttons != 1 {
+	if bodies != maxFinalReplyMessages-2 || notices != 1 || buttons != 1 {
 		t.Fatalf("bounded body/notice/action counts = %d/%d/%d", bodies, notices, buttons)
 	}
 }
