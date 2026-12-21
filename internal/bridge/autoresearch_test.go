@@ -119,6 +119,15 @@ func TestAutoresearchMenuOnlyAllowsExactKnownExtension(t *testing.T) {
 			t.Fatal("autoresearch exception allowed another extension or alias")
 		}
 	}
+	for _, source := range []string{"file", "custom"} {
+		nativeRPC(t, w, "fixture_catalog_update", map[string]any{"sourceName": "autoresearch", "source": source})
+		w.commandCatalogUpdated()
+		// A regular file/custom alias is independent of the reserved entry point.
+		awaitNativeMenu(t, requests, w.key.chat, "foo", "native_agent", "native_local", "research_alias", "session")
+		nativeRPC(t, w, "fixture_catalog_update", map[string]any{"sourceName": "autoresearch", "source": "extension"})
+		w.commandCatalogUpdated()
+		awaitNativeMenu(t, requests, w.key.chat, "autoresearch", "foo", "native_agent", "native_local", "session")
+	}
 	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"sourceName": "autoresearch", "source": "unknown"})
 	w.commandCatalogUpdated()
 	awaitNativeMenu(t, requests, w.key.chat, "foo", "native_agent", "native_local", "session")

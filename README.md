@@ -232,7 +232,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/goal <objective>` | Start an OMP goal. Use `/goal status`, `/goal resume`, or `/goal off` to inspect, resume, or remove it. |
 | `/autoresearch [goal\|off\|clear]` | Control native autoresearch when advertised by OMP. See the safety and stopping behavior below. |
 | `/lang [en\|zh]` | Show the global Bridge interface language, or switch it to English or Chinese for all chats and topics. |
-| `/help` | Show help and the running bridge version (the same version as `-v`). |
+| `/help [command]` | Show Bridge commands and the running version (`-v`). Try `/help goal`, `/help /goal` or `/help reload` for one command. |
 
 On a topic's first session, the bridge attempts to use the workspace name as its title, adding `[thread ID]` for a known duplicate in the same chat. A successful `/title` prevents this automatic rename, including after worker recreation or restart. For a title set before this protection was introduced, repeat `/title` once after upgrading. Telegram cannot provide a complete topic list, so unobserved or manually renamed titles may cause missed collisions or unnecessary suffixes. Other topics are not renamed.
 
@@ -271,7 +271,7 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 
 The Telegram menu lists up to 100 bridge and native commands. Menu command names can contain only lowercase English letters, digits, and underscores. You can still type supported commands that aren't listed.
 
-The menu and `/help` show bridge arguments before the description: `<arg>` is required, `[arg]` is optional, and `a | b` means choose one. Do not type the brackets. `/help` lists only bridge commands. Native menu entries use specific argument hints when OMP provides them.
+The menu and `/help` show bridge arguments before the description: `<arg>` is required, `[arg]` is optional, and `a|b` means choose one. Do not type the brackets. For `/resume`, `/export`, and `/migrate recover`, `id` means the OMP session ID. `/help` lists only bridge commands. Detailed help also recognizes native commands and aliases in this topic's active session once its command list is ready. It does not start OMP or refresh the list. Starting a migration, switching sessions or changing the command list cancels pending native help. Retry with the current command name. A command in the shared chat menu may be unavailable here. Native entries use argument hints when OMP provides them.
 
 **Command aliases:** The bridge replaces `-` with `_` in supported native command names for Telegram autocomplete. The original command still works. Arguments are not renamed.
 
@@ -298,6 +298,7 @@ Use OMP with native goal RPC support and set `goal.enabled: true` and `goal.cont
 Goals use the selected OMP preset as-is, including its tools and extensions. No goal-specific preset is required.
 
 - `/goal` or `/goal status` reads the current goal, including while it runs.
+- Starting, resuming or removing a goal requires an idle session, an empty queue and autoresearch off.
 - `/stop` interrupts the running goal without removing it, clears the Telegram queue, and withdraws steering that OMP has not acted on. Use `/goal resume` to continue a paused goal.
 - To replace an unfinished goal, send `/goal off` (or `/goal drop`) while idle, wait for removal, then send `/goal <new objective>`. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
 - OMP may stop running without completing the objective. The Bridge reports that distinction and pauses a still-active goal before allowing queued work to run, so an unrelated prompt cannot restart it.

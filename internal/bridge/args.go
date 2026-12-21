@@ -368,7 +368,7 @@ func (w *worker) handleArgsCommand(arg string, user int64) {
 	index, err := strconv.Atoi(arg)
 	_, count := w.b.argsPresetSelection(w.key)
 	if !validNumber || err != nil || index < 1 || index > count {
-		w.say(w.tr(i18n.Msg.UsageArgsPresetNumberInvalidPresetNumber))
+		w.say(w.commandUsage("args"))
 		return
 	}
 	w.applyArgsPreset(index, 0)

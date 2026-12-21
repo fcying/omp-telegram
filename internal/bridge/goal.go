@@ -149,7 +149,7 @@ func (w *worker) handleGoalCommand(in incoming, arg string) {
 			}
 			catalog := client.CommandCatalog()
 			c.catalogRevision = catalog.Revision
-			if catalog.HasExtensionCommand("autoresearch") && catalog.HasExecutableCommand("autoresearch") {
+			if catalogSupportsResearch(catalog) {
 				modeCtx, modeCancel := context.WithTimeout(queryCtx, 5*time.Second)
 				defer modeCancel()
 				enabled, err := client.AutoresearchMode(modeCtx)

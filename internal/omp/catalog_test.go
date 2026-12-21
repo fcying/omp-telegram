@@ -476,7 +476,7 @@ func TestCommandCatalogMenuUsage(t *testing.T) {
 		{"source":"builtin","name":"reload","aliases":["refresh"],"description":"Reload","input":{"hint":"[tree] [keep]"},"subcommands":[{"name":"tree"},{"name":"keep"}]},
 		{"source":"builtin","name":"session","description":"Manage session","input":{"hint":"[info|delete|pin [account]|unpin]"},"subcommands":[{"name":"info"},{"name":"delete"},{"name":"pin","usage":"[account]"},{"name":"unpin"}]},
 		{"source":"builtin","name":"mode","input":{"hint":"<subcommand>"},"subcommands":[{"name":"get"},{"name":"set","usage":"<name>"}],"description":"Mode"},
-		{"source":"file","name":"format","input":{"hint":"[json|text]"},"description":"Format"},
+		{"source":"file","name":"format","input":{"hint":"[json  | text]"},"description":"Format | output"},
 		{"source":"builtin","name":"many","input":{"hint":"<subcommand>"},"subcommands":[{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"},{"name":"e"},{"name":"f"}],"description":"Many"},
 		{"source":"builtin","name":"only","input":{"hint":"[path]"}},
 		{"source":"skill","name":"skill:demo","input":{"hint":"arguments"},"description":"Original skill"},
@@ -493,15 +493,191 @@ func TestCommandCatalogMenuUsage(t *testing.T) {
 	catalog := CommandCatalog{State: CatalogReady, commands: commands}
 	for name, want := range map[string]string{
 		"reload": "[tree] [keep] - Reload", "refresh": "[tree] [keep] - Reload",
-		"session":  "[info | pin [account] | unpin] - Manage session",
-		"unmarked": "Original summary", "optional": "[get | set] - Optional mode",
-		"mode": "<get | set <name>> - Mode", "format": "[json | text] - Format",
+		"session":  "[info|pin [account]|unpin] - Manage session",
+		"unmarked": "Original summary", "optional": "[get|set] - Optional mode",
+		"mode": "<get|set <name>> - Mode", "format": "[json|text] - Format | output",
 		"many": "<subcommand> - Many", "only": "[path]",
 		"skill:demo": "Original skill", "missing": "Original custom", "broken": "Still callable", "denied": "",
 	} {
 		got := catalog.CommandDescription(name)
 		if got != want {
 			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestCommandCatalogCompactHintDeduplication(t *testing.T) {
+	input := json.RawMessage(`{"hint":"[on|off]"}`)
+	for description, want := range map[string]string{
+		"[on | off]":                "[on|off]",
+		"[on | off] - Select A | B": "[on|off] - Select A | B",
+		"[on|off] - Select A | B":   "[on|off] - Select A | B",
+		"Select A | B":              "[on|off] - Select A | B",
+	} {
+		got := commandMenuDescription("mode", description, input, nil)
+		if got != want {
+			t.Errorf("menu for %q = %q, want %q", description, got, want)
+		}
+	}
+}
+
+func TestCommandCatalogFitsDescriptionAfterHintDeduplication(t *testing.T) {
+	input := json.RawMessage(`{"hint":"[on|off]"}`)
+	body := strings.Repeat("界", 245)
+	got := commandMenuDescription("mode", "[on | off] - "+body+"extra", input, nil)
+	if got != "[on|off] - "+body {
+		t.Fatalf("deduplication lost the end of the description: %q", got)
+	}
+	for _, size := range []int{252, 253, 254, 255, 256} {
+		hint := strings.Repeat("x", size)
+		input, err := json.Marshal(map[string]string{"hint": hint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := commandMenuDescription("mode", "𐐀text", input, nil)
+		if got != hint {
+			t.Fatalf("%d-unit hint left a separator without a complete character: %q", size, got)
+		}
+	}
+}
+
+func TestCommandCatalogSessionDeleteIsAnExactOption(t *testing.T) {
+	choices := json.RawMessage(`[{"name":"delete"},{"name":"undelete"},{"name":"delete-history"}]`)
+	for _, hint := range []string{"[subcommand]", "[DELETE|undelete|delete-history]", "[undelete|delete-history]"} {
+		input, err := json.Marshal(map[string]string{"hint": hint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		metadata := choices
+		if hint == "[undelete|delete-history]" {
+			metadata = nil
+		}
+		got := commandMenuDescription("session", "Session", input, metadata)
+		if got != "[undelete|delete-history] - Session" {
+			t.Errorf("hint %q: %q", hint, got)
+		}
+	}
+}
+
+func TestCommandCatalogSessionDescriptionDoesNotRestoreDelete(t *testing.T) {
+	input := json.RawMessage(`{"hint":"[info|delete|pin]"}`)
+	for description, want := range map[string]string{
+		"[info|delete|pin] - Manage session":       "[info|pin] - Manage session",
+		"[info | delete | pin] - Manage A | B":     "[info|pin] - Manage A | B",
+		"[info | delete | pin]\t-\nManage session": "[info|pin] - Manage session",
+		"[info|delete|pin]":                        "[info|pin]",
+		"[info|pin] - Manage session":              "[info|pin] - Manage session",
+		"Manage A | B":                             "[info|pin] - Manage A | B",
+	} {
+		got := commandMenuDescription("session", description, input, nil)
+		if got != want {
+			t.Errorf("description %q: got %q, want %q", description, got, want)
+		}
+	}
+}
+
+func TestCommandCatalogSessionExpandedDescription(t *testing.T) {
+	choices := json.RawMessage(`[{"name":"info"},{"name":"delete"},{"name":"pin"}]`)
+	for _, tc := range []struct{ hint, description, want string }{
+		{"[subcommand]", "[info|delete|pin] - Manage session", "[info|pin] - Manage session"},
+		{"<subcommand>", "<info | delete | pin> - Manage A | B", "<info|pin> - Manage A | B"},
+		{"[subcommand]", "[info|delete|pin]", "[info|pin]"},
+		{"[subcommand]", "[subcommand] - Manage session", "[info|pin] - Manage session"},
+		{"[subcommand]", "[info|pin] - Manage session", "[info|pin] - Manage session"},
+		{"[subcommand]", "See [info|delete|pin] in OMP", "[info|pin] - See [info|delete|pin] in OMP"},
+	} {
+		input, err := json.Marshal(map[string]string{"hint": tc.hint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := commandMenuDescription("session", tc.description, input, choices)
+		if got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.description, got, tc.want)
+		}
+	}
+}
+
+func TestCommandCatalogSessionExpandedUsagePreservesArguments(t *testing.T) {
+	choices := json.RawMessage(`[{"name":"info"},{"name":"delete"},{"name":"pin","usage":"[account]"},{"name":"unpin"}]`)
+	input := json.RawMessage(`{"hint":"[subcommand]"}`)
+	got := commandMenuDescription("session", "[info | delete | pin [account] | unpin] - Manage session", input, choices)
+	if got != "[info|pin [account]|unpin] - Manage session" {
+		t.Fatalf("structured usage was duplicated or lost arguments: %q", got)
+	}
+}
+
+func TestCommandCatalogSessionWithoutStructuredOptions(t *testing.T) {
+	for _, tc := range []struct{ hint, raw, want string }{
+		{"[info|delete|pin|unpin]", "", "[info|pin|unpin]"},
+		{"<delete | undelete | delete-history>", "[]", "<undelete|delete-history>"},
+		{"[info|DELETE]", "null", "[info]"},
+		{"[info|delete|pin [account]|unpin]", "", "[subcommand]"},
+		{"[delete]", "", "[subcommand]"},
+		{"[delete|a|b|c|d|e]", "", "[subcommand]"},
+		{"[info|delete|pin]", `false`, "[subcommand]"},
+		{"[info|delete|pin]", `[{"name":"info"},{"name":"delete"}]`, "[info]"},
+		{"[info|delete|pin]", `[{"name":"delete"}]`, "[subcommand]"},
+	} {
+		input, err := json.Marshal(map[string]string{"hint": tc.hint})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := commandMenuDescription("session", "Session", input, json.RawMessage(tc.raw))
+		if got != tc.want+" - Session" {
+			t.Errorf("%s with %q: got %q, want %q", tc.hint, tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCommandCatalogSubcommandLimitCountsFilteredEntries(t *testing.T) {
+	input := json.RawMessage(`{"hint":"[subcommand]"}`)
+	five := `[{"name":"delete"},{"name":"a"},{"name":"b"},{"name":"c"},{"name":"d"}`
+	for _, tc := range []struct{ extra, want string }{
+		{"", "[a|b|c|d] - Session"},
+		{`,{"name":"e"}`, "[subcommand] - Session"},
+		{strings.Repeat(`,{"name":"extra"}`, 4091), "[subcommand] - Session"},
+	} {
+		raw := json.RawMessage(five + tc.extra + "]")
+		got := commandMenuDescription("session", "Session", input, raw)
+		if got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestCommandCatalogHintUTF16Limits(t *testing.T) {
+	for _, char := range []string{"界", "𐐀"} {
+		width := len(utf16.Encode([]rune(char)))
+		hint := "[" + strings.Repeat(char, 254/width) + "]"
+		for _, suffix := range []string{"", "x"} {
+			input, err := json.Marshal(map[string]string{"hint": hint + suffix})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := hint
+			if suffix != "" {
+				want = "Original"
+			}
+			got := commandMenuDescription("native", "Original", input, nil)
+			if got != want {
+				t.Errorf("hint at %d units: got %q, want %q", 256+len(suffix), got, want)
+			}
+		}
+		option := strings.Repeat(char, 128/width)
+		input := json.RawMessage(`{"hint":"[subcommand]"}`)
+		for _, suffix := range []string{"", "x"} {
+			choices, err := json.Marshal([]map[string]string{{"name": option + suffix}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "[" + option + "] - Select"
+			if suffix != "" {
+				want = "[subcommand] - Select"
+			}
+			got := commandMenuDescription("native", "Select", input, choices)
+			if got != want {
+				t.Errorf("choices at %d units: got %q, want %q", 128+len(suffix), got, want)
+			}
 		}
 	}
 }

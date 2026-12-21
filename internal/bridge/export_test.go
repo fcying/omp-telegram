@@ -1224,7 +1224,7 @@ func TestExportRejectsInvalidCommandArguments(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	command("/export html first second")
 	var text string
-	if err := w.b.db.DB.QueryRow("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").Scan(&text); err != nil || text != "Usage: /export [html] [session-id]." {
+	if err := w.b.db.DB.QueryRow("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").Scan(&text); err != nil || text != "Usage: /export [html] [id]" {
 		t.Fatalf("invalid export args reply = %q, error=%v", text, err)
 	}
 	if len(w.confirms) != 0 || w.exportCancel != nil {

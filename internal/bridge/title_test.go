@@ -33,7 +33,7 @@ func TestTitleWithoutSessionPreservesExactTitle(t *testing.T) {
 	command("/title")
 	w.key.thread = 0
 	command("/title ordinary chat")
-	if w.topicRenamePending || !strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.UsageTitleTopicTitle)) || !strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.TopicTitleRequiresTopic)) {
+	if w.topicRenamePending || !strings.Contains(nativeOutputs(t, w), "Usage: /title <title>") || !strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.TopicTitleRequiresTopic)) {
 		t.Fatal("missing title or ordinary chat was not rejected locally")
 	}
 }

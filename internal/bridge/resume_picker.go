@@ -135,7 +135,7 @@ func (w *worker) requestDirectExport(user int64, format, sessionID string) {
 		return
 	}
 	if !validSessionID(sessionID) {
-		w.say(w.tr(i18n.Msg.UsageExportHtmlSessionId))
+		w.say(w.commandUsage("export"))
 		return
 	}
 	w.initResumePicker()
@@ -397,7 +397,7 @@ func (w *worker) beginExportWithArgs(sessionID, format, workspace string, genera
 		return
 	}
 	if format != "session" && format != "html" {
-		w.say(w.tr(i18n.Msg.UsageExportHtmlSessionId))
+		w.say(w.commandUsage("export"))
 		return
 	}
 	w.initResumePicker()

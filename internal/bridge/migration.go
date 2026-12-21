@@ -114,7 +114,7 @@ func (w *worker) handleMigrationIncoming(in incoming) bool {
 		} else if action == "recover" && strings.TrimSpace(target) != "" {
 			w.recoverMigration(in.id, strings.TrimSpace(target))
 		} else {
-			w.say(w.tr(i18n.Msg.UsageMigrateMigrateRecoverOldMigrateRecoverSessionId))
+			w.say(w.commandUsage("migrate"))
 			w.mark(in.id, store.InboxDone)
 		}
 		return true
@@ -141,7 +141,7 @@ func (w *worker) handleMigrationIncoming(in incoming) bool {
 			if !w.consumeFinalAction() {
 				return true
 			}
-			w.say(w.commandHelp())
+			w.showCommandHelp(command, slashCommandArguments(tail))
 			w.mark(in.id, store.InboxDone)
 			return true
 		case "/stop", "/close":
@@ -200,6 +200,7 @@ func (w *worker) beginMigration(inboxID int64) {
 	w.migrationClientID = client.ID()
 	w.migrationAttempt++
 	w.migrationRun = &migrationRun{finalAction: w.finalAction, id: id, ctx: ctx, inboxID: inboxID, args: cloneArgv(w.launchArgs)}
+	w.cancelNativeHelp()
 	source := w.binding
 	w.startMigrationJob("prepare", 30*time.Second, func(ctx context.Context) migrationResult {
 		result := migrationResult{}

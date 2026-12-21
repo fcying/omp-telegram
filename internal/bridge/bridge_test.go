@@ -1932,6 +1932,7 @@ type fakeHTTP struct {
 	keyboardClearGate      <-chan struct{}
 	typingRequests         chan context.Context
 	sendResponses          map[int64][]fakeHTTPResponse
+	nextSend               func(context.Context)
 	forumTopicEditGate     <-chan struct{}
 	forumTopicEditStarted  chan struct{}
 	forumTopicEditResponse *fakeHTTPResponse
@@ -1998,7 +1999,9 @@ func (f *fakeHTTP) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.messages = append(f.messages, req)
 		id := len(f.messages)
 		var response *fakeHTTPResponse
+		var hook func(context.Context)
 		if filepath.Base(r.URL.Path) == "sendMessage" {
+			hook, f.nextSend = f.nextSend, nil
 			chat, _ := req["chat_id"].(float64)
 			if queued := f.sendResponses[int64(chat)]; len(queued) > 0 {
 				next := queued[0]
@@ -2007,6 +2010,12 @@ func (f *fakeHTTP) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 		}
 		f.mu.Unlock()
+		if hook != nil {
+			hook(r.Context())
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+		}
 		result = map[string]any{"message_id": id}
 		if response != nil {
 			return &http.Response{StatusCode: response.status, Body: fakeHTTPResponseBody{Reader: strings.NewReader(response.body), onClose: response.onClose}, Header: make(http.Header), Request: r}, nil
@@ -2761,7 +2770,7 @@ func TestHelpVersionAndHiddenStartAlias(t *testing.T) {
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db, fatal: make(chan error, 1), version: testAppVersion}), key: target{chat: -10, thread: 11}, ctx: ctx, cancel: cancel})
 	w.handle(incoming{id: 1, msg: &telegram.Message{Text: "/help"}})
 	help, err := db.NextOutput()
-	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n\n/new [name | path] - ") || strings.Contains(help.Text, "\n/start - ") {
+	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n\n/new [name|path] - ") || strings.Contains(help.Text, "\n/start - ") {
 		t.Fatalf("versioned help = %#v, err = %v", help, err)
 	}
 	requireStoreOK(t, db.MarkOutput(help.ID, store.OutboxSending))

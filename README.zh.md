@@ -232,7 +232,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/goal <目标>` | 启动 OMP 原生目标. 用 `/goal status`、`/goal resume` 或 `/goal off` 查看、恢复或移除目标. |
 | `/autoresearch [goal\|off\|clear]` | 当前 OMP 公布支持时控制原生 autoresearch. 安全边界和停止行为见下文. |
 | `/lang [en\|zh]` | 查看全局 Bridge 界面语言, 或将所有私聊和 topic 统一切换为英文或中文. |
-| `/help` | 查看帮助和当前 bridge 版本 (与 `-v` 一致). |
+| `/help [command]` | 查看 Bridge 命令和当前版本 (与 `-v` 一致). 用 `/help goal`, `/help /goal` 或 `/help reload` 查看单个命令的用法. |
 
 Topic 的首次 session 会尝试使用 workspace 名称作为标题, 与同一 chat 中已知名称重复时添加 `[thread ID]`. 成功执行 `/title` 后不会再被自动命名覆盖, worker 重建或重启后仍有效. 对于引入此保护前设置的标题, 升级后请再执行一次 `/title`. Telegram 不提供完整 Topic 列表, 未观察到或手动改名的标题可能导致漏判冲突或保留不必要的后缀. 不会重命名其他 Topic.
 
@@ -271,7 +271,7 @@ Bridge 命令优先于 OMP 命令; 发给其他 bot 的命令会被忽略. Bridg
 
 Telegram 菜单最多列出 100 个 Bridge 和原生命令. 菜单中的命令名只能包含小写英文字母, 数字和下划线. 未列出但受支持的命令仍可手动输入.
 
-菜单和 `/help` 在 Bridge 命令说明前显示参数. `<arg>` 表示必选, `[arg]` 表示可选, `a | b` 表示二选一. 输入时不加括号. `/help` 只列出 Bridge 命令. 原生命令在 OMP 提供具体参数提示时显示用法.
+菜单和 `/help` 在 Bridge 命令说明前显示参数. `<arg>` 表示必选, `[arg]` 表示可选, `a|b` 表示二选一. 输入时不加括号. `/resume`, `/export` 和 `/migrate recover` 中的 `id` 指 OMP 会话 ID. `/help` 总览只列出 Bridge 命令. 单个命令的帮助也支持当前话题正在运行的会话中已加载的原生命令及别名. 查询不会启动 OMP 或刷新目录. 开始迁移, 切换会话或命令列表变化时, 会取消尚未发送完的原生帮助. 请用当前命令名重试. 共享菜单中的命令未必在当前话题可用. 原生命令在 OMP 提供具体参数提示时显示用法.
 
 **命令别名:** Bridge 会把受支持原生命令名中的 `-` 替换为 `_`, 方便 Telegram 自动补全. 仍可手动输入原命令, 参数中的字符不会被替换.
 
@@ -297,6 +297,7 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 目标直接使用当前 OMP 预设的工具和扩展, 不需要单独的 goal 预设.
 
 - `/goal` 或 `/goal status` 查看当前目标, 运行期间也可使用.
+- 启动, 恢复或移除目标时, 会话须空闲, 队列须为空且自动研究已关闭.
 - `/stop` 中断执行但不移除目标, 清空 Telegram 队列, 并撤回 OMP 尚未执行的引导输入. 使用 `/goal resume` 继续执行已暂停的目标.
 - 要更换未完成的目标, 请在空闲时发送 `/goal off` (或 `/goal drop`), 等待确认移除后再发送 `/goal <新目标>`. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
 - OMP 可能在目标未达成时停止续跑. Bridge 会说明状态, 并先暂停仍为 active 的目标再放行队列, 避免无关提示重新触发目标.

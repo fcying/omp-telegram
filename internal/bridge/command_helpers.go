@@ -4,9 +4,11 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"time"
 	"unicode"
 
 	"omp-telegram/internal/i18n"
+	"omp-telegram/internal/omp"
 	"omp-telegram/internal/telegram"
 )
 
@@ -64,12 +66,133 @@ func knownBridgeCommand(command string) bool {
 	if !strings.HasPrefix(command, "/") {
 		return false
 	}
-	for _, known := range botCommands {
-		if command[1:] == known.Command {
-			return true
+	return lookupBridgeCommand(command[1:]) != nil
+}
+
+func lookupBridgeCommand(name string) *bridgeCommand {
+	for i := range botCommands {
+		if botCommands[i].Command == name {
+			return &botCommands[i]
 		}
 	}
-	return false
+	return nil
+}
+
+func (c bridgeCommand) syntax() string {
+	if c.Usage == "" {
+		return "/" + c.Command
+	}
+	return "/" + c.Command + " " + c.Usage
+}
+
+func (w *worker) commandUsage(name string) string {
+	command := lookupBridgeCommand(name)
+	language := w.b.language()
+	text := i18n.Text(language, i18n.Msg.CommandUsage, command.syntax())
+	switch name {
+	case "args":
+		return text + ". " + i18n.Text(language, i18n.Msg.InvalidPresetNumber)
+	case "move", "migrate", "resume":
+		return text + "\n" + i18n.Text(language, command.Detail)
+	}
+	return text
+}
+
+func (w *worker) showCommandHelp(cmd, arg string) {
+	language := w.b.language()
+	// Telegram /start payloads are not help queries.
+	if cmd == "/start" || arg == "" {
+		w.say(commandHelp(w.b.version, language))
+		return
+	}
+	name := strings.TrimPrefix(arg, "/")
+	command := lookupBridgeCommand(name)
+	if command == nil {
+		reply := w.nativeCommandHelp(name)
+		if reply.text == "" {
+			w.say(i18n.Text(language, i18n.Msg.HelpUnknown))
+			return
+		}
+		w.sendNativeHelp(reply)
+		return
+	}
+	text := "`" + command.syntax() + "` - " + i18n.Text(language, command.Description)
+	detail := i18n.Text(language, command.Detail)
+	if detail != "" {
+		text += "\n\n" + detail
+	}
+	w.say(text)
+}
+
+// Only one direct send per topic. Catalog text never enters the durable outbox.
+// The actor owns the slot until the sender exits, even after cancellation.
+type nativeHelpDelivery struct {
+	done     <-chan bool
+	cancel   context.CancelFunc
+	clientID uint64
+	revision uint64
+}
+
+func (sent nativeHelpDelivery) current(clientID uint64, catalog omp.CommandCatalog, sessionID string) bool {
+	return sent.clientID == clientID && sent.revision == catalog.Revision && catalog.SessionID == sessionID
+}
+
+// Keep the slot until the sender exits. A cancelled result may arrive after unlock.
+func (w *worker) cancelNativeHelp() {
+	if w.nativeHelp.cancel != nil {
+		w.nativeHelp.cancel()
+		w.nativeHelp.cancel = nil
+	}
+}
+
+// Help may already use a newer reader snapshot than the actor's notification.
+func (w *worker) cancelStaleNativeHelp(catalog omp.CommandCatalog) {
+	if w.nativeHelp.cancel != nil && !w.nativeHelp.current(w.client.ID(), catalog, w.sessionID) {
+		w.cancelNativeHelp()
+	}
+}
+
+func (w *worker) sendNativeHelp(reply nativeHelpReply) {
+	if w.nativeHelp.done != nil {
+		select {
+		case failed := <-w.nativeHelp.done:
+			w.nativeHelpFinished(failed)
+		default:
+			w.say(w.tr(i18n.Msg.HelpPending))
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, 5*time.Second)
+	done := make(chan bool, 1)
+	w.nativeHelp = nativeHelpDelivery{done: done, cancel: cancel, clientID: w.client.ID(), revision: reply.revision}
+	tg, key := w.b.tg, w.key
+	w.background.Add(1)
+	go func() {
+		defer w.background.Done()
+		defer cancel()
+		_, err := tg.Send(ctx, key.chat, key.thread, reply.text, telegram.SendOptions{})
+		done <- err != nil
+	}()
+}
+
+func (w *worker) nativeHelpFinished(failed bool) {
+	sent := w.nativeHelp
+	w.nativeHelp = nativeHelpDelivery{}
+	if !failed || sent.cancel == nil || w.ctx.Err() != nil || w.migrationLocked() {
+		return
+	}
+	client, ok := w.runtimeClient()
+	if !ok {
+		return
+	}
+	select {
+	case <-client.Done():
+		return
+	default:
+	}
+	if sent.current(client.ID(), client.CommandCatalog(), w.sessionID) {
+		w.say(w.tr(i18n.Msg.HelpDeliveryFailed))
+	}
 }
 
 func (c bridgeCommand) menuDescription(language i18n.Language) string {

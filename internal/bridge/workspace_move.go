@@ -95,7 +95,7 @@ func (w *worker) beginWorkspaceMove(in incoming, argument string) {
 	if err != nil {
 		switch {
 		case errors.Is(err, errWorkspaceMoveUsage):
-			w.say(w.tr(i18n.Msg.UsageMoveWorkspace))
+			w.say(w.commandUsage("move"))
 		case errors.Is(err, errWorkspaceMovePath):
 			w.say(w.tr(i18n.Msg.InvalidWorkingDirectory))
 		default:

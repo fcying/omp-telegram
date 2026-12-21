@@ -644,8 +644,8 @@ func TestAutoresearchRoutingLookupCanBeStoppedBeforeConfirmationOrPrompt(t *test
 	}
 }
 
-func TestAutoresearchToggleResultWaitsForAcceptance(t *testing.T) {
-	w, _, trace := researchWorker(t, "autoresearch")
+func holdAutoresearchToggleAck(t *testing.T, w *worker) {
+	t.Helper()
 	nativeRPC(t, w, "fixture_research_control_hold", map[string]any{"phase": "prompt"})
 	nativeInput(t, w, 100, "/autoresearch", false)
 	// The fixture holds the ACK but emits the correlated local result first.
@@ -660,6 +660,11 @@ func TestAutoresearchToggleResultWaitsForAcceptance(t *testing.T) {
 		requireStoreOK(t, err)
 		return e.Type == "prompt_result" && e.ID == w.rootRequestID
 	})
+}
+
+func TestAutoresearchToggleResultWaitsForAcceptance(t *testing.T) {
+	w, _, trace := researchWorker(t, "autoresearch")
+	holdAutoresearchToggleAck(t, w)
 	if queueState(t, w, 100) != "submitted" || w.research.accepted || w.research.enabled {
 		t.Fatal("local toggle result completed the submission before acceptance")
 	}

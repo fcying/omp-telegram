@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/media"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
@@ -48,6 +49,8 @@ func nativeUntil(t *testing.T, w *worker, ready func() bool) {
 		select {
 		case result := <-w.nativeCatalog.results:
 			w.commandCatalogFinished(result)
+		case failed := <-w.nativeHelp.done:
+			w.nativeHelpFinished(failed)
 		case result := <-w.operations:
 			w.operationReturned(result)
 		case result := <-w.steerFence.probeResults:
@@ -1863,6 +1866,335 @@ func awaitNativeMenu(t *testing.T, requests <-chan map[string]any, chat int64, n
 		case <-timer.C:
 			t.Fatalf("chat menu did not converge: got %v, want %v", last, want)
 		}
+	}
+}
+
+func awaitNativeHelp(t *testing.T, w *worker) {
+	t.Helper()
+	select {
+	case failed := <-w.nativeHelp.done:
+		w.nativeHelpFinished(failed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("native help send did not complete")
+	}
+}
+
+func TestNativeHelpRequiresAutoresearchExtension(t *testing.T) {
+	w, command, _ := researchWorker(t, "autoresearch")
+	command("/help autoresearch")
+	awaitNativeHelp(t, w)
+	f := http.DefaultTransport.(*fakeHTTP)
+	if !f.has(w.key.thread, "<code>/autoresearch</code>") {
+		t.Fatal("canonical extension help unavailable")
+	}
+	for _, source := range []string{"file", "custom"} {
+		nativeRPC(t, w, "fixture_catalog_update", map[string]any{"sourceName": "autoresearch", "source": source})
+		command("/help autoresearch")
+		if w.nativeHelp.done != nil || latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpUnknown) {
+			t.Fatalf("%s command received managed research help", source)
+		}
+	}
+}
+
+func TestNativeHelpBlockedDeliveryKeepsControlsResponsive(t *testing.T) {
+	w, command, _ := nativeWorker(t, "hyphens")
+	nativeCatalogReady(t, w)
+	nativeInput(t, w, 100, "wait", false)
+	nativeUntil(t, w, func() bool { return w.taskRunning() && !w.rpcOperationActive })
+	f := http.DefaultTransport.(*fakeHTTP)
+	started := make(chan context.Context, 1)
+	gate := make(chan struct{})
+	defer close(gate)
+	f.mu.Lock()
+	f.nextSend = func(ctx context.Context) {
+		started <- ctx
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+	}
+	f.mu.Unlock()
+	command("/help reload")
+	var sending context.Context
+	select {
+	case sending = <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("send did not start")
+	}
+	command("/migrate")
+	if w.migrationLocked() || sending.Err() != nil || latestLanguageOutput(t, w) != w.tr(i18n.Msg.MigrationOnlyAllowedWhenTasksQueueSessionControlsAll) {
+		t.Fatal("rejected migration interrupted native help")
+	}
+	command("/help refresh")
+	if latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpPending) {
+		t.Fatal("second request was not limited")
+	}
+	researchEventBarrier(t, w)
+	command("/stop")
+	if queueState(t, w, 100) != "cancelled" || sending.Err() == context.DeadlineExceeded {
+		t.Fatal("stop or RPC event consumption waited for help delivery")
+	}
+	command("/close")
+	select {
+	case <-sending.Done():
+		if sending.Err() != context.Canceled {
+			t.Fatal("runtime release did not cancel help")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("help still sending after close")
+	}
+	awaitNativeHelp(t, w)
+	if strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.HelpDeliveryFailed)) {
+		t.Fatal("cancelled help leaked a failure into a closed session")
+	}
+}
+
+func blockedNativeHelp(t *testing.T, command func(string), input string) context.Context {
+	t.Helper()
+	f := http.DefaultTransport.(*fakeHTTP)
+	started := make(chan context.Context, 1)
+	f.mu.Lock()
+	f.nextSend = func(ctx context.Context) {
+		started <- ctx
+		<-ctx.Done()
+	}
+	f.mu.Unlock()
+	command(input)
+	select {
+	case ctx := <-started:
+		return ctx
+	case <-time.After(3 * time.Second):
+		t.Fatal("native help did not start")
+		return nil
+	}
+}
+
+func TestNativeHelpCancelledAtMigrationStart(t *testing.T) {
+	w, _, _ := migrationWorkflowWorker(t, "success")
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "workspace_help"})
+	sending := blockedNativeHelp(t, func(text string) {
+		acceptWorkerInput(t, w, 99, text)
+	}, "/help workspace_help")
+	acceptWorkerInput(t, w, 100, "/migrate")
+	if !w.migrationLocked() || w.migration != nil {
+		t.Fatal("migration did not enter preflight")
+	}
+	select {
+	case <-sending.Done():
+		if sending.Err() != context.Canceled {
+			t.Fatal("help timed out instead of being cancelled at migration start")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("native help remained in flight during migration preflight")
+	}
+
+	// Deliver the cancelled send result only after migration has committed.
+	for _, stage := range []string{"prepare", "handoff", "candidate", "verify"} {
+		migrationWorkflowStep(t, w, stage)
+	}
+	migrationWorkflowInbox(t, w, 100, store.InboxDone)
+	awaitNativeHelp(t, w)
+	if w.migrationLocked() || strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.HelpDeliveryFailed)) {
+		t.Fatal("cancelled help failed to settle quietly after migration")
+	}
+}
+
+func TestNativeHelpCancelledWhilePromptAckPending(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		update map[string]any
+		prefix bool
+	}{
+		{"catalog", map[string]any{"addName": "extra"}, false},
+		{"session", map[string]any{"newSession": true, "skipUpdate": true}, false},
+		{"prefix", map[string]any{"addName": "extra"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, command, trace := researchWorker(t, "autoresearch")
+			sending := blockedNativeHelp(t, command, "/help native_local")
+			holdAutoresearchToggleAck(t, w)
+			if sending.Err() != nil {
+				t.Fatal("ordinary pre-ACK events cancelled current help")
+			}
+			p, consumed := w.pendingSubmission, w.rpcEventsConsumed
+			through := consumed + uint64(len(p.held)) + 1
+			nativeRPC(t, w, "fixture_catalog_update", tc.update)
+			if tc.prefix {
+				ready := w.holdPendingPrefix(p, through)
+				if !ready {
+					t.Fatal("could not drain the reader prefix")
+				}
+			} else {
+				select {
+				case raw := <-w.client.Events():
+					w.ingestEvent(raw)
+				case <-time.After(2 * time.Second):
+					t.Fatal("missing pre-ACK catalog event")
+				}
+			}
+			select {
+			case <-sending.Done():
+				if sending.Err() != context.Canceled {
+					t.Fatal("help expired instead of being cancelled before ACK")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("obsolete Telegram request survived the buffered update")
+			}
+			awaitNativeHelp(t, w)
+			if w.pendingSubmission != p || w.rpcEventsConsumed != consumed || queueState(t, w, 100) != "submitted" || w.research.enabled {
+				t.Fatal("help cancellation processed the buffered submission before ACK")
+			}
+			nativeRPC(t, w, "fixture_research_control_release", nil)
+			if tc.name != "session" {
+				nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+				if !w.research.enabled || w.rpcEventsConsumed < through || researchTraceCount(trace, "prompt", "/autoresearch") != 1 {
+					t.Fatal("catalog cancellation lost events or replayed the prompt")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeHelpCancelsOnScopeChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		update map[string]any
+	}{
+		{"catalog", map[string]any{"removeName": "reload"}},
+		{"session", map[string]any{"newSession": true, "skipUpdate": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, command, _ := nativeWorker(t, "hyphens")
+			nativeCatalogReady(t, w)
+			f := http.DefaultTransport.(*fakeHTTP)
+			sending := blockedNativeHelp(t, command, "/help reload")
+			w.syncCommandMenu()
+			if sending.Err() != nil {
+				t.Fatal("unchanged catalog cancelled current help")
+			}
+			nativeRPC(t, w, "fixture_catalog_update", tc.update)
+			researchEventBarrier(t, w)
+			select {
+			case <-sending.Done():
+				if sending.Err() != context.Canceled {
+					t.Fatal("help expired instead of being cancelled")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("stale help send still active after scope change")
+			}
+			awaitNativeHelp(t, w)
+			if strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.HelpDeliveryFailed)) {
+				t.Fatal("obsolete help failure reached the new scope")
+			}
+			if tc.name == "catalog" {
+				command("/help build_ui_kit")
+				awaitNativeHelp(t, w)
+				if !f.has(w.key.thread, "<code>/build-ui-kit</code>") {
+					t.Fatal("cancelled delivery blocked new help")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeHelpIgnoresFailureAfterCatalogChange(t *testing.T) {
+	w, command, _ := nativeWorker(t, "hyphens")
+	nativeCatalogReady(t, w)
+	f := http.DefaultTransport.(*fakeHTTP)
+	f.mu.Lock()
+	f.sendResponses = map[int64][]fakeHTTPResponse{w.key.chat: {{status: 403, body: `{"ok":false,"error_code":403,"description":"Forbidden"}`}}}
+	f.mu.Unlock()
+	command("/help reload")
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"removeName": "reload"})
+	awaitNativeHelp(t, w)
+	if strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.HelpDeliveryFailed)) {
+		t.Fatal("stale help failure escaped its catalog revision")
+	}
+}
+
+func TestNativeHelpReadsOnlyCurrentCatalog(t *testing.T) {
+	w, command, trace := nativeWorker(t, "hyphens")
+	nativeCatalogReady(t, w)
+	f := http.DefaultTransport.(*fakeHTTP)
+	queries := researchTraceCount(trace, "catalog_query", "")
+	before := len(fixtureRPCTrace(trace))
+	for _, input := range []string{"/help reload", "/help /refresh", "/help build_ui_kit"} {
+		command(input)
+		awaitNativeHelp(t, w)
+	}
+	for _, text := range []string{"<code>/reload</code>\n<code>Reload context</code>", "<code>/refresh</code>\n<code>Reload context</code>", "<code>/build_ui_kit</code> -&gt; <code>/build-ui-kit</code>"} {
+		if !f.has(w.key.thread, text) {
+			t.Fatalf("native help did not display %q", text)
+		}
+	}
+	if len(fixtureRPCTrace(trace)) != before || w.taskActive() || len(w.queue) != 0 {
+		t.Fatal("help submitted work or queried the runtime")
+	}
+	if strings.Contains(nativeOutputs(t, w), "Reload context") {
+		t.Fatal("native catalog description persisted in the outbox")
+	}
+	command("/help status")
+	if !strings.Contains(latestLanguageOutput(t, w), w.tr(i18n.Msg.ShowSessionModelContextSpeedQueue)) {
+		t.Fatal("a native command shadowed Bridge help")
+	}
+	for _, name := range []string{"wt", "worktree", "unsafe-switch", "extension_alias", "private-tool", "session delete", "session:delete", "reload keep"} {
+		command("/help " + name)
+		if w.nativeCommandHelp(name).text != "" || latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpUnknown) {
+			t.Fatalf("unavailable help was exposed for %q", name)
+		}
+	}
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "build_ui-kit"})
+	if w.nativeCommandHelp("build_ui_kit").text != "" {
+		t.Fatal("help used an ambiguous Telegram alias")
+	}
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"removeName": "reload"})
+	if w.nativeCommandHelp("reload").text != "" || w.nativeCommandHelp("refresh").text != "" {
+		t.Fatal("help exposed revoked catalog entries")
+	}
+	w.client.InvalidateCommandCatalog()
+	if w.nativeCommandHelp("native_local").text != "" || researchTraceCount(trace, "catalog_query", "") != queries {
+		t.Fatal("help used a stale catalog or requested discovery")
+	}
+}
+
+func TestNativeHelpFailedDeliveryDoesNotPersistOrRetryCatalogText(t *testing.T) {
+	w, command, _ := nativeWorker(t, "hyphens")
+	nativeCatalogReady(t, w)
+	f := http.DefaultTransport.(*fakeHTTP)
+	f.mu.Lock()
+	f.sendResponses = map[int64][]fakeHTTPResponse{w.key.chat: {{status: 403, body: `{"ok":false,"error_code":403,"description":"Forbidden"}`}}}
+	before := len(f.messages)
+	f.mu.Unlock()
+	command("/help reload")
+	awaitNativeHelp(t, w)
+	f.mu.Lock()
+	attempts := len(f.messages) - before
+	f.mu.Unlock()
+	if attempts != 1 || latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpDeliveryFailed) || strings.Contains(nativeOutputs(t, w), "Reload context") {
+		t.Fatal("native help was retried, persisted or not reported as failed")
+	}
+}
+
+func TestNativeHelpDoesNotWakeReleasedRuntime(t *testing.T) {
+	w, _, command, before := releasedIdleWorker(t)
+	command("/help reload")
+	if w.client != nil || w.runtime != runtimeReleased || !sameBindingIdentity(w.binding, before) || latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpUnknown) {
+		t.Fatal("help revived an idle runtime or used a stale menu")
+	}
+}
+
+func TestNativeHelpSkillAliasAndSessionFence(t *testing.T) {
+	w, command, _ := nativeWorker(t, "skills")
+	nativeCatalogReady(t, w)
+	command("/help skill_ui_bin_builder")
+	awaitNativeHelp(t, w)
+	f := http.DefaultTransport.(*fakeHTTP)
+	if !f.has(w.key.thread, "<code>/skill:ui-bin-builder</code>\n<code>Build a gallery</code>") {
+		t.Fatal("skill alias did not resolve to its advertised command")
+	}
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"newSession": true})
+	if w.nativeCommandHelp("skill_ui_bin_builder").text != "" {
+		t.Fatal("a replacement session supplied help before the worker changed scope")
 	}
 }
 

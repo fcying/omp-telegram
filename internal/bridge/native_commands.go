@@ -69,6 +69,7 @@ func (w *worker) refreshCommandCatalog(client *omp.Client) {
 }
 
 func (w *worker) clearCommandCatalog() {
+	w.cancelNativeHelp()
 	w.nativeCatalog.aliases = nil
 	if w.nativeCatalog.cancel != nil {
 		w.nativeCatalog.cancel()
@@ -213,12 +214,56 @@ func (w *worker) commandAliases(client *omp.Client, catalog omp.CommandCatalog) 
 	return telegramCommandAliases(catalog)
 }
 
+type nativeHelpReply struct {
+	text     string
+	revision uint64
+}
+
+// Help reads only this topic's current snapshot, never the chat menu or bootstrap.
+func (w *worker) nativeCommandHelp(name string) nativeHelpReply {
+	client, connected := w.runtimeClient()
+	if !connected || w.migrationLocked() || name == "start" || strings.IndexFunc(name, slashCommandWhitespace) >= 0 {
+		return nativeHelpReply{}
+	}
+	select {
+	case <-client.Done():
+		return nativeHelpReply{}
+	default:
+	}
+	catalog := client.CommandCatalog()
+	if catalog.State != omp.CatalogReady || catalog.SessionID != w.sessionID {
+		return nativeHelpReply{}
+	}
+	target := name
+	if !catalog.HasCommand(name) && strings.Contains(name, "_") && telegramMenuCommandName(name) {
+		target = w.commandAliases(client, catalog)[name]
+	}
+	if !catalog.HasExecutableCommand(target) || unsupportedNativeCommand("/"+target, w.b.bot.Username) != "" {
+		return nativeHelpReply{}
+	}
+	if target == "autoresearch" && !catalogSupportsResearch(catalog) {
+		return nativeHelpReply{}
+	}
+	label := askLiteral("/"+name, 1024)
+	if target != name {
+		label += " -> " + askLiteral("/"+target, 1024)
+	}
+	description := catalog.CommandDescription(target)
+	if description == "" {
+		label += " - " + w.tr(i18n.Msg.OMPNativeCommand)
+	} else {
+		label += "\n" + askLiteral(description, 1536)
+	}
+	return nativeHelpReply{text: label, revision: catalog.Revision}
+}
+
 func (w *worker) syncCommandMenu() {
 	client, ok := w.runtimeClient()
 	if !ok {
 		return
 	}
 	catalog := client.CommandCatalog()
+	w.cancelStaleNativeHelp(catalog)
 	if w.nativeCatalog.menuClientID == client.ID() && w.nativeCatalog.menuRevision == catalog.Revision {
 		return
 	}

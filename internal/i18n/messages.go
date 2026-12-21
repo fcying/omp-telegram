@@ -19,7 +19,6 @@ type queueMessages struct {
 type languageMessages struct {
 	Changed            Message
 	Current            Message
-	Usage              Message
 	SaveFailed         Message
 	CommandDescription Message
 }
@@ -275,7 +274,6 @@ var Msg = struct {
 	MainChat                                                                  Message
 	MigrateContextMigrateRecoverOldSessionIdSessionFile                       Message
 	MoveCurrentSessionWorkspace                                               Message
-	UsageMoveWorkspace                                                        Message
 	WorkspaceMoveCompleted                                                    Message
 	WorkspaceMoveSharedSession                                                Message
 	WorkspaceMoveUnconfirmed                                                  Message
@@ -295,7 +293,6 @@ var Msg = struct {
 	ModelSwitched                                                             Message
 	NameOmpSessionNameTitle                                                   Message
 	RenameTelegramTopicTitle                                                  Message
-	UsageTitleTopicTitle                                                      Message
 	TopicTitleRequiresTopic                                                   Message
 	TopicTitleRenamePending                                                   Message
 	TopicTitleRenameAccepted                                                  Message
@@ -481,18 +478,33 @@ var Msg = struct {
 	Unpin                                                                     Message
 	Untitled                                                                  Message
 	Update                                                                    Message
-	UsageArgsPresetNumberInvalidPresetNumber                                  Message
-	UsageBindingsOld                                                          Message
-	UsageCompact                                                              Message
-	UsageDoctor                                                               Message
-	UsageExportHtmlSessionId                                                  Message
-	UsageFollowupMessage                                                      Message
-	UsageMigrateMigrateRecoverOldMigrateRecoverSessionId                      Message
-	UsageModelModelProviderModel                                              Message
-	UsageNameSessionTitle                                                     Message
-	UsageQueue                                                                Message
-	UsageResumeResumeOmpSessionID                                             Message
-	UsageThinking                                                             Message
+	CommandUsage                                                              Message
+	InvalidPresetNumber                                                       Message
+	HelpUnknown                                                               Message
+	HelpDeliveryFailed                                                        Message
+	HelpPending                                                               Message
+	HelpFollowup                                                              Message
+	HelpQueue                                                                 Message
+	HelpReview                                                                Message
+	HelpClose                                                                 Message
+	HelpName                                                                  Message
+	HelpTitle                                                                 Message
+	HelpThinking                                                              Message
+	HelpCompact                                                               Message
+	HelpHandoff                                                               Message
+	HelpHelp                                                                  Message
+	HelpNew                                                                   Message
+	HelpStop                                                                  Message
+	HelpGoal                                                                  Message
+	HelpResume                                                                Message
+	HelpArgs                                                                  Message
+	HelpExport                                                                Message
+	HelpBindings                                                              Message
+	HelpModel                                                                 Message
+	HelpFast                                                                  Message
+	HelpMove                                                                  Message
+	HelpMigrate                                                               Message
+	HelpLang                                                                  Message
 	UseMigrateRecoverOldRestoreSourceSession                                  Message
 	UseSingleWorkspaceNameAbsoluteProjectPathPath                             Message
 	UseWorkspaceNameAbsoluteProjectPathPath                                   Message
@@ -627,7 +639,6 @@ var Msg = struct {
 	Language: languageMessages{
 		Changed:            message("Global language set to English.", "已将全局语言设为中文."),
 		Current:            message("Global language: %s. Use /lang en for English or /lang zh for Chinese.", "全局语言: %s. 使用 /lang en 切换英文, /lang zh 切换中文."),
-		Usage:              message("Usage: /lang [en|zh]", "用法: /lang [en|zh]"),
 		SaveFailed:         message("Failed to save the language preference. The language was not changed.", "无法保存语言设置. 语言未更改."),
 		CommandDescription: message("Set global language", "设置全局语言"),
 	},
@@ -753,13 +764,13 @@ var Msg = struct {
 	CannotResolveProjectPath:                                     message("Cannot resolve the project path.", "无法解析项目路径."),
 	CannotRestoreSourceSessionMigrationNotStarted:                message("Cannot restore the source session. Migration was not started.", "无法恢复源会话, 未开始迁移."),
 	CheckingMigrationPrerequisites:                               message("Checking migration prerequisites.", "正在检查迁移前置条件."),
-	ChooseCycleRoleModelProviderModel:                            message("Choose a model role or switch models", "选择模型角色或切换模型"),
+	ChooseCycleRoleModelProviderModel:                            message("Switch models", "切换模型"),
 	ChooseThinkingLevelCurrentEffectiveLevelOMPMayAdjust:         message("Choose a thinking level\nCurrent effective level: %s\nOMP may adjust the requested level to match the model's capabilities.", "选择思考级别\n当前有效级别: %s\nOMP 可能根据模型能力调整请求的级别."),
 	ChooseOMPCycleRoleCurrentModel:                               message("Choose an OMP cycle role\nCurrent model: %s", "选择 OMP 循环角色\n当前模型: %s"),
 	ChooseOption:                                                 message("Choose an option", "请选择一个选项"),
-	ToggleNativeFastMode:                                         message("Toggle native fast mode", "切换原生快速模式"),
+	ToggleNativeFastMode:                                         message("Toggle fast mode", "切换快速模式"),
 	ChoosePinOmpSessionWorkingDirectory:                          message("Resume or pin an OMP session", "恢复或置顶 OMP 会话"),
-	ChooseThinkingLevelSession:                                   message("Choose the thinking level for this session", "选择当前会话的思考级别"),
+	ChooseThinkingLevelSession:                                   message("Set thinking level", "设置思考级别"),
 	ClearAutoresearch:                                            message("Clear autoresearch", "清理自动研究"),
 	ClearAutoresearchNativeClearCanHardResetTrackedFiles:         message("Clear autoresearch? Native clear can hard-reset tracked files and delete untracked files, unless --keep-tree is supplied. This cannot be undone by the bridge.", "清理自动研究? 除非指定 --keep-tree, 原生清理可能硬重置已跟踪文件并删除未跟踪文件. 桥接器无法撤销此操作."),
 	Close:                        message("Close", "关闭"),
@@ -768,7 +779,7 @@ var Msg = struct {
 	Closed:                       message("Closed", "已关闭"),
 	CommandsUnknownUnsupportedSourceNotSupportedBridgeNoCommand: message("Commands with an unknown or unsupported source are not supported by the bridge. No command was submitted.", "桥接器不支持来源未知或不受支持的命令. 未提交命令."),
 	CompactContextWhileIdle:    message("Compact context while idle", "空闲时压缩上下文"),
-	GoalCommand:                message("Start or manage an OMP goal", "启动或管理 OMP 目标"),
+	GoalCommand:                message("Manage goal", "管理目标"),
 	GoalIdleRequired:           message("Start, resume, or remove a goal only in an idle session with an empty queue and autoresearch off. Use /stop to interrupt a running goal.", "仅在会话空闲、队列为空且 autoresearch 关闭时启动、恢复或移除目标. 要中断运行中的目标, 请用 /stop."),
 	GoalUnavailable:            message("Could not read native goal state. Check that OMP supports the goal RPC and retry.", "无法读取原生目标状态. 请确认 OMP 支持 goal RPC 后重试."),
 	GoalAlreadyPaused:          message("This session already has a paused goal. Use /goal resume to continue it, or /goal off to remove it before creating a new goal.", "当前会话已有暂停的目标. 使用 /goal resume 继续执行, 或先用 /goal off 移除旧目标, 再创建新目标."),
@@ -851,7 +862,7 @@ var Msg = struct {
 	InvalidWorkingDirectoryExistingInstanceStillRunning:               message("Invalid working directory. The existing instance is still running.", "工作目录无效. 现有实例仍在运行."),
 	ListSavedBindingsBindingsOld:                                      message("List saved bindings", "列出已保存的绑定"),
 	MainChat:                                                          message("Main chat", "主聊天"),
-	MigrateContextMigrateRecoverOldSessionIdSessionFile:               message("Migrate or recover context (use an absolute file path)", "迁移或恢复上下文 (文件须用绝对路径)"),
+	MigrateContextMigrateRecoverOldSessionIdSessionFile:               message("Migrate context (absolute file path)", "迁移上下文 (文件须用绝对路径)"),
 	MigrationCompleteWorkspaceSessionOldSessionPreservedCanRestored:   message("Migration complete.\nWorkspace: %s\nSession: %s\nThe old session was preserved and can be restored with /resume.", "迁移完成.\n工作目录: %s\n会话: %s\n旧会话已保留, 可通过 /resume 恢复."),
 	MigrationExplicitlyRecoveredWorkspaceSession:                      message("Migration explicitly recovered.\nWorkspace: %s\nSession: %s", "迁移已显式恢复.\n工作目录: %s\n会话: %s"),
 	MigrationOnlyAllowedWhenTasksQueueSessionControlsAll:              message("Migration is only allowed when tasks, the queue, and session controls are all idle.", "仅允许在任务, 队列及会话控制全部空闲时迁移."),
@@ -861,8 +872,7 @@ var Msg = struct {
 	MigrationUnresolvedOperationPhaseSourceSession:                    message("Migration unresolved.\nOperation: %s\nPhase: %s\nSource session: %s", "迁移尚未解决.\n操作: %s\n阶段: %s\n源会话: %s"),
 	MigrationNotConfirmedRuntimeStoppedBindingMigrationLockPreserved:  message("Migration was not confirmed. The runtime was stopped; the binding and migration lock were preserved. No automatic retry will occur.\n", "迁移未确认, Runtime 已停止, 绑定和迁移锁已保留. 不会自动重试.\n"),
 	MigrationNotStartedCheckOmpTelegramMigrateV1Extension:             message("Migration was not started. Check that the omp_telegram_migrate_v1 extension is explicitly loaded through omp.args, and that the source session can be restored and is fully idle.", "未开始迁移. 请确认已通过 omp.args 显式加载 omp_telegram_migrate_v1 Extension, 且源会话可恢复并已完全空闲."),
-	MoveCurrentSessionWorkspace:                                       message("Move the current session and topic workspace", "迁移当前会话和话题工作目录"),
-	UsageMoveWorkspace:                                                message("Usage: /move <absolute path>", "用法: /move <绝对路径>"),
+	MoveCurrentSessionWorkspace:                                       message("Move session workspace (absolute path)", "迁移会话工作目录 (绝对路径)"),
 	WorkspaceMoveCompleted:                                            message("Topic workspace updated to %s. Session: %s", "话题工作目录已更新为 %s. Session: %s"),
 	WorkspaceMoveSharedSession:                                        message("This OMP session is bound to another topic. Move is blocked to avoid leaving that topic with a stale session path.", "此 OMP session 还绑定到其他话题. 为避免其他话题保留过期路径, 已拒绝迁移."),
 	WorkspaceMoveUnconfirmed:                                          message("The OMP move could not be confirmed. It will not be retried automatically. Use /resume <session ID> to recover the current native session state.", "无法确认 OMP 迁移结果. 不会自动重试. 使用 /resume <session ID> 恢复当前原生 session 状态."),
@@ -873,7 +883,6 @@ var Msg = struct {
 	ModelSwitched:                                                     message("Model switched to %s.", "模型已切换为 %s."),
 	NameOmpSessionNameTitle:                                           message("Name the OMP session", "命名 OMP 会话"),
 	RenameTelegramTopicTitle:                                          message("Rename the Telegram topic", "重命名 Telegram 话题"),
-	UsageTitleTopicTitle:                                              message("Usage: /title <topic title>", "用法: /title <话题标题>"),
 	TopicTitleRequiresTopic:                                           message("Use /title inside a Telegram topic. Ordinary chats have no topic title to change.", "请在 Telegram 话题内使用 /title. 普通对话没有可修改的话题标题."),
 	TopicTitleRenamePending:                                           message("A topic rename is still pending. Wait for it to finish before using /title again.", "话题改名仍在处理中. 请等待完成后再使用 /title."),
 	TopicTitleRenameAccepted:                                          message("Telegram accepted the topic rename. Client display may be delayed or stale; synchronization is not guaranteed.", "Telegram 已接受话题改名. 客户端显示可能延迟或过时, 不保证同步."),
@@ -918,7 +927,7 @@ var Msg = struct {
 	PromptNotSubmittedSessionStayedBusy:          message("Prompt was not submitted because the session stayed busy. Send it again when the session is idle.", "会话持续繁忙, 未提交提示词. 会话空闲后请重新发送."),
 	ProvideOldFullSessionIDAbsolutePathNewJSONL:  message("Provide old, a full session ID, or the absolute path to the new JSONL file.", "请提供 old, 完整会话 ID, 或新 JSONL 的绝对路径."),
 	QueueRunningPending:                          message("Queue\nRunning: %s\nPending: %d", "队列\n运行中: %s\n待处理: %d"),
-	QueuePromptAfterCurrentTask:                  message("Queue a prompt after the current task", "将消息加入当前任务之后的队列"),
+	QueuePromptAfterCurrentTask:                  message("Queue a follow-up", "追加排队任务"),
 	QueuedAlbum:                                  message("Queued album", "排队中的相册"),
 	QueuedAttachment:                             message("Queued attachment", "排队中的附件"),
 	QueuedTask:                                   message("Queued task", "排队中的任务"),
@@ -954,7 +963,7 @@ var Msg = struct {
 	SavedBindingsPage:                      message("Saved bindings\nPage %d/%d", "已保存的绑定\n第 %d/%d 页"),
 	SavedBindingsOldestFirstPage:           message("Saved bindings (oldest first)\nPage %d/%d", "已保存的绑定 (最早使用优先)\n第 %d/%d 页"),
 	SavedOmpSessions:                       message("Saved omp sessions", "已保存的 omp 会话"),
-	SelectOMPArgumentPresetArgsNumber:      message("Select an OMP argument preset", "选择 OMP 参数预设"),
+	SelectOMPArgumentPresetArgsNumber:      message("Choose launch preset", "选择启动预设"),
 	ArgumentPresetSelected:                 message("Selected OMP argument preset %d.", "已选择 OMP 参数预设 %d."),
 	NamedArgumentPresetSelected:            message("Selected OMP argument preset %d: %s.", "已选择 OMP 参数预设 %d: %s."),
 	ArgumentPresetApplied:                  message("Applied OMP argument preset %d to this session. Other running conversations were not changed.", "已将 OMP 参数预设 %d 应用于当前 Session. 其他对话中运行的进程保持不变."),
@@ -981,7 +990,7 @@ var Msg = struct {
 	SessionMigrationUnresolvedUseMigrateRecoverRecoverExplicitly:          message("Session migration is unresolved. Use /migrate recover to recover explicitly.", "会话迁移尚未解决. 使用 /migrate recover 显式恢复."),
 	SessionNamed: message("Session named: %s", "会话已命名: %s"),
 	SettingsChangeInterruptedResultCouldNotConfirmed:  message("Settings change interrupted. The result could not be confirmed.", "设置修改已中断. 无法确认结果."),
-	ShowCancelPendingBridgeTasks:                      message("Show and cancel pending bridge tasks", "查看或取消 Bridge 等待中的任务"),
+	ShowCancelPendingBridgeTasks:                      message("Manage task queue", "管理任务队列"),
 	ShowSessionModelContextSpeedQueue:                 message("Show session, model, context, speed and queue", "查看会话, 模型, 上下文, 速度和队列"),
 	CommandHelp:                                       message("Show usage help", "显示使用帮助"),
 	StartNewOmpSessionExistingFilesSessionHistoryWill: message("Start a new omp session in: %s?\nExisting files and session history will be preserved.", "在 %s 中启动新的 omp 会话?\n现有文件和会话历史将保留."),
@@ -1059,19 +1068,34 @@ var Msg = struct {
 	Unpin:                                    message("Unpin", "取消置顶"),
 	Untitled:                                 message("Untitled", "无标题"),
 	Update:                                   message("Update", "更新"),
-	UsageArgsPresetNumberInvalidPresetNumber: message("Usage: /args [preset-number]. Invalid preset number.", "用法: /args [preset-number]. 预设编号无效."),
-	UsageBindingsOld:                         message("Usage: /bindings [old]", "用法: /bindings [old]"),
-	UsageCompact:                             message("Usage: /compact", "用法: /compact"),
-	UsageDoctor:                              message("Usage: /doctor", "用法: /doctor"),
-	UsageExportHtmlSessionId:                 message("Usage: /export [html] [session-id].", "用法: /export [html] [会话 ID]."),
-	UsageFollowupMessage:                     message("Usage: /followup <message>", "用法: /followup <消息>"),
-	UsageMigrateMigrateRecoverOldMigrateRecoverSessionId:  message("Usage: /migrate, /migrate recover old, or /migrate recover <session-id or absolute file path>.", "用法: /migrate, /migrate recover old, 或 /migrate recover <session-id 或绝对文件路径>."),
-	UsageModelModelProviderModel:                          message("Usage: /model or /model provider/model", "用法: /model 或 /model provider/model"),
-	UsageNameSessionTitle:                                 message("Usage: /name <session title>", "用法: /name <会话标题>"),
-	UsageQueue:                                            message("Usage: /queue", "用法: /queue"),
-	UsageResumeResumeOmpSessionID:                         message("Usage: /resume, or /resume <omp session ID>.", "用法: /resume 或 /resume <omp 会话 ID>."),
-	UsageThinking:                                         message("Usage: /thinking", "用法: /thinking"),
-	UseMigrateRecoverOldRestoreSourceSession:              message("Use /migrate recover old to restore the source session.", "恢复源会话请使用 /migrate recover old."),
+	CommandUsage:                             message("Usage: %s", "用法: %s"),
+	InvalidPresetNumber:                      message("Invalid preset number.", "预设编号无效."),
+	HelpUnknown:                              message("No help available here. Use `/help` for Bridge commands. Native help requires an active session with a ready command list.", "当前没有可用的命令帮助. 用 `/help` 查看 Bridge 命令. 查询原生命令需要当前会话正在运行且命令列表已就绪."),
+	HelpDeliveryFailed:                       message("Could not confirm delivery of native command help. Try again later.", "无法确认原生命令帮助是否已送达. 请稍后重试."),
+	HelpPending:                              message("Native command help is still being sent. Try again shortly.", "上一条原生命令帮助仍在发送, 请稍后重试."),
+	HelpHelp:                                 message("`/help` lists Bridge commands. Use `/help goal` or `/help /goal` for details. Native commands and aliases are looked up in the active session only.", "`/help` 列出 Bridge 命令. 用 `/help goal` 或 `/help /goal` 查看详情. 原生命令和别名只查当前运行的会话."),
+	HelpNew:                                  message("Without arguments, reuse the last directory or the workspace root. Otherwise specify a workspace name, absolute path or `~/path`.", "不带参数时使用上次的目录或工作区根目录. 也可指定工作区名称, 绝对路径或 `~/path`."),
+	HelpStop:                                 message("Stops the current task and clears queued tasks. A paused goal is retained. Use `/goal resume` to continue it.", "中断当前任务并清空排队任务. 已暂停的目标会保留, 可用 `/goal resume` 继续."),
+	HelpFollowup:                             message("During a task, plain text may steer the current run. Use `/followup <message>` to queue a separate task instead.", "任务运行期间, 普通消息可能会引导当前任务. 用 `/followup <message>` 将消息作为独立任务排队."),
+	HelpQueue:                                message("Cancel removes only the selected waiting task. `/stop` interrupts the current task and clears the queue.", "取消按钮只移除选中的等待任务. `/stop` 会中断当前任务并清空队列."),
+	HelpReview:                               message("Queues a separate review task. Arguments are passed to OMP's `/review` command.", "审查作为独立任务排队. 参数转交给 OMP 原生 `/review` 命令."),
+	HelpClose:                                message("Closes this topic's OMP session without deleting the workspace or saved history. Use `/resume` to reopen a saved session.", "关闭当前对话的 OMP 会话, 不删除工作目录或已保存的历史. 用 `/resume` 重新打开已保存的会话."),
+	HelpName:                                 message("Renames only the OMP session. Use `/title <title>` to rename the Telegram topic.", "只修改 OMP 会话名称. 要修改 Telegram 话题标题, 请用 `/title <title>`."),
+	HelpTitle:                                message("Renames only the Telegram topic. In a supergroup, the bot needs permission to manage topics. Use `/name <name>` for the OMP session.", "只修改 Telegram 话题标题. 在超级群组中, 机器人需要有管理话题的权限. 要修改 OMP 会话名称, 请用 `/name <name>`."),
+	HelpThinking:                             message("Run `/thinking` while idle and choose a level with the buttons. A typed level is not accepted.", "空闲时发送 `/thinking`, 用按钮选择思考级别. 不支持直接输入级别参数."),
+	HelpCompact:                              message("While idle, `/compact` immediately asks OMP to compact this session's context. It does not start a new session.", "空闲时发送 `/compact` 会立即请求 OMP 压缩当前会话的上下文, 不会新建会话."),
+	HelpHandoff:                              message("Run native handoff while idle with an empty queue. Add instructions to guide the summary. Use `/migrate` to transfer context to a new session.", "空闲且队列为空时执行原生交接, 可附加摘要要求. 要将上下文迁入新会话, 请用 `/migrate`."),
+	HelpGoal:                                 message("`/goal <objective>` - Start a goal.\n`/goal` or `/goal status` - Show the goal.\n`/stop` - Pause execution and clear the queue, keeping the goal.\n`/goal resume` - Continue a paused goal.\n`/goal off` or `/goal drop` - Remove the goal.\n\nStarting, resuming or removing a goal requires an idle session, an empty queue and autoresearch off.", "`/goal <objective>` - 启动目标.\n`/goal` 或 `/goal status` - 查看目标.\n`/stop` - 暂停执行并清空队列, 保留目标.\n`/goal resume` - 继续已暂停的目标.\n`/goal off` 或 `/goal drop` - 移除目标.\n\n启动, 恢复或移除目标时, 会话须空闲, 队列须为空且自动研究已关闭."),
+	HelpResume:                               message("Use `/resume` to browse sessions or provide the OMP session ID directly.", "使用 `/resume` 浏览会话, 或直接指定 OMP 会话 ID."),
+	HelpArgs:                                 message("Use `/args` to list presets or `/args 1` to select the first preset while idle.", "使用 `/args` 查看预设, 或在空闲时用 `/args 1` 选择第一个预设."),
+	HelpExport:                               message("Use `/export` for JSONL or `/export html` for an HTML viewer. Omit the OMP session ID to open the picker. Exports may contain secrets.", "使用 `/export` 导出 JSONL, `/export html` 导出 HTML. 省略 OMP 会话 ID 时打开选择菜单. 导出内容可能包含敏感信息."),
+	HelpBindings:                             message("Use `/bindings old` to show closed bindings first, oldest first within each group.", "使用 `/bindings old` 优先显示已关闭的绑定, 各组内最久未使用的排在前面."),
+	HelpModel:                                message("Use `/model` to choose a role or specify `provider/model` to switch directly while idle.", "使用 `/model` 选择模型角色, 或在空闲时指定 `provider/model` 直接切换."),
+	HelpFast:                                 message("Use `/fast` to toggle, or specify `on`, `ultra` or `off`. OMP determines model support.", "使用 `/fast` 切换, 或指定 `on`, `ultra` 或 `off`. 模型是否支持由 OMP 决定."),
+	HelpMove:                                 message("Specify an absolute path to an existing directory. Project files are not moved.", "请指定已有目录的绝对路径. 不会移动项目文件."),
+	HelpMigrate:                              message("`/migrate` - Transfer context to a new session.\n`/migrate recover old` - Restore the source session.\n`/migrate recover <id>` - Verify a full session ID.\n`/migrate recover <file>` - Verify an absolute session file path.", "`/migrate` - 将上下文迁入新会话.\n`/migrate recover old` - 恢复原会话.\n`/migrate recover <id>` - 核验完整会话 ID.\n`/migrate recover <file>` - 核验会话文件的绝对路径."),
+	HelpLang:                                 message("Use `/lang` to show the current language. `/lang en` and `/lang zh` change it for all chats and topics.", "使用 `/lang` 查看当前语言. `/lang en` 和 `/lang zh` 会切换所有聊天和话题的界面语言."),
+	UseMigrateRecoverOldRestoreSourceSession: message("Use /migrate recover old to restore the source session.", "恢复源会话请使用 /migrate recover old."),
 	UseSingleWorkspaceNameAbsoluteProjectPathPath:         message("Use a single workspace name, an absolute project path, or ~/path.", "请使用单个工作区名称, 项目绝对路径或 ~/path."),
 	UseWorkspaceNameAbsoluteProjectPathPath:               message("Use a workspace name, an absolute project path, or ~/path.", "请使用工作区名称, 项目绝对路径或 ~/path."),
 	WARN:                                                  message("WARN", "警告"),

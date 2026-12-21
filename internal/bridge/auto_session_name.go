@@ -33,7 +33,7 @@ type sessionNameOperation struct {
 
 func (w *worker) beginSessionName(arg string) {
 	if arg == "" {
-		w.say(w.tr(i18n.Msg.UsageNameSessionTitle))
+		w.say(w.commandUsage("name"))
 		return
 	}
 	if w.exportingSession != "" {
