@@ -745,6 +745,13 @@ func TestMain(m *testing.M) {
 				emit(map[string]any{"type": "available_commands_update", "commands": nativeCommands})
 			}
 		}
+		floodStartedPath := os.Getenv("OMP_TELEGRAM_FIXTURE_EVENT_FLOOD_STARTED")
+		signalFloodStarted := func() {
+			err := os.WriteFile(floodStartedPath, nil, 0600)
+			if err != nil {
+				os.Exit(2)
+			}
+		}
 		scan := bufio.NewScanner(os.Stdin)
 		scan.Buffer(make([]byte, 64<<10), (1<<20)+1)
 		for scan.Scan() {
@@ -1166,6 +1173,9 @@ func TestMain(m *testing.M) {
 				emit(resp)
 				continue
 			case "get_state":
+				if floodStartedPath != "" {
+					recordFixtureRPCOrder(typ)
+				}
 				switch goalStateAction {
 				case "hold":
 					goalStateAction = ""
@@ -1794,13 +1804,15 @@ func TestMain(m *testing.M) {
 					go func() {
 						for i := 0; i < 100000; i++ {
 							emit(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "flood"}})
+							if i == 63 {
+								signalFloodStarted()
+							}
 							time.Sleep(time.Millisecond)
 						}
 					}()
 					continue
 				}
 				if text == "event-pressure" {
-					startedPath := os.Getenv("OMP_TELEGRAM_FIXTURE_EVENT_FLOOD_STARTED")
 					stopPath := os.Getenv("OMP_TELEGRAM_FIXTURE_EVENT_FLOOD_STOP")
 					donePath := os.Getenv("OMP_TELEGRAM_FIXTURE_EVENT_FLOOD_DONE")
 					go func() {
@@ -1816,9 +1828,7 @@ func TestMain(m *testing.M) {
 							}
 							emit(map[string]any{"type": eventType})
 							if i == 63 {
-								if err := os.WriteFile(startedPath, nil, 0600); err != nil {
-									os.Exit(2)
-								}
+								signalFloodStarted()
 							}
 							time.Sleep(5 * time.Millisecond)
 						}
@@ -2870,13 +2880,44 @@ func TestTopicsQueueStopAndResume(t *testing.T) {
 }
 
 func TestRPCEventFloodDoesNotStarveControlInput(t *testing.T) {
+	root := t.TempDir()
+	startedPath := filepath.Join(root, "started")
+	orderPath := filepath.Join(root, "rpc-order")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_EVENT_FLOOD_STARTED", startedPath)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_ORDER", orderPath)
 	f, db, send := setupBridge(t)
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for _, id := range []int{2, 3} {
+			var state string
+			err := db.DB.QueryRow("SELECT state FROM inbox WHERE id=?", id).Scan(&state)
+			t.Logf("inbox %d: state=%q err=%v", id, state, err)
+		}
+		_, startErr := os.Stat(startedPath)
+		order, err := os.ReadFile(orderPath)
+		t.Logf("flood started=%t, RPC order=%q err=%v", startErr == nil, strings.Fields(string(order)), err)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, m := range f.messages[max(0, len(f.messages)-5):] {
+			t.Logf("Telegram thread=%v text=%.160q", m["message_thread_id"], m["text"])
+		}
+	})
 	send(update(1, 11, "/new "+t.TempDir()))
 	waitBinding(t, db, 11)
 	send(update(2, 11, "event-flood"))
-	time.Sleep(50 * time.Millisecond)
+	// Exercise /status during actual streaming, not during prompt startup.
+	waitForTimeout(t, 15*time.Second, func() bool {
+		_, err := os.Stat(startedPath)
+		if err != nil {
+			return false
+		}
+		var state string
+		err = db.DB.QueryRow("SELECT state FROM inbox WHERE id=2").Scan(&state)
+		return err == nil && state == "submitted"
+	})
 	send(update(3, 11, "/status"))
-	// Race-instrumented child-process event handling can be delayed under CI load.
 	waitForTimeout(t, 15*time.Second, func() bool { return f.has(11, "fixture/safe") })
 }
 
