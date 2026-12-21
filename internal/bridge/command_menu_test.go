@@ -855,11 +855,11 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 			}
 			switch entry.Command {
 			case "new":
-				if usage != "[name | path]" {
+				if usage != "[name|path]" {
 					t.Fatalf("missing workspace name or path: %q", entry.Description)
 				}
 			case "migrate":
-				if usage != "[recover (old | <session-id> | <file>)]" {
+				if usage != "[recover (old|<id>|<file>)]" {
 					t.Fatalf("ambiguous migration recovery target: %q", entry.Description)
 				}
 			case "followup":
@@ -867,11 +867,11 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 					t.Fatalf("missing required message: %q", entry.Description)
 				}
 			case "export":
-				if usage != "[html] [session-id]" {
+				if usage != "[html] [id]" {
 					t.Fatalf("incorrect export arguments: %q", entry.Description)
 				}
 			case "goal":
-				if usage != "[objective | status | resume | off | drop]" {
+				if usage != "[objective|status|resume|off|drop]" {
 					t.Fatalf("missing goal operations: %q", entry.Description)
 				}
 			case "thinking":
@@ -880,6 +880,56 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestSingleCommandHelpStaysLocal(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	for _, language := range []i18n.Language{i18n.English, i18n.Chinese} {
+		w.b.setLanguage(language)
+		command("/help goal")
+		goal := latestLanguageOutput(t, w)
+		rendered := telegram.ConvertMarkdown(goal)
+		conditions := []string{"Starting, resuming or removing", "idle session", "empty queue", "autoresearch off"}
+		if language == i18n.Chinese {
+			conditions = []string{"启动, 恢复或移除", "会话须空闲", "队列须为空", "自动研究已关闭"}
+		}
+		for _, condition := range conditions {
+			if !strings.Contains(rendered, condition) {
+				t.Fatalf("goal help omitted mutation conditions: %q", rendered)
+			}
+		}
+		for _, part := range []string{"/goal status", "/goal resume", "/goal off", "/goal drop", "/stop"} {
+			if !strings.Contains(rendered, "<code>"+part+"</code>") {
+				t.Fatalf("missing %s in goal help: %q", part, goal)
+			}
+		}
+		command("/help /goal")
+		if latestLanguageOutput(t, w) != goal {
+			t.Fatal("slash-prefixed command help differs")
+		}
+		for _, name := range []string{"followup", "queue", "review", "close", "name", "title", "thinking", "compact", "handoff"} {
+			command("/help " + name)
+			text := telegram.ConvertMarkdown(latestLanguageOutput(t, w))
+			if !strings.HasPrefix(text, "<code>/"+name) || !strings.Contains(text, "\n\n") {
+				t.Fatalf("missing detailed help or code formatting for %s: %q", name, text)
+			}
+		}
+		command("/help reload")
+		if latestLanguageOutput(t, w) != w.tr(i18n.Msg.HelpUnknown) {
+			t.Fatal("native command was not handled as a local help miss")
+		}
+		command("/start goal")
+		if !strings.Contains(latestLanguageOutput(t, w), "\n/new [name|path]") {
+			t.Fatal("a Telegram start payload changed the help overview")
+		}
+		command("/export html one two")
+		if !strings.Contains(latestLanguageOutput(t, w), "/export [html] [id]") {
+			t.Fatal("usage error diverged from the export menu")
+		}
+	}
+	if w.client != nil || w.taskActive() || len(w.queue) != 0 {
+		t.Fatal("local help or usage errors started an operation")
 	}
 }
 
@@ -947,7 +997,7 @@ func requireCommandMenuLanguage(t *testing.T, f *commandMenuTransport, chatID in
 		for _, command := range f.menus[chatID][code] {
 			if command.Command == "help" {
 				found = true
-				if command.Description != i18n.Text(language, i18n.Msg.CommandHelp) {
+				if command.Description != "[command] - "+i18n.Text(language, i18n.Msg.CommandHelp) {
 					t.Fatalf("menu chat=%d language=%q did not converge to %s: %q", chatID, code, language, command.Description)
 				}
 			}

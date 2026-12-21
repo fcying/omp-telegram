@@ -46,8 +46,11 @@ func autoresearchClear(args string) bool {
 }
 
 func (w *worker) researchAvailable(client *omp.Client) bool {
-	catalog := client.CommandCatalog()
-	return catalog.State != omp.CatalogUnknown && catalog.HasExtensionCommand("autoresearch") && catalog.HasExecutableCommand("autoresearch")
+	return catalogSupportsResearch(client.CommandCatalog())
+}
+
+func catalogSupportsResearch(catalog omp.CommandCatalog) bool {
+	return catalog.HasExtensionCommand("autoresearch") && catalog.HasExecutableCommand("autoresearch")
 }
 
 func (w *worker) researchModeFailure() {

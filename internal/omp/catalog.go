@@ -320,7 +320,6 @@ func parseCommandCatalog(data []byte) (map[string]commandInfo, error) {
 
 // Optional display metadata must never invalidate an executable command.
 func commandMenuDescription(name, description string, input, subcommands json.RawMessage) string {
-	description = normalizeCommandDescription(description)
 	var args struct {
 		Hint string `json:"hint"`
 	}
@@ -332,73 +331,183 @@ func commandMenuDescription(name, description string, input, subcommands json.Ra
 	if hint == "arguments" {
 		hint = ""
 	}
-	// Session's native hint also advertises deletion, which the bridge refuses.
-	if name == "session" && strings.Contains(strings.ToLower(hint), "delete") {
+	if len(subcommands) != 0 || name == "session" {
+		original := hint
+		var unfiltered string
+		hint, unfiltered = expandSubcommandHint(name, hint, subcommands)
+		// OMP may repeat either the placeholder or its full expansion.
+		if name == "session" && (original != hint || unfiltered != "") {
+			description = stripOriginalSessionUsage(description, original, unfiltered)
+		}
+	}
+	hint, fits := normalizeCommandText(hint, 256, true)
+	if !fits || hint == "" {
+		return normalizeCommandDescription(description)
+	}
+	// Before deduplication a matching prefix may contain two extra spaces per
+	// pipe. Keep that space and the separator until the final display pass.
+	const separator = " - "
+	limit := 256 + 2*strings.Count(hint, "|") + len(separator)
+	description, _ = normalizeCommandText(description, limit, false)
+	prefix, tail, _ := strings.Cut(description, separator)
+	if prefix != hint && strings.Contains(prefix, "|") {
+		compact, complete := normalizeCommandText(prefix, 256, true)
+		if complete {
+			prefix = compact
+		}
+	}
+	if prefix == hint {
+		description = tail
+	}
+	if description == "" {
+		return hint
+	}
+	text := normalizeCommandDescription(hint + separator + description)
+	if len(text) <= len(hint)+len(separator) {
+		return hint
+	}
+	return text
+}
+
+func stripOriginalSessionUsage(description, hint, unfiltered string) string {
+	if description == "" {
+		return ""
+	}
+	// Allow a full prefix, optional spaces around pipes and a full body.
+	pipes := max(strings.Count(hint, "|"), strings.Count(unfiltered, "|"))
+	bounded, _ := normalizeCommandText(description, 256+2*pipes+len(" - ")+256, false)
+	prefix, tail, _ := strings.Cut(bounded, " - ")
+	candidate, fits := normalizeCommandText(prefix, 256, true)
+	if !fits || candidate == "" {
+		return description
+	}
+	for _, usage := range []string{hint, unfiltered} {
+		original, complete := normalizeCommandText(usage, 256, true)
+		if complete && candidate == original {
+			return tail
+		}
+	}
+	return description
+}
+
+// Only the standalone verb is blocked, not names such as delete-history.
+func hasSessionDeleteOption(hint string) bool {
+	for option := range strings.SplitSeq(strings.Trim(hint, "[]<>"), "|") {
+		if strings.EqualFold(strings.TrimSpace(option), "delete") {
+			return true
+		}
+	}
+	return false
+}
+
+const maxMenuSubcommands = 5
+
+// A list of choices alone does not tell us whether a subcommand is required.
+func expandSubcommandHint(name, hint string, raw json.RawMessage) (display, unfiltered string) {
+	var sessionOptions string
+	if name == "session" && hasSessionDeleteOption(hint) {
+		original := hint
 		switch {
 		case strings.HasPrefix(hint, "[") && strings.HasSuffix(hint, "]"):
 			hint = "[subcommand]"
 		case strings.HasPrefix(hint, "<") && strings.HasSuffix(hint, ">"):
 			hint = "<subcommand>"
 		default:
-			return description
+			return "", ""
 		}
+		sessionOptions = original[1 : len(original)-1]
 	}
-	if len(subcommands) != 0 {
-		hint = expandSubcommandHint(name, hint, subcommands)
-	}
-	if hint == "" || len(hint) > 256 {
-		return description
-	}
-	hint = normalizeCommandDescription(strings.ReplaceAll(hint, "|", " | "))
-	if hint == "" || hint == description || strings.HasPrefix(description, hint+" - ") {
-		return description
-	}
-	if description == "" {
-		return hint
-	}
-	return normalizeCommandDescription(hint + " - " + description)
-}
-
-// A list of choices alone does not tell us whether a subcommand is required.
-func expandSubcommandHint(name, hint string, raw json.RawMessage) string {
 	if hint != "<subcommand>" && hint != "[subcommand]" {
-		return hint
+		return hint, ""
 	}
-	var choices []struct {
+
+	var choices [maxMenuSubcommands]struct {
 		Name  string `json:"name"`
 		Usage string `json:"usage"`
 	}
-	err := json.Unmarshal(raw, &choices)
-	if err != nil || len(choices) > 5 {
-		return hint
+	count := 0
+	if len(raw) != 0 && !bytes.Equal(raw, []byte("null")) {
+		// The enclosing catalog already validated the JSON. Stop at the sixth
+		// entry without materializing the rest of a large command list.
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		token, err := decoder.Token()
+		if err != nil || token != json.Delim('[') {
+			return hint, ""
+		}
+		for decoder.More() {
+			if count == len(choices) {
+				return hint, ""
+			}
+			err = decoder.Decode(&choices[count])
+			if err != nil {
+				return hint, ""
+			}
+			count++
+		}
 	}
-	var options []string
-	for _, choice := range choices {
-		option := strings.TrimSpace(choice.Name)
-		if option == "" || name == "session" && strings.EqualFold(option, "delete") {
+	// Without structured metadata, filter only a flat list of literal verbs.
+	if count == 0 && sessionOptions != "" {
+		for option := range strings.SplitSeq(sessionOptions, "|") {
+			option = strings.TrimSpace(option)
+			if count == len(choices) || option == "" || strings.ContainsAny(option, "[]<>()") || strings.ContainsFunc(option, unicode.IsSpace) {
+				return hint, ""
+			}
+			choices[count].Name = option
+			count++
+		}
+	}
+	var options, original [maxMenuSubcommands]string
+	used, total := 0, 0
+	for _, choice := range choices[:count] {
+		verb := strings.TrimSpace(choice.Name)
+		if verb == "" {
 			continue
 		}
+		option := verb
 		if choice.Usage != "" {
 			option += " " + choice.Usage
 		}
-		options = append(options, option)
+		if name == "session" {
+			original[total] = option
+			total++
+			if strings.EqualFold(verb, "delete") {
+				continue
+			}
+		}
+		options[used] = option
+		used++
 	}
-	list := strings.Join(options, " | ")
-	if list == "" || len(list) > 128 {
-		return hint
+	// Keep the exact pre-filter enumeration for prefix comparison only.
+	if total > used && sessionOptions == "" {
+		unfiltered = strings.Replace(hint, "subcommand", strings.Join(original[:total], "|"), 1)
 	}
-	return strings.Replace(hint, "subcommand", list, 1)
+	list, fits := normalizeCommandText(strings.Join(options[:used], "|"), 128, true)
+	if !fits || list == "" {
+		return hint, unfiltered
+	}
+	return strings.Replace(hint, "subcommand", list, 1), unfiltered
 }
 
-// Normalize in one pass, retaining at most Telegram's 256 UTF-16 code units.
 func normalizeCommandDescription(description string) string {
+	text, _ := normalizeCommandText(description, 256, false)
+	return text
+}
+
+// Descriptions may be truncated, but a partial argument hint changes its meaning.
+// Count UTF-16 units after collapsing whitespace and compacting hint separators.
+func normalizeCommandText(description string, limit int, hint bool) (string, bool) {
 	var normalized strings.Builder
 	units := 0
 	space := false
+	afterPipe := false
 	for _, char := range description {
 		if unicode.IsSpace(char) || unicode.IsControl(char) {
-			space = units > 0
+			space = units > 0 && !afterPipe
 			continue
+		}
+		afterPipe = hint && char == '|'
+		if afterPipe {
+			space = false
 		}
 		width := 1
 		if char > 0xffff {
@@ -407,11 +516,11 @@ func normalizeCommandDescription(description string) string {
 		if space {
 			width++
 		}
-		if units+width > 256 {
-			break
+		if units+width > limit {
+			return normalized.String(), false
 		}
 		if units == 0 {
-			normalized.Grow(min(len(description), 256*3))
+			normalized.Grow(min(len(description), limit*3))
 		}
 		if space {
 			normalized.WriteByte(' ')
@@ -420,7 +529,7 @@ func normalizeCommandDescription(description string) string {
 		units += width
 		space = false
 	}
-	return normalized.String()
+	return normalized.String(), true
 }
 
 func (c *Client) receiveCommandCatalogUpdate(frame []byte) error {

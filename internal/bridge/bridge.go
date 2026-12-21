@@ -335,6 +335,7 @@ type worker struct {
 	activeAttachmentDir         string
 	rootRequestID               string
 	nativeCatalog               nativeCommandCatalog
+	nativeHelp                  nativeHelpDelivery
 	research                    autoresearchState
 	nativeControl               *nativeControlRequest
 	workspaceMove               *workspaceMoveRequest
@@ -625,33 +626,34 @@ type bridgeCommand struct {
 	Command     string
 	Usage       string
 	Description i18n.Message
+	Detail      i18n.Message
 }
 
 var botCommands = []bridgeCommand{
-	{Command: "new", Usage: "[name | path]", Description: i18n.Msg.NewSessionNewNameProjectPath},
-	{Command: "stop", Description: i18n.Msg.StopTaskClearQueue},
-	{Command: "followup", Usage: "<message>", Description: i18n.Msg.QueuePromptAfterCurrentTask},
-	{Command: "queue", Description: i18n.Msg.ShowCancelPendingBridgeTasks},
-	{Command: "resume", Usage: "[session-id]", Description: i18n.Msg.ChoosePinOmpSessionWorkingDirectory},
-	{Command: "args", Usage: "[number]", Description: i18n.Msg.SelectOMPArgumentPresetArgsNumber},
-	{Command: "review", Usage: "[arguments]", Description: i18n.Msg.RunOmpReviewReviewArguments},
-	{Command: "close", Description: i18n.Msg.CloseOmpKeepWorkspaceSession},
-	{Command: "export", Usage: "[html] [session-id]", Description: i18n.Msg.ExportOmpSessionExportHtmlSessionId},
-	{Command: "bindings", Usage: "[old]", Description: i18n.Msg.ListSavedBindingsBindingsOld},
+	{Command: "new", Usage: "[name|path]", Description: i18n.Msg.NewSessionNewNameProjectPath, Detail: i18n.Msg.HelpNew},
+	{Command: "stop", Description: i18n.Msg.StopTaskClearQueue, Detail: i18n.Msg.HelpStop},
+	{Command: "followup", Usage: "<message>", Description: i18n.Msg.QueuePromptAfterCurrentTask, Detail: i18n.Msg.HelpFollowup},
+	{Command: "queue", Description: i18n.Msg.ShowCancelPendingBridgeTasks, Detail: i18n.Msg.HelpQueue},
+	{Command: "resume", Usage: "[id]", Description: i18n.Msg.ChoosePinOmpSessionWorkingDirectory, Detail: i18n.Msg.HelpResume},
+	{Command: "args", Usage: "[number]", Description: i18n.Msg.SelectOMPArgumentPresetArgsNumber, Detail: i18n.Msg.HelpArgs},
+	{Command: "review", Usage: "[args]", Description: i18n.Msg.RunOmpReviewReviewArguments, Detail: i18n.Msg.HelpReview},
+	{Command: "close", Description: i18n.Msg.CloseOmpKeepWorkspaceSession, Detail: i18n.Msg.HelpClose},
+	{Command: "export", Usage: "[html] [id]", Description: i18n.Msg.ExportOmpSessionExportHtmlSessionId, Detail: i18n.Msg.HelpExport},
+	{Command: "bindings", Usage: "[old]", Description: i18n.Msg.ListSavedBindingsBindingsOld, Detail: i18n.Msg.HelpBindings},
 	{Command: "status", Description: i18n.Msg.ShowSessionModelContextSpeedQueue},
 	{Command: "doctor", Description: i18n.Msg.RunSafeDiagnostics},
-	{Command: "name", Usage: "<name>", Description: i18n.Msg.NameOmpSessionNameTitle},
-	{Command: "title", Usage: "<title>", Description: i18n.Msg.RenameTelegramTopicTitle},
-	{Command: "model", Usage: "[provider/model]", Description: i18n.Msg.ChooseCycleRoleModelProviderModel},
-	{Command: "thinking", Description: i18n.Msg.ChooseThinkingLevelSession},
-	{Command: "fast", Usage: "[on | ultra | off]", Description: i18n.Msg.ToggleNativeFastMode},
-	{Command: "goal", Usage: "[objective | status | resume | off | drop]", Description: i18n.Msg.GoalCommand},
-	{Command: "move", Usage: "<absolute-path>", Description: i18n.Msg.MoveCurrentSessionWorkspace},
-	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle},
-	{Command: "handoff", Usage: "[instructions]", Description: i18n.Msg.RunNativeHandoffHandoffInstructions},
-	{Command: "migrate", Usage: "[recover (old | <session-id> | <file>)]", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile},
-	{Command: "lang", Usage: "[en | zh]", Description: i18n.Msg.Language.CommandDescription},
-	{Command: "help", Description: i18n.Msg.CommandHelp},
+	{Command: "name", Usage: "<name>", Description: i18n.Msg.NameOmpSessionNameTitle, Detail: i18n.Msg.HelpName},
+	{Command: "title", Usage: "<title>", Description: i18n.Msg.RenameTelegramTopicTitle, Detail: i18n.Msg.HelpTitle},
+	{Command: "model", Usage: "[provider/model]", Description: i18n.Msg.ChooseCycleRoleModelProviderModel, Detail: i18n.Msg.HelpModel},
+	{Command: "thinking", Description: i18n.Msg.ChooseThinkingLevelSession, Detail: i18n.Msg.HelpThinking},
+	{Command: "fast", Usage: "[on|ultra|off]", Description: i18n.Msg.ToggleNativeFastMode, Detail: i18n.Msg.HelpFast},
+	{Command: "goal", Usage: "[objective|status|resume|off|drop]", Description: i18n.Msg.GoalCommand, Detail: i18n.Msg.HelpGoal},
+	{Command: "move", Usage: "<path>", Description: i18n.Msg.MoveCurrentSessionWorkspace, Detail: i18n.Msg.HelpMove},
+	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle, Detail: i18n.Msg.HelpCompact},
+	{Command: "handoff", Usage: "[instructions]", Description: i18n.Msg.RunNativeHandoffHandoffInstructions, Detail: i18n.Msg.HelpHandoff},
+	{Command: "migrate", Usage: "[recover (old|<id>|<file>)]", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile, Detail: i18n.Msg.HelpMigrate},
+	{Command: "lang", Usage: "[en|zh]", Description: i18n.Msg.Language.CommandDescription, Detail: i18n.Msg.HelpLang},
+	{Command: "help", Usage: "[command]", Description: i18n.Msg.CommandHelp, Detail: i18n.Msg.HelpHelp},
 }
 
 const pendingInputBatchSize = 256
@@ -1899,6 +1901,9 @@ func (w *worker) run() {
 			w.commandCatalogFinished(result)
 			w.dispatch()
 			continue
+		case failed := <-w.nativeHelp.done:
+			w.nativeHelpFinished(failed)
+			continue
 		case result := <-w.migrationResults:
 			w.migrationFinished(result)
 			continue
@@ -1996,6 +2001,8 @@ func (w *worker) run() {
 			w.previewFinished(result)
 		case result := <-w.nativeCatalog.results:
 			w.commandCatalogFinished(result)
+		case failed := <-w.nativeHelp.done:
+			w.nativeHelpFinished(failed)
 		case result := <-w.operations:
 			w.operationReturned(result)
 		case result := <-w.topicRenameResults:
@@ -2946,7 +2953,7 @@ func (w *worker) renameNewTopic(workspace string) {
 
 func (w *worker) renameTopicTitle(title string) {
 	if title == "" {
-		w.say(w.tr(i18n.Msg.UsageTitleTopicTitle))
+		w.say(w.commandUsage("title"))
 		return
 	}
 	if w.key.thread == 0 {
@@ -3083,7 +3090,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 			}
 			cwd = expectedCWD
 		} else if !validSessionID(target) {
-			return w.tr(i18n.Msg.UsageResumeResumeOmpSessionID)
+			return w.commandUsage("resume")
 		}
 		if !w.restoring {
 			cwd = expectedCWD
@@ -3537,7 +3544,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 	}
 	if cmd == "/followup" {
 		if arg == "" {
-			w.say(w.tr(i18n.Msg.UsageFollowupMessage))
+			w.say(w.commandUsage("followup"))
 			w.mark(in.id, "done")
 			return
 		}
@@ -3553,7 +3560,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		if !w.consumeFinalAction() {
 			return
 		}
-		w.say(w.commandHelp())
+		w.showCommandHelp(cmd, arg)
 	case "/lang":
 		w.handleLanguageCommand(arg)
 	case "/new":
@@ -3578,7 +3585,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 	case "/export":
 		format, sessionID, ok := parseExportArgs(arg)
 		if !ok {
-			w.say(w.tr(i18n.Msg.UsageExportHtmlSessionId))
+			w.say(w.commandUsage("export"))
 			return
 		}
 		if sessionID == "" {
@@ -3588,7 +3595,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		}
 	case "/bindings":
 		if arg != "" && arg != "old" {
-			w.say(w.tr(i18n.Msg.UsageBindingsOld))
+			w.say(w.commandUsage("bindings"))
 			return
 		}
 		if !w.consumeFinalAction() {
@@ -3604,7 +3611,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		w.stop()
 	case "/queue":
 		if arg != "" {
-			w.say(w.tr(i18n.Msg.UsageQueue))
+			w.say(w.commandUsage("queue"))
 			return
 		}
 		if !w.consumeFinalAction() {
@@ -3615,7 +3622,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		w.status()
 	case "/doctor":
 		if arg != "" {
-			w.say(w.tr(i18n.Msg.UsageDoctor))
+			w.say(w.commandUsage("doctor"))
 			return
 		}
 		w.runDoctor()
@@ -3630,13 +3637,13 @@ func (w *worker) handleSlash(in incoming, text string) {
 		}
 		provider, model, ok := strings.Cut(arg, "/")
 		if !ok || provider == "" || model == "" {
-			w.say(w.tr(i18n.Msg.UsageModelModelProviderModel))
+			w.say(w.commandUsage("model"))
 			return
 		}
 		w.switchModel(provider, model)
 	case "/thinking":
 		if arg != "" {
-			w.say(w.tr(i18n.Msg.UsageThinking))
+			w.say(w.commandUsage("thinking"))
 			return
 		}
 		w.showThinkingPicker(in.msg.From.ID)
@@ -3644,7 +3651,7 @@ func (w *worker) handleSlash(in incoming, text string) {
 		w.handoff(arg)
 	case "/compact":
 		if arg != "" {
-			w.say(w.tr(i18n.Msg.UsageCompact))
+			w.say(w.commandUsage("compact"))
 			return
 		}
 		if w.sessionControlBusy() {
@@ -3991,7 +3998,7 @@ func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
 			if !open {
 				return false
 			}
-			held := p.hold(raw)
+			held := w.holdPendingEvent(p, raw)
 			if !held {
 				return false
 			}
@@ -4758,13 +4765,22 @@ func (w *worker) drainPreviewResults() {
 func (w *worker) ingestEvent(raw []byte) {
 	p := w.pendingSubmission
 	if p != nil {
-		held := p.hold(raw)
+		held := w.holdPendingEvent(p, raw)
 		if !held {
 			w.failPendingSubmission()
 		}
 		return
 	}
 	w.event(raw)
+}
+
+// The reader publishes catalog changes before forwarding the frame. Cancel
+// stale sends immediately, but leave event ownership and replay to the ACK.
+func (w *worker) holdPendingEvent(p *pendingSubmission, raw []byte) bool {
+	if w.nativeHelp.cancel != nil {
+		w.cancelStaleNativeHelp(w.client.CommandCatalog())
+	}
+	return p.hold(raw)
 }
 
 func (w *worker) event(raw []byte) {

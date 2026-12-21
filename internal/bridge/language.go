@@ -84,7 +84,7 @@ func (w *worker) handleLanguageCommand(arg string) {
 	}
 	language, ok := i18n.Parse(arg)
 	if !ok {
-		w.say(w.tr(i18n.Msg.Language.Usage))
+		w.say(w.commandUsage("lang"))
 		return
 	}
 	if !w.consumeFinalAction() {
@@ -96,8 +96,4 @@ func (w *worker) handleLanguageCommand(arg string) {
 		return
 	}
 	w.say(i18n.Text(language, i18n.Msg.Language.Changed))
-}
-
-func (w *worker) commandHelp() string {
-	return commandHelp(w.b.version, w.b.language())
 }

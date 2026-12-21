@@ -723,6 +723,20 @@ func TestMigrationWorkflowStopCancelsStartupBeforeReadyAndRequiresReaping(t *tes
 	migrationWorkflowCommitted(t, w, source, source.SessionID, source.Session)
 }
 
+func TestMigrationGateAllowsTargetedHelpWithoutUnlocking(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	locked := &store.Migration{ID: "help-gate", Phase: "verify", Source: w.binding}
+	w.migration = locked
+	command("/help migrate")
+	text := latestLanguageOutput(t, w)
+	if !strings.Contains(text, "/migrate recover old") || !strings.Contains(text, "/migrate recover <file>") || strings.Contains(text, "\n/new ") {
+		t.Fatalf("missing focused recovery help: %q", text)
+	}
+	if w.migration != locked || w.migrationRun != nil || w.client != nil || len(w.queue) != 0 {
+		t.Fatal("help changed the migration lock or started work")
+	}
+}
+
 func TestMigrationGateAllowsLanguageChangesWithoutUnlocking(t *testing.T) {
 	db, err := store.Open(t.TempDir())
 	requireStoreOK(t, err)

@@ -281,6 +281,12 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	if !catalog.HasBuiltinCommand("reload") || !catalog.HasBuiltinCommand("refresh") {
 		t.Fatal("OMP did not advertise the reload command and its refresh alias")
 	}
+	for _, name := range []string{"reload", "refresh", "skill_bridge_check"} {
+		help := w.nativeCommandHelp(name).text
+		if !strings.Contains(telegram.ConvertMarkdown(help), "<code>/"+name+"</code>") {
+			t.Fatal("native help did not resolve a known command or alias")
+		}
+	}
 	added := filepath.Join(root, "agent", "skills", "added-live")
 	requireStoreOK(t, os.MkdirAll(added, 0700))
 	requireStoreOK(t, os.WriteFile(filepath.Join(added, "SKILL.md"), []byte("---\nname: added-live\ndescription: Test live discovery\n---\nAdded after startup.\n"), 0600))

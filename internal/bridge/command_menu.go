@@ -95,6 +95,9 @@ func (b *Bridge) bootstrapCommandMenus(ctx context.Context) {
 func nativeMenuCommands(catalog omp.CommandCatalog, aliases map[string]string, builtinsOnly bool) []telegram.BotCommand {
 	var commands []telegram.BotCommand
 	for name := range catalog.ExecutableCommands {
+		if name == "autoresearch" && !catalogSupportsResearch(catalog) {
+			continue
+		}
 		if telegramNativeCommandName(name) && (!builtinsOnly || catalog.HasBuiltinCommand(name)) {
 			commands = append(commands, telegram.BotCommand{Command: name, Description: catalog.CommandDescription(name)})
 		}
