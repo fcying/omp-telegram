@@ -26,9 +26,6 @@ type assistantDelivery struct {
 	messages       int
 	bytes          int
 	body           bool
-	queuedBytes    int
-	queuedParts    int
-	truncated      bool
 	staged         bool
 	statusOutboxID int64
 }
@@ -46,23 +43,22 @@ func (w *worker) remainingAssistantReplies(notice string) []string {
 	return parts
 }
 
-// Limits apply to the whole root (or research round), not each message. Capacity
-// for the terminal status and one truncation notice cannot be reclaimed later.
+// Bound one assistant message, reserving room for terminal status and a
+// truncation notice. Only the separate live output cap spans messages.
 func (w *worker) boundedAssistantReplies(text string) ([]string, bool) {
 	return w.boundedAssistantRepliesWithHeader(text, "")
 }
 
 func (w *worker) boundedAssistantRepliesWithHeader(text, header string) ([]string, bool) {
-	state := &w.assistantDelivery
-	if text == "" || state.truncated {
-		return nil, state.truncated
+	if text == "" {
+		return nil, false
 	}
 	notice := w.tr(i18n.Msg.ReplyTruncated)
-	byteBudget := max(0, maxFinalReplyBytes-assistantStatusReserveBytes-len(notice)-state.queuedBytes)
+	byteBudget := maxFinalReplyBytes - assistantStatusReserveBytes - len(notice)
 	if header != "" {
 		byteBudget = max(0, byteBudget-len(header)-2)
 	}
-	partBudget := max(0, maxFinalReplyMessages-2-state.queuedParts)
+	const partBudget = maxFinalReplyMessages - 2
 	truncated := len(text) > byteBudget
 	if truncated {
 		text = truncateUTF8(text, byteBudget)
@@ -187,10 +183,6 @@ func (w *worker) queueAssistantTextWithHeader(text string, enforceInputBudget bo
 	}
 	if text != "" {
 		parts, truncated := w.boundedAssistantRepliesWithHeader(text, header)
-		queuedBytes := 0
-		for _, part := range parts {
-			queuedBytes += len(part)
-		}
 		if len(parts) != 0 {
 			var err error
 			var firstID int64
@@ -220,9 +212,6 @@ func (w *worker) queueAssistantTextWithHeader(text string, enforceInputBudget bo
 				w.rotatePreview(w.previewReplyTo)
 			}
 		}
-		w.assistantDelivery.queuedBytes += queuedBytes
-		w.assistantDelivery.queuedParts += len(parts)
-		w.assistantDelivery.truncated = truncated
 		w.assistantDelivery.bytes += min(len(text), maxAssistantOutputBytes-w.assistantDelivery.bytes)
 		w.assistantDelivery.body = true
 	}

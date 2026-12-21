@@ -216,7 +216,7 @@ Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停�
 | 重组逻辑帧 | 最大 64 MiB, 验证 chunk 帧结构/顺序/长度. |
 | RPC 缓冲资源 | 物理/重组容量及排队事件字节共享 64 MiB credit; worker 接收事件后归还其 credit. 等待 ACK 的独立缓存最多保留 128 帧且底层容量合计不超过 64 MiB, 包括补读的响应前事件. 超限时退役 client, 提交按结果不确定处理. |
 | terminal 前 assistant 文本 | finalized 加 pending 输出有 4 MiB 逻辑上限, 保留的 stream 另有 4 MiB 上限. Finalized 消息替换其对应流式文本的逻辑计数. 完成前超限是 uncertain, 不是成功后的显示截断. |
-| 已确认最终显示 | 含 header/通知最多 1 MiB 和 32 条 Telegram 消息; 明确截断不会把确认完成的任务变为失败. |
+| 助手回复显示 | 每条助手回复含 header/通知最多 1 MiB 和 32 条 Telegram 消息. 明确截断不会把确认完成的任务变为失败. |
 
 逻辑帧容量与缓冲资源策略相互独立: 接近上限的合法帧在物理 chunk 或排队事件仍被保留时, 也可能耗尽 credit. RPC reader 从不执行 Telegram 投递.
 
@@ -435,7 +435,7 @@ Progress 关闭或被抑制时, 采样仍可服务中间状态栏. 已完成中�
 
 位置去重区分 staged 文字与不可变的已排入历史. `agent_end` 快照包括 `isTerminal:false` 时只能修正未提交正文; 重复位置可更新终结 metadata, 但不能改写已提交文字或重复累计指标. 只有 metadata 的快照保留未提交文字. 非终结修正在排入输出前仍受任务剩余输入预算限制. UI 请求仅 `ask`, `confirm`, `select`, `input` 和 `editor` 属于交互式 continuation. 被动 UI metadata 不冲刷 staged 文字, 也不中断正在等待的最终状态采样.
 
-原生 `agent_end` 可能重复已流送消息, 也可能只包含压缩后的后缀. 对账按所有 role 的位置计数, 包括 user 和 tool-result, 存在原始 `messageCount` 时使用它定位后缀; 不同位置的相同 assistant 正文仍是独立消息. 缺少最终 `message_end` 或原生 continuation/中断时保留未提交正文, 不重发此前内容. 原有每 root 或研究 round 的字节/消息预算跨所有正文消息累计, 预留终结状态及单次明确截断提示. 普通输入, steer, 所有权, session 围栏及交付不确定时不重放的策略不变.
+原生 `agent_end` 可能重复已流送消息, 也可能只包含压缩后的后缀. 对账按所有 role 的位置计数, 包括 user 和 tool-result, 存在原始 `messageCount` 时使用它定位后缀; 不同位置的相同 assistant 正文仍是独立消息. 缺少最终 `message_end` 或原生 continuation/中断时保留未提交正文, 不重发此前内容. 每条助手消息独立计算显示预算, 预留终结状态和一次截断提示的空间. 同一消息的流式片段共用预算. 显示截断不影响后续回复, 也不重置终态前的累计输出限制. 普通输入, steer, 所有权, session 围栏及交付不确定时不重放的策略不变.
 
 [`markdown_inline.go`](../internal/telegram/markdown_inline.go) 在 HTML 转义前对源码分词, 在普通段落内跨 soft newline 配对 delimiter run, 将 code 和链接目标排除在 delimiter 配对之外, 不使用可被原文伪造的占位符. ASCII 标点转义保留原始源码以重建预览, 同时解码可见正文; code 正文和 URL 目标中的反斜线保持字面含义. 包括重叠标签在内的链接候选通过一次线性扫描建立索引, URL 和 title 使用有限后缀状态; 消费转义 opener 或 code span 后不重新搜索整段后缀. Delimiter 搜索按 marker 和 closer 规则类别缓存搜索下界, 不能继续匹配的删除线残余移出匹配栈. 相邻字符缺失通过源码偏移识别, 不使用 NUL rune 哨兵, 原始 NUL 字形不会被误当成消息边缘. 输出 code 前关闭活动的 emphasis/link 实体, 后续普通文本按需恢复, heading 也遵循同一规则. Inline code padding 支持在字面反引号外围选择安全标记. 列表空行保留为 block 层的段落间隔. Telegram 拒绝 entity 解析时, 原文能容纳则重试原文; 否则客户端仅移除自己生成的 HTML 标签并解码转义, 重试相同的有界可见正文, 不截断内容. 这些渲染修复不证明所有 Telegram iOS 展示报告的根因已确定.
 

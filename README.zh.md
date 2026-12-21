@@ -409,7 +409,7 @@ Extensions 仍独立支持基于 questions 的 `ui.askDialog` 和 `set_ask_dialo
 
 不支持 undo/rewind 和 redo, 语音/转写, 自动创建 topic, 以及任意终端或编辑器界面. 原生 Ask, 选择, 确认和纯文本输入对话按上文支持, 但不是所有交互式工具审批都能远程完成. Bridge 从不自动批准工具操作.
 
-输出过大或回复过多时可能截断, 并明确提示. OMP 原生 session 历史不会被截断.
+单条助手回复过长时会截断并提示. 后续回复和最终总结各自独立计算显示上限. OMP 原生 session 历史不会被截断.
 
 ## 进度界面
 
