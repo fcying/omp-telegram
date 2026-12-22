@@ -302,6 +302,13 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	}
 	t.Log("/reload keep: OMP advertised a newly added skill without invoking the model")
 
+	input(308, "/handoff --local")
+	until(func() bool { return !w.sessionOperationActive() })
+	if w.client != beforeReload || provider.count() != 9 || latestLanguageOutput(t, w) != "Handoff completed." {
+		t.Fatal("local handoff did not confirm a saved brief without a model call")
+	}
+	t.Log("/handoff --local: saved a brief without a model call or session replacement")
+
 }
 
 // Only the real provider's selected contract metadata is retained, never raw requests.

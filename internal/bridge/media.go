@@ -14,6 +14,7 @@ import (
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/media"
 	"omp-telegram/internal/omp"
+	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
 )
 
@@ -138,6 +139,19 @@ func (w *worker) queueMedia(in incoming) {
 	w.startMediaPreparation(in.id, []telegram.Message{message}, false)
 }
 
+func (w *worker) rejectResearchRestoreInput(id int64, key albumKey) {
+	if key.group != "" {
+		// Never submit a partial album if the restore bisected collection.
+		if album := w.albums[key]; album != nil {
+			w.cancelQueuedTask(album.ownerID)
+		} else {
+			w.suppressAlbum(key)
+		}
+	}
+	w.mark(id, store.InboxCancelled)
+	w.say(w.tr(i18n.Msg.SessionOperationStillLoading))
+}
+
 func (w *worker) collectAlbum(in incoming) {
 	w.initAlbums()
 	message := *in.msg
@@ -148,6 +162,10 @@ func (w *worker) collectAlbum(in incoming) {
 	key := albumKey{group: message.MediaGroupID, user: user}
 	if w.albumIsSuppressed(key) {
 		w.mark(in.id, "cancelled")
+		return
+	}
+	if w.researchRestorePending() {
+		w.rejectResearchRestoreInput(in.id, key)
 		return
 	}
 	if album, ok := w.albums[key]; ok {
@@ -189,6 +207,11 @@ func (w *worker) collectAlbum(in incoming) {
 		w.mark(in.id, "done")
 		return
 	}
+	if w.plan.reset {
+		w.suppressAlbum(key)
+		w.rejectPlanInput(in.id)
+		return
+	}
 	if w.pendingInputFull() {
 		w.suppressAlbum(key)
 		w.say(w.tr(i18n.Msg.Queue.AlbumFull))
@@ -227,6 +250,9 @@ func (w *worker) expireAlbums(now time.Time) {
 }
 
 func (w *worker) albumIsSuppressed(key albumKey) bool {
+	if album := w.albums[key]; album != nil && album.timer == nil {
+		return true // Already sealed, waiting for restore before downloading.
+	}
 	until, ok := w.albumSuppressed[key]
 	if !ok {
 		return false
@@ -312,6 +338,14 @@ func albumReply(messages []telegram.Message) *telegram.Message {
 	return nil
 }
 
+func (w *worker) resumeSealedAlbums() {
+	for key, album := range w.albums {
+		if album.timer == nil {
+			w.sealAlbum(albumEvent{key: key, version: album.version})
+		}
+	}
+}
+
 func (w *worker) sealAlbum(result albumEvent) {
 	defer w.beginConsumerPhase("result", "seal_album").end()
 	album, ok := w.albums[result.key]
@@ -321,6 +355,11 @@ func (w *worker) sealAlbum(result albumEvent) {
 	if album.timer != nil {
 		album.timer.Stop()
 		album.timer = nil
+	}
+	// The owner was admitted before off. Keep its FIFO slot and original
+	// collection deadline; a restored Plan reset cancels it via clearQueue.
+	if w.researchRestorePending() {
+		return
 	}
 	delete(w.albums, result.key)
 	w.suppressAlbum(result.key)

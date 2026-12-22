@@ -104,6 +104,188 @@ func TestGoalStopCancelsBlockingControl(t *testing.T) {
 	}
 }
 
+func TestStopDuringStatusRevokesAskBeforeAbortAck(t *testing.T) {
+	for _, owner := range []string{"goal", "loop"} {
+		for _, action := range []string{"command", "button"} {
+			t.Run(owner+"/"+action, func(t *testing.T) {
+				w, trace := goalFixture(t, "running")
+				if owner == "goal" {
+					fixtureStartGoal(t, w)
+				} else {
+					fastRoot(t, w)
+					w.steerFence = steerFence{active: true, run: &nativeRun{op: "loop", session: w.sessionID, epoch: w.client.CommandCatalog().Epoch}}
+				}
+				askTestOpen(t, w, "ask-stop", askTestQuestion("topic", "Continue?", false, "Yes"))
+				token := w.ask.token
+				nativeRPC(t, w, "fixture_goal_state_action", map[string]any{"action": "hold"})
+				nativeInput(t, w, 101, "/status", false)
+				waitFixtureRPCTrace(t, trace, "goal_state_waiting", "")
+				if action == "command" {
+					nativeInput(t, w, 102, "/stop", false)
+				} else {
+					w.stopActiveTask()
+				}
+				_, live := w.confirms[token]
+				if live || !w.uiStopped || w.controlOp != controlAbort {
+					t.Fatal("Ask remained actionable while Stop waited behind the cancelled status read")
+				}
+				nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+				if queueState(t, w, 100) != "cancelled" {
+					t.Fatal("Stop failed to retire the active owner")
+				}
+			})
+		}
+	}
+}
+
+func TestGuidedGoalStopBeforeFirstTurn(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	nativeInput(t, w, 100, "/guided_goal interview", false)
+	// Hold the writer after preflight, before prompt ACK and agent_start.
+	w.operationFinished(waitOperation(t, w))
+	nativeInput(t, w, 101, "/status", false)
+	nativeInput(t, w, 102, "/stop", false)
+	goal := w.steerFence.goal
+	if goal == nil || goal.stopCutoff == nil || w.controlOp != controlAbort || w.statusCancel != nil {
+		t.Fatal("Stop did not fence the submitted interview before the first turn")
+	}
+	w.goalStopTimedOut(goal.stopDeadline)
+	if w.client != nil || queueState(t, w, 100) != "uncertain" || researchTraceCount(trace, "prompt", "/guided-goal interview") != 0 {
+		t.Fatal("a stalled guided admission was replayed or left active")
+	}
+}
+
+func TestGoalToolOwnershipRequiresCurrentCreate(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	fastRoot(t, w)
+	update := []byte(`{"type":"goal_updated","goal":{"id":"g","status":"active","objective":"test"}}`)
+	w.event(update)
+	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"get","toolName":"goal","args":{"op":"get"}}`))
+	w.event(update)
+	w.event([]byte(`{"type":"tool_execution_end","toolCallId":"get","toolName":"goal","result":{"details":{"op":"get","goal":{"id":"other","status":"active"}}}}`))
+	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"old","toolName":"goal","args":{"op":"create"}}`))
+	w.event([]byte(`{"type":"tool_execution_end","toolCallId":"old","toolName":"goal","isError":true}`))
+	w.event(update)
+	if w.steerFence.goal != nil {
+		t.Fatal("a read or stale create adopted an unrelated goal")
+	}
+	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"new","toolName":"goal","args":{"op":"create"}}`))
+	created := []byte(`{"type":"tool_execution_end","toolCallId":"new","toolName":"goal","result":{"details":{"op":"create","goal":{"id":"g","status":"active","objective":"test"}}}}`)
+	w.processEvent(created, true)
+	if w.steerFence.goal != nil {
+		t.Fatal("foreign activation adopted by a pending prompt")
+	}
+	w.event(update)
+	w.event(created)
+	goal := w.steerFence.goal
+	if goal == nil || goal.id != "g" || !goal.started || !goal.accepted || w.active != 100 {
+		t.Fatal("current native goal creation failed to retain the submitting task")
+	}
+}
+
+func queueGoalToolCreate(t *testing.T, w *worker) {
+	t.Helper()
+	for _, event := range []map[string]any{
+		{"type": "tool_execution_start", "toolCallId": "create", "toolName": "goal", "args": map[string]any{"op": "create"}},
+		{"type": "tool_execution_end", "toolCallId": "create", "toolName": "goal", "result": map[string]any{"details": map[string]any{
+			"op": "create", "goal": map[string]any{"id": "fixture-goal", "status": "active", "objective": "test"},
+		}}},
+	} {
+		nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": event})
+	}
+}
+
+func TestGoalToolSessionRoundTripBeforeAdoption(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	fastRoot(t, w)
+	client := w.client
+	nativeInput(t, w, 101, "/followup independent", false)
+	queueGoalToolCreate(t, w)
+	// The actor hasn't processed the create yet, but the reader has seen A -> B -> A.
+	nativeRPC(t, w, "fixture_goal_session_roundtrip", nil)
+	if catalog := client.CommandCatalog(); catalog.SessionID != w.sessionID || catalog.Epoch == w.rootEpoch {
+		t.Fatal("fixture did not change the epoch while retaining the original session ID")
+	}
+	w.consumeRPCPrefix(client, client.QueuedEventSequence())
+	if w.client != nil || queueState(t, w, 100) != "uncertain" || queueState(t, w, 101) != "pending" || strings.Contains(nativeOutputs(t, w), "foreign session text") {
+		t.Fatal("tool adoption crossed session epochs or lost the independent queue")
+	}
+}
+
+func TestGoalToolAdoptionPreemptsResearchRead(t *testing.T) {
+	for _, tc := range []struct{ query, stop string }{
+		{"/autoresearch", "command"}, {"/autoresearch next experiment", "button"},
+		{"/autoresearch off", "command"}, {"/autoresearch off", "button"},
+		{"/stop", "already requested"},
+	} {
+		t.Run(tc.query+"/"+tc.stop, func(t *testing.T) {
+			// Supply the fixture goal identity used by abort_and_restore_queue.
+			t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL", "budget")
+			w, _, trace := researchWorker(t, "autoresearch")
+			fastRoot(t, w)
+			client := w.client
+			nativeInput(t, w, 101, "/followup independent", false)
+			// Invalidate the cached mode-off proof without changing the session.
+			nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "unrelated"})
+			researchEventBarrier(t, w)
+			nativeRPC(t, w, "fixture_autoresearch_metadata", map[string]any{"entriesMode": "hold"})
+			nativeInput(t, w, 102, tc.query, false)
+			waitFixtureRPCTrace(t, trace, "entries_waiting", "")
+			queueGoalToolCreate(t, w)
+			if !w.consumeRPCPrefix(client, client.QueuedEventSequence()) || w.steerFence.goal == nil || w.research.control != nil {
+				t.Fatal("mode lookup retained control after Goal adoption")
+			}
+			if tc.query != "/stop" && queueState(t, w, 102) != "cancelled" {
+				t.Fatal("superseded mode lookup was not cancelled")
+			}
+			want := "cancelled"
+			switch tc.stop {
+			case "command":
+				nativeInput(t, w, 103, "/stop", false)
+			case "button":
+				want = "pending"
+				token := w.newProgressStopToken()
+				w.confirms[token] = confirmation{action: "stop", generation: w.binding.Generation, active: w.active, turn: w.turn, user: w.owner, messageID: 90, expires: time.Now().Add(time.Minute)}
+				clickKeyboard(w, w.owner, token+":0")
+			}
+			drainControlOperations(t, w)
+			if w.client != nil || w.research.disablePending || w.resumeFailed || queueState(t, w, 100) != "cancelled" || queueState(t, w, 101) != want ||
+				researchTraceCount(trace, "abort_and_restore_queue", "") != 1 || researchTraceCount(trace, "abort", "") != 0 || researchTraceCount(trace, "prompt", tc.query) != 0 {
+				t.Fatal("Goal Stop was blocked, ran as research, or changed the independent queue policy")
+			}
+		})
+	}
+}
+
+func TestLoopStopWhileNamePending(t *testing.T) {
+	for _, mode := range []string{"ack", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_GOAL_HOLD_NAME", "1")
+			w, trace := goalFixture(t, "running")
+			fastRoot(t, w)
+			w.steerFence = steerFence{active: true, run: &nativeRun{op: "loop", session: w.sessionID, epoch: w.client.CommandCatalog().Epoch}}
+			nativeInput(t, w, 101, "/name pending", false)
+			waitFixtureRPCTrace(t, trace, "goal_name_waiting", "")
+			nativeInput(t, w, 102, "/stop", false)
+			if w.controlOp != controlAbort || w.nameStopDeadline.IsZero() {
+				t.Fatal("name prevented Loop stop")
+			}
+			if mode == "timeout" {
+				w.nameStopTimedOut(w.nameStopDeadline)
+				if w.client != nil || queueState(t, w, 100) != "uncertain" {
+					t.Fatal("loop kept running behind a stalled name change")
+				}
+				return
+			}
+			nativeRPC(t, w, "fixture_goal_release_name", nil)
+			nativeUntil(t, w, func() bool { return w.client == nil && !w.taskActive() })
+			if queueState(t, w, 100) != "cancelled" || researchTraceCount(trace, "abort", "") != 1 {
+				t.Fatal("loop stop did not survive the name ACK")
+			}
+		})
+	}
+}
+
 func TestGoalStopWhileNamePending(t *testing.T) {
 	for _, mode := range []string{"ack", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
@@ -143,19 +325,228 @@ func TestGoalRecoveryDoesNotReadmitPendingWork(t *testing.T) {
 	requireStoreOK(t, err)
 	t.Cleanup(func() { requireStoreOK(t, db.Close()) })
 	b := testBridge(t, &Bridge{db: db, bot: telegram.User{Username: "fixture_bot"}})
-	for i, text := range []string{"/goal review output", "/goal@fixture_bot:ReSuMe", "/goal status", "/goal", "/goal off", "/goal@another_bot resume"} {
+	for i, text := range []string{
+		"/goal review output", "/goal@fixture_bot:ReSuMe", "/goal status", "/goal", "/goal off", "/goal@another_bot resume",
+		"/goal set next", "/goal budget off", "/goal show", "/goal pause",
+	} {
 		id := int64(i + 1)
 		raw, err := json.Marshal(update(id, 11, text))
 		requireStoreOK(t, err)
 		requireStoreOK(t, db.Accept(id, raw))
 	}
 	requireStoreOK(t, b.cancelPendingPrompts("restore"))
-	for i, want := range []string{"cancelled", "cancelled", "pending", "pending", "pending", "pending"} {
+	for i, want := range []string{"cancelled", "cancelled", "pending", "pending", "pending", "pending", "cancelled", "cancelled", "pending", "cancelled"} {
 		var got string
 		requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=?", i+1).Scan(&got))
 		if got != want {
 			t.Errorf("inbox %d = %q, want %q", i+1, got, want)
 		}
+	}
+}
+
+func TestGoalInvalidOperationsNeverBecomeObjectives(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	for i, arg := range []string{
+		"set", "SET\uFEFF", "show more", "status now", "pause later", "resume one", "off now", "drop everything",
+		"budget", "budget -1", "budget +3", "budget 0", "budget 1.2", "budget 12k", "budget 1e6",
+		"budget 9007199254740992", "budget 1 2", "budget off\nresume",
+	} {
+		id := int64(i + 100)
+		nativeInput(t, w, id, "/goal "+arg, false)
+		if queueState(t, w, id) != "cancelled" || w.controlInProgress() || w.taskActive() {
+			t.Fatalf("invalid goal argument %q reached native admission", arg)
+		}
+	}
+	if researchTraceCount(trace, "goal", "create") != 0 || !strings.Contains(nativeOutputs(t, w), "/goal") {
+		t.Fatal("invalid goal operation submitted a goal or failed to show usage")
+	}
+}
+
+func TestGoalSetCreatesAndShowReadsRunningObjective(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	nativeInput(t, w, 100, "/goal@fixture_bot:SeT\tshow  this\nunchanged", true)
+	nativeUntil(t, w, func() bool { return w.steerFence.goal != nil && w.steerFence.goal.accepted })
+	root := w.steerFence.goal
+	if root.objective != "show  this\nunchanged" || researchTraceCount(trace, "goal", "create") != 1 {
+		t.Fatal("set failed to create the literal objective through structured goal admission")
+	}
+	nativeInput(t, w, 101, "/goal SHOW", false)
+	nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+	if queueState(t, w, 101) != "done" || !strings.Contains(nativeOutputs(t, w), "unchanged") || w.steerFence.goal != root {
+		t.Fatal("show did not read the running goal without displacing its owner")
+	}
+	for i, arg := range []string{"pause", "budget off", "set another"} {
+		id := int64(102 + i)
+		nativeInput(t, w, id, "/goal "+arg, false)
+		if queueState(t, w, id) != "cancelled" || w.steerFence.goal != root {
+			t.Fatalf("%s interrupted the running goal", arg)
+		}
+	}
+}
+
+func TestGoalShowPausedAccounting(t *testing.T) {
+	for _, language := range []i18n.Language{i18n.English, i18n.Chinese} {
+		t.Run(string(language), func(t *testing.T) {
+			w, _ := goalFixture(t, "budget")
+			w.b.setLanguage(language)
+			client := w.client
+			want := strings.Join([]string{
+				w.tr(i18n.Msg.GoalStatus, "paused", "budgeted task"),
+				w.tr(i18n.Msg.GoalTokensUsed, 1234),
+				w.tr(i18n.Msg.GoalBudget, "1000"),
+				w.tr(i18n.Msg.GoalTokensRemaining, 0),
+				w.tr(i18n.Msg.GoalTimeUsed, "1m5s"),
+			}, "\n")
+			for i, command := range []string{"/goal show", "/goal status", "/goal"} {
+				id := int64(100 + i)
+				before := nativeOutputs(t, w)
+				nativeInput(t, w, id, command, false)
+				nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+				got := strings.TrimPrefix(nativeOutputs(t, w), before)
+				if queueState(t, w, id) != "done" || w.client != client || w.taskActive() || !strings.Contains(got, want) {
+					t.Fatalf("%s did not report the paused goal's over-budget usage: %q, want %q", command, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestGoalShowOptionalAccounting(t *testing.T) {
+	w := &worker{b: &Bridge{}}
+	header := w.tr(i18n.Msg.GoalStatus, "active", "work")
+	used := func(n int) string { return "\n" + w.tr(i18n.Msg.GoalTokensUsed, n) }
+	budget := func(n string) string { return "\n" + w.tr(i18n.Msg.GoalBudget, n) }
+	left := func(n int64) string { return "\n" + w.tr(i18n.Msg.GoalTokensRemaining, n) }
+	elapsed := func(s string) string { return "\n" + w.tr(i18n.Msg.GoalTimeUsed, s) }
+	for _, tc := range []struct{ name, fields, want string }{
+		{"partial", `"tokensUsed":3,"tokenBudget":11,"timeUsedSeconds":3661`, used(3) + budget("11") + left(8) + elapsed("1h1m1s")},
+		{"zero", `"tokensUsed":0,"tokenBudget":11,"timeUsedSeconds":0`, used(0) + budget("11") + left(11) + elapsed("0s")},
+		{"exhausted", `"tokensUsed":11,"tokenBudget":11`, used(11) + budget("11") + left(0)},
+		{"unbounded", `"tokensUsed":2,"timeUsedSeconds":null`, used(2) + budget("off")},
+		{"absent", `"createdAt":1,"updatedAt":7001`, budget("off")},
+		{"null", `"tokensUsed":null,"tokenBudget":null`, budget("off")},
+		{"missing usage", `"tokenBudget":11,"remainingTokens":8`, budget("11")},
+		{"bad usage", `"tokensUsed":-1,"tokenBudget":11,"timeUsedSeconds":1`, budget("11") + elapsed("1s")},
+		{"bad budget", `"tokensUsed":2,"tokenBudget":"11","timeUsedSeconds":1.2`, used(2)},
+		{"bad types", `"tokensUsed":"2","tokenBudget":0,"timeUsedSeconds":{}`, ""},
+		{"overflow", `"tokensUsed":9007199254740992,"tokenBudget":11,"timeUsedSeconds":18446744073709551616`, budget("11")},
+		{"large", `"tokensUsed":1,"tokenBudget":9007199254740991,"timeUsedSeconds":36000000000`, used(1) + budget("9007199254740991") + left(9007199254740990) + elapsed("10000000h0m0s")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(`{"sessionId":"s","goal":{"enabled":true,"mode":"active","goal":{"id":"g","status":"active","objective":"work",` + tc.fields + `}}}`)
+			if got, ok := w.goalStatusText(raw, "s"); !ok || got != header+tc.want {
+				t.Fatalf("goal status = %q, supported=%t, want %q", got, ok, header+tc.want)
+			}
+		})
+	}
+}
+
+func TestGoalShowKeepsStrictStateBoundaries(t *testing.T) {
+	w := &worker{b: &Bridge{}}
+	raw := json.RawMessage(`{"sessionId":"s","goal":{"goal":{"id":"g","status":"active","objective":"work","tokenBudget":"off"}}}`)
+	if _, _, ok := readGoalState(raw); ok {
+		t.Fatal("malformed budget allowed a mutation preflight")
+	}
+	if _, ok := w.goalStatusText(raw, "other"); ok {
+		t.Fatal("show exposed another session's goal")
+	}
+	for _, state := range []string{`{"sessionId":"s"}`, `{"sessionId":"s","goal":{}}`, `{"sessionId":"s","goal":{"goal":{"tokensUsed":0}}}`} {
+		if _, ok := w.goalStatusText(json.RawMessage(state), "s"); ok {
+			t.Fatalf("show accepted malformed goal state %s", state)
+		}
+	}
+	if got, ok := w.goalStatusText(json.RawMessage(`{"sessionId":"s","goal":null}`), "s"); !ok || got != w.tr(i18n.Msg.GoalNone) {
+		t.Fatalf("explicit no-goal state: got %q, supported=%t", got, ok)
+	}
+}
+
+func TestGoalPausedRefusalsAndExplicitPause(t *testing.T) {
+	w, trace := goalFixture(t, "budget")
+	client := w.client
+	command := func(id int64, text, state string) {
+		t.Helper()
+		nativeInput(t, w, id, text, false)
+		nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+		if got := queueState(t, w, id); got != state || w.client != client {
+			t.Fatalf("%s: inbox %s, expected %s without closing runtime", text, got, state)
+		}
+	}
+	command(100, "/goal set other objective", "cancelled")
+	command(101, "/goal budget 100", "cancelled")
+	command(102, "/goal pause", "cancelled")
+	command(103, "/goal resume", "done") // fixture transitions to budget-limited
+	// A file named goal must never receive these builtin-only commands.
+	nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "goal"})
+	command(104, "/goal set other objective", "cancelled")
+	command(105, "/goal budget off", "cancelled")
+	command(106, "/goal pause", "done")
+	command(107, "/goal show", "done")
+	if researchTraceCount(trace, "goal", "pause") != 1 || researchTraceCount(trace, "goal", "resume") != 1 ||
+		researchTraceCount(trace, "goal", "create") != 0 || researchTraceCount(trace, "goal", "drop") != 0 ||
+		researchTraceCount(trace, "prompt", "/goal set other objective") != 0 || researchTraceCount(trace, "prompt", "/goal budget off") != 0 ||
+		!strings.Contains(nativeOutputs(t, w), "budgeted task") {
+		t.Fatal("goal controls replaced, resumed or lost the original paused objective")
+	}
+}
+
+func TestGoalBuiltinWithoutActivationRetiresOwner(t *testing.T) {
+	for _, tc := range []struct{ arg, wire string }{
+		{"set replacement", "/goal set replacement"},
+		{"BuDgEt 000042", "/goal budget 42"},
+		{"budget OFF", "/goal budget off"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			w, trace := goalFixture(t, "budget")
+			nativeInput(t, w, 100, "/goal resume", false)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
+			// Advertise /goal but let the fixture handle it as an ordinary prompt.
+			nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "goal", "sourceName": "goal", "source": "builtin"})
+			// Test the missing activation after a write, not a stale preflight.
+			// The forwarder releases byte credit after the actor receives the frame.
+			researchBarrier(t, w)
+			waitFor(t, func() bool { return !w.client.BufferedOutput() })
+			nativeInput(t, w, 101, "/goal "+tc.arg, true)
+			w.operationReturned(waitOperation(t, w))
+			if w.active != 101 || w.steerFence.goal == nil || queueState(t, w, 101) != "submitted" {
+				t.Fatal("potential continuation had no durable goal owner at submission")
+			}
+			w.operationReturned(waitOperation(t, w))
+			if queueState(t, w, 101) != "uncertain" || w.client != nil || researchTraceCount(trace, "prompt", tc.wire) != 1 ||
+				researchTraceCount(trace, "goal", "drop") != 0 || researchTraceCount(trace, "goal", "create") != 0 {
+				t.Fatal("uncorroborated goal ACK was accepted, replayed, or replaced via drop/create")
+			}
+		})
+	}
+}
+
+func TestGoalBuiltinRequiresMatchingMutationInAckPrefix(t *testing.T) {
+	budget := uint64(9007199254740991)
+	g := &nativeGoal{ID: "old", Objective: "same objective", Status: "active", TokenBudget: &budget}
+	root := goalRoot{op: "set", previousID: "old", objective: g.Objective}
+	if root.matchesActivation(g) {
+		t.Fatal("old objective accounting update was mistaken for a replacement")
+	}
+	g.ID = "replacement"
+	if !root.matchesActivation(g) {
+		t.Fatal("new goal ID with the requested objective was not recognized")
+	}
+	op, text := parseGoalArguments("budget 9007199254740991")
+	root = goalRoot{op: op, id: g.ID, objective: g.Objective, budget: text}
+	ack := operationResult{events: 5, data: json.RawMessage(`{"agentInvoked":false}`)}
+	if !root.matchesActivation(g) || root.acceptedStart(ack) {
+		t.Fatal("local ACK alone confirmed a goal budget")
+	}
+	root.activated, root.activatedAt = true, 6
+	if root.acceptedStart(ack) {
+		t.Fatal("post-ACK goal update confirmed an earlier command")
+	}
+	ack.events = 6
+	if !root.acceptedStart(ack) {
+		t.Fatal("budget update with local ACK was not recognized")
+	}
+	g.TokenBudget = nil
+	if root.matchesActivation(g) {
+		t.Fatal("unlimited budget was mistaken for a bounded one")
 	}
 }
 
@@ -192,6 +583,52 @@ func TestGoalRejectedAfterMutationRetiresRuntime(t *testing.T) {
 	nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.taskActive() })
 	if queueState(t, w, 100) != "uncertain" || w.client != nil {
 		t.Fatal("failed goal acknowledgment after mutation reused the runtime")
+	}
+}
+
+func TestGoalPlanPreflightExplainsConflict(t *testing.T) {
+	for _, lang := range []i18n.Language{i18n.English, i18n.Chinese} {
+		t.Run(string(lang), func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
+			w, trace := goalFixture(t, "running")
+			w.b.setLanguage(lang)
+			nativeInput(t, w, 100, "/goal run", false)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			if queueState(t, w, 100) != "cancelled" || researchTraceCount(trace, "goal", "create") != 0 || !strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.GoalPlanMode)) {
+				t.Fatal("Plan conflict did not explain why the goal was refused before submission")
+			}
+		})
+	}
+}
+
+func TestGoalPromptDroppedBeforeFirstTurn(t *testing.T) {
+	for _, op := range []string{"set", "guided", "loop"} {
+		for _, status := range []string{"error", "aborted"} {
+			t.Run(op+"/"+status, func(t *testing.T) {
+				w, _ := goalFixture(t, "running")
+				fastRoot(t, w)
+				w.activeInputKind = queuedNativeCommand
+				epoch := w.client.CommandCatalog().Epoch
+				w.steerFence = steerFence{active: true}
+				if op != "loop" {
+					w.steerFence.goal = &goalRoot{op: op, session: w.sessionID, epoch: epoch, activated: true, accepted: true}
+				}
+				if op != "set" {
+					w.steerFence.run = &nativeRun{op: op, session: w.sessionID, epoch: epoch}
+				}
+				result := func(id string) {
+					w.event([]byte(fmt.Sprintf(`{"type":"prompt_result","agentInvoked":true,"id":%q,"status":%q}`, id, status)))
+				}
+				result("another-request")
+				if !w.taskActive() || w.client == nil {
+					t.Fatal("foreign prompt result retired the current root")
+				}
+				result(w.rootRequestID)
+				if w.taskActive() || w.client != nil || queueState(t, w, 100) != "uncertain" || len(w.queue) != 0 {
+					t.Fatal("dropped prompt was reported successful, stranded or replayed")
+				}
+			})
+		}
 	}
 }
 
@@ -233,7 +670,7 @@ func TestGoalCreateExplainsExistingGoal(t *testing.T) {
 			before := nativeOutputs(t, w)
 			command(102, "/goal replacement")
 			limited := strings.TrimPrefix(nativeOutputs(t, w), before)
-			if queueState(t, w, 102) != "cancelled" || !strings.Contains(limited, "budget-limited") || !strings.Contains(limited, "/goal off") || strings.Contains(limited, "/goal resume") {
+			if queueState(t, w, 102) != "cancelled" || !strings.Contains(limited, "budget-limited") || !strings.Contains(limited, "/goal set") || !strings.Contains(limited, "/goal off") || strings.Contains(limited, "/goal resume") {
 				t.Fatalf("wrong guidance for a budget-limited goal: %q", limited)
 			}
 			if w.client != client || researchTraceCount(trace, "goal", "create") != 0 || researchTraceCount(trace, "goal", "drop") != 0 {
@@ -651,7 +1088,7 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 	}
 	binary, err := filepath.Abs(binary)
 	requireStoreOK(t, err)
-	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "stop-resume", "extension-wake", "disabled", "no-tools"} {
+	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "commands", "stop-resume", "extension-wake", "disabled", "no-tools", "loop", "loop-off", "guided"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())
 			requireStoreOK(t, err)
@@ -675,7 +1112,7 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 			models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Goal smoke","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096}]}}}`, server.URL+"/v1")
 			requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 			modes := `["rpc"]`
-			if scenario == "no-continuation" {
+			if scenario == "no-continuation" || scenario == "commands" {
 				modes = `[]`
 			}
 			nativeConfig := filepath.Join(root, "native.yml")
@@ -742,6 +1179,93 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 			until(func() bool { return w.nativeCatalog.cancel == nil })
 			if w.client == nil {
 				t.Fatalf("isolated native OMP did not start: %s", nativeOutputs(t, w))
+			}
+			if scenario == "loop" || scenario == "loop-off" {
+				input(100, "/loop 1 inspect the sample output")
+				until(func() bool {
+					return harness.count() == 1 || w.client == nil || !w.controlInProgress() && !w.taskActive()
+				})
+				if harness.count() != 1 || !w.loopRunning() {
+					t.Fatalf("native loop failed to start: %s", nativeOutputs(t, w))
+				}
+				input(101, "independent message")
+				if queueState(t, w, 101) != "pending" || len(w.queue) != 1 {
+					t.Fatal("plain input was captured by the active loop")
+				}
+				want := "loop answer 1\n\nloop answer 2"
+				calls := 3
+				if scenario == "loop-off" {
+					input(102, "/loop off")
+					until(func() bool { return done(102) })
+					if queueState(t, w, 100) != "submitted" || harness.count() != 1 {
+						t.Fatal("off ended the running turn or released the queue early")
+					}
+					want, calls = "loop answer 1", 2
+				}
+				close(secondRound)
+				until(func() bool { return done(100) && done(101) })
+				if harness.count() != calls || researchBody(t, w, 100) != want || researchBody(t, w, 101) != "independent reply" {
+					t.Fatalf("loop crossed the task boundary: calls=%d body=%q next=%q", harness.count(), researchBody(t, w, 100), researchBody(t, w, 101))
+				}
+				return
+			}
+			if scenario == "guided" {
+				input(100, "/guided_goal sample task")
+				until(func() bool { return done(100) })
+				if harness.count() != 1 || researchBody(t, w, 100) != "Which output should I verify?" {
+					t.Fatal("guided interview lost its first reply")
+				}
+				input(101, "Verify the build and stop after two attempts")
+				until(func() bool { return harness.count() == 4 || done(101) })
+				if w.active != 101 || w.steerFence.goal == nil || w.steerFence.goal.id == "" {
+					t.Fatalf("guided continuation: calls=%d active=%d owned=%t", harness.count(), w.active, w.steerFence.goal != nil)
+				}
+				input(102, "/followup independent message")
+				close(secondRound)
+				until(func() bool { return done(101) && done(102) })
+				if harness.count() != 5 || researchBody(t, w, 101) != "goal created\n\nguided goal finished" || researchBody(t, w, 102) != "independent reply" {
+					t.Fatal("guided continuation crossed the task boundary")
+				}
+				return
+			}
+			if scenario == "commands" {
+				// With RPC continuation disabled, seed an active idle goal and
+				// restore it between commands after the bridge's automatic pause.
+				readGoal := func() *nativeGoal {
+					t.Helper()
+					raw, err := w.client.Call(ctx, "get_state", nil)
+					requireStoreOK(t, err)
+					_, g, ok := readGoalState(raw)
+					if !ok || g == nil {
+						t.Fatal("a goal control lost the native objective")
+					}
+					return g
+				}
+				_, err := w.client.Call(ctx, "goal", map[string]any{"op": "create", "objective": "original"})
+				requireStoreOK(t, err)
+				old := readGoal()
+				for i, command := range []string{"budget 5000", "budget off", "pause", "set replacement"} {
+					if i != 0 {
+						_, err = w.client.Call(ctx, "goal", map[string]any{"op": "resume"})
+						requireStoreOK(t, err)
+					}
+					id := int64(100 + i)
+					input(id, "/goal "+command)
+					until(func() bool { return done(id) })
+					g := readGoal()
+					if g.Status != "paused" {
+						t.Fatalf("%s left an active objective after releasing the queue", command)
+					}
+					if command == "set replacement" {
+						if g.ID == old.ID || g.Objective != "replacement" || harness.count() != 1 || researchBody(t, w, id) != "replacement answer" {
+							t.Fatal("replacement did not own exactly its new objective and first turn")
+						}
+					} else if g.ID != old.ID || g.Objective != old.Objective || harness.count() != 0 ||
+						(i == 0 && g.budgetText() != "5000") || (i != 0 && g.TokenBudget != nil) {
+						t.Fatalf("%s mutated the objective, lost the budget or ran a turn", command)
+					}
+				}
+				return
 			}
 			input(100, "/goal inspect the sample output")
 			switch scenario {
@@ -889,6 +1413,49 @@ func serveGoalSmoke(w http.ResponseWriter, r *http.Request, h *realOMPProvider, 
 	}
 	text := ""
 	switch {
+	case scenario == "guided" && stage == 1:
+		text = "Which output should I verify?"
+	case scenario == "guided" && stage == 2:
+		emitTool("goal", `{"op":"create","objective":"Verify the build and stop after two attempts"}`)
+	case scenario == "guided" && stage == 3:
+		text = "goal created"
+	case scenario == "guided" && stage == 4:
+		select {
+		case <-secondRound:
+		case <-r.Context().Done():
+			return
+		case <-ctx.Done():
+			return
+		}
+		text = "guided goal finished"
+	case scenario == "guided" && stage == 5 && len(req.Messages) != 0 && strings.Contains(realOMPContentText(req.Messages[len(req.Messages)-1].Content), "independent message"):
+		text = "independent reply"
+	case scenario == "loop" || scenario == "loop-off":
+		if stage == 1 {
+			select {
+			case <-secondRound:
+			case <-r.Context().Done():
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+		if stage > 3 || len(req.Messages) == 0 {
+			h.reject(w, "loop exceeded its iteration limit")
+			return
+		}
+		last := realOMPContentText(req.Messages[len(req.Messages)-1].Content)
+		switch {
+		case strings.Contains(last, "independent message"):
+			text = "independent reply"
+		case strings.Contains(last, "inspect the sample output"):
+			text = fmt.Sprintf("loop answer %d", stage)
+		default:
+			h.reject(w, "loop changed the submitted prompt")
+			return
+		}
+	case scenario == "commands" && stage == 1:
+		text = "replacement answer"
 	case scenario == "extension-wake" && stage == 1:
 		text = "initial goal answer"
 	case scenario == "extension-wake" && stage == 2:

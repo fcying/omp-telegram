@@ -157,14 +157,14 @@ func (w *worker) progressNativeFinished(result progressNativeResult) bool {
 	if !result.valid {
 		return true
 	}
-	result.state.ConfiguredThinking = w.configuredThinking
 	// Retain only the same safe display projection, never native model config
 	// or formatted Markdown. Intermediate headers recheck this request's scope.
 	w.replyStatus.liveState = statusState{
 		Model:           omp.Model{ID: result.state.Model.ID, Provider: result.state.Model.Provider},
 		FastModeEnabled: result.state.FastModeEnabled, FastModeActive: result.state.FastModeActive,
-		ConfiguredThinking: result.state.ConfiguredThinking, TokensPerSecond: result.state.TokensPerSecond,
-		IsStreaming: result.state.IsStreaming, IsCompacting: result.state.IsCompacting,
+		ThinkingSnapshot: result.state.ThinkingSnapshot, ConfiguredThinking: w.configuredThinking,
+		TokensPerSecond: result.state.TokensPerSecond,
+		IsStreaming:     result.state.IsStreaming, IsCompacting: result.state.IsCompacting,
 		ContextUsage: result.state.ContextUsage,
 	}
 	w.replyStatus.liveScope = request

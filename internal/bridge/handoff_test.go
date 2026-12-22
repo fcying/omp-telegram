@@ -5,9 +5,34 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestLocalHandoffKeepsEmptySessionAndRejectsInstructions(t *testing.T) {
+	w, command, trace := nativeWorker(t, "hyphens")
+	nativeCatalogReady(t, w)
+	before := w.client
+	for _, text := range []string{"/handoff --local extra", "/handoff extra --local", "/handoff --local=true"} {
+		command(text)
+		if w.sessionOperationActive() || w.rpcOperationActive || !strings.Contains(latestLanguageOutput(t, w), "Usage: /handoff") {
+			t.Fatalf("invalid local handoff dispatched: %s", text)
+		}
+	}
+	command("/handoff --local")
+	nativeUntil(t, w, func() bool { return !w.sessionOperationActive() })
+	if w.client != before || researchTraceCount(trace, "local_handoff", "") != 1 || !strings.Contains(latestLanguageOutput(t, w), "No recorded task") {
+		t.Fatal("an empty local handoff used the model path or closed the runtime")
+	}
+	nativeInput(t, w, 100, "record a task", false)
+	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+	nativeInput(t, w, 101, "/handoff --local", false)
+	nativeUntil(t, w, func() bool { return !w.sessionOperationActive() })
+	if w.client != before || researchTraceCount(trace, "local_handoff", "") != 2 || latestLanguageOutput(t, w) != "Handoff completed." {
+		t.Fatal("local handoff did not save a brief in the current session")
+	}
+}
 
 func TestHandoffResultPreservesSessionAndReleasesQueue(t *testing.T) {
 	for _, scenario := range []struct{ instructions, result string }{

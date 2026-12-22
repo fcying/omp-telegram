@@ -18,6 +18,100 @@ func configuredThinkingProgress(t *testing.T, w *worker) string {
 	return w.renderProgress()
 }
 
+func TestConfiguredThinkingSnapshotWithoutEffort(t *testing.T) {
+	_, trace := fixtureRPCControlFiles(t, "")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", `["auto","low","medium","high"]`)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", "auto")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_EFFORT_MODE", "unknown-ack")
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	if w.client == nil || w.configuredThinking != "auto" {
+		t.Fatal("startup failed to use the configured selector from session identity")
+	}
+	w.configuredThinking = "low"
+	command("/status")
+	if got := statusFields(nativeOutputs(t, w))["Thinking"]; got != "auto" {
+		t.Fatalf("status used stale cache instead of configured snapshot: %q", got)
+	}
+	w.configuredThinking = "auto"
+	command("/model")
+	clickKeyboard(w, 7, pickerButtons(t, f)[0]["callback_data"].(string))
+	if w.configuredThinking != "low" {
+		t.Fatalf("role switch lost verified effort: %q", w.configuredThinking)
+	}
+	w.configuredThinking = "high"
+	command("/model fixture/manual")
+	if w.configuredThinking != "low" {
+		t.Fatalf("direct switch did not refresh effort: %q", w.configuredThinking)
+	}
+	if n := researchTraceCount(trace, "effort_query", ""); n != 0 {
+		t.Fatalf("issued %d unnecessary /effort commands", n)
+	}
+}
+
+func TestNonAdjustableThinkingClearsStartupAndModelSwitchSelectors(t *testing.T) {
+	_, trace := fixtureRPCControlFiles(t, "")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", `[]`)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", "off")
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	if w.client == nil || w.configuredThinking != "" {
+		t.Fatalf("startup retained non-adjustable selector %q", w.configuredThinking)
+	}
+	w.configuredThinking = "high"
+	command("/status")
+	if got := statusFields(nativeOutputs(t, w))["Thinking"]; got != "n/a" {
+		t.Fatalf("status displayed non-adjustable thinking: %q", got)
+	}
+	command("/model fixture/manual")
+	if got := nativeOutputs(t, w); w.configuredThinking != "" || !strings.Contains(got, "Model switched to fixture/manual.") || strings.Contains(got, "thinking query failed") {
+		t.Fatalf("direct switch retained %q or misreported success: %q", w.configuredThinking, got)
+	}
+	w.configuredThinking = "low"
+	command("/model")
+	button := pickerButtons(t, f)[2] // slow selects deep, which retains auto.
+	messageID := f.messageCount()
+	clickKeyboard(w, 7, button["callback_data"].(string))
+	if got := settingsMenuResult(t, f, messageID); w.configuredThinking != "" || !strings.Contains(got, "Model switched to fixture/deep.") || strings.Contains(got, "thinking query failed") {
+		t.Fatalf("role switch retained %q or misreported success: %q", w.configuredThinking, got)
+	}
+	if n := researchTraceCount(trace, "effort_query", ""); n != 0 {
+		t.Fatalf("explicit empty levels triggered %d /effort commands", n)
+	}
+}
+
+func TestConfiguredThinkingSnapshotWinsAcrossReplyBars(t *testing.T) {
+	for _, tc := range []struct {
+		name, levels, configured string
+		showAuto                 bool
+	}{
+		{"auto", `["auto","medium","high"]`, "auto", true},
+		{"invalid", `["auto","medium","high"]`, "PRIVATE_SELECTOR", false},
+		{"retained auto", `[]`, "auto", false},
+		{"retained off", `[]`, "off", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", tc.levels)
+			t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", tc.configured)
+			w, _, _, trace := replyStatusWorker(t)
+			w.configuredThinking = "high"
+			sampleRunningReplyCapacity(t, w)
+			replyStatusMessage(t, w, 100, 1000, 1100)
+			progress, intermediate := w.progressNativeStatus(), w.intermediateAssistantHeader()
+			endReplyStatus(w)
+			w.operationReturned(receiveReplyStatus(t, w))
+			for _, header := range []string{progress, intermediate, finalReplyStatus(t, w, 2, "answer")} {
+				if !strings.Contains(header, "safe") || strings.Contains(header, "PRIVATE") || strings.ContainsAny(header, "⦸◑◒") || strings.Contains(header, "⟳") != tc.showAuto {
+					t.Fatalf("header inferred, leaked or replaced the configured selector: %q", header)
+				}
+			}
+			if n := researchTraceCount(trace, "effort_query", ""); n != 0 {
+				t.Fatalf("present configured selector caused %d /effort commands", n)
+			}
+		})
+	}
+}
+
 func TestConfiguredThinkingStartupAndLazyResume(t *testing.T) {
 	for _, resumed := range []bool{false, true} {
 		name := "new"

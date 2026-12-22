@@ -2759,6 +2759,272 @@ func TestMoveBindingUpdatesWorkspaceSessionHistoryAndFavorite(t *testing.T) {
 	}
 }
 
+func TestTrackPlanRequiresRunningGeneration(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	b := Binding{Bot: 1, Chat: -2, Thread: 3, Generation: 4, Running: true}
+	if err := s.TrackPlan(b, true); !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("missing binding accepted Plan: %v", err)
+	}
+	requireStoreOK(t, s.Save(b))
+	requireStoreOK(t, s.TrackPlan(b, true))
+	requireStoreOK(t, s.TrackPlan(b, true))
+	stale := b
+	stale.Generation--
+	if err := s.TrackPlan(stale, true); !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("stale generation accepted Plan: %v", err)
+	}
+	requireStoreOK(t, s.SetRunning(b, false))
+	if err := s.TrackPlan(b, true); !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("stopped binding accepted Plan: %v", err)
+	}
+}
+
+func TestEnsurePlanResetOnlyReportsCommittedNotice(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	b := Binding{Bot: 1, Chat: -2, Thread: 3, Generation: 4, Running: true}
+	requireStoreOK(t, s.Save(b))
+	pending, enqueued, err := s.EnsurePlanReset(b, "untracked")
+	requireStoreOK(t, err)
+	if pending || enqueued {
+		t.Fatal("untracked session required a Plan choice")
+	}
+	requireStoreOK(t, s.TrackPlan(b, true))
+	_, err = s.DB.Exec("CREATE TRIGGER reject_reset BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT,'notice failure'); END")
+	requireStoreOK(t, err)
+	if _, enqueued, err = s.EnsurePlanReset(b, "failed"); err == nil || enqueued {
+		t.Fatalf("failed notice reported as committed: enqueued=%v err=%v", enqueued, err)
+	}
+	_, err = s.DB.Exec("DROP TRIGGER reject_reset")
+	requireStoreOK(t, err)
+	for _, first := range []bool{true, false} {
+		pending, enqueued, err = s.EnsurePlanReset(b, "reset")
+		requireStoreOK(t, err)
+		if !pending || enqueued != first {
+			t.Fatalf("first=%v pending=%v enqueued=%v", first, pending, enqueued)
+		}
+	}
+	var count int
+	requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE text='reset'").Scan(&count))
+	if count != 1 {
+		t.Fatalf("Plan reset notices = %d", count)
+	}
+}
+
+func TestStartPlanCheckReleasesConnectionAndRejectsReplacedSource(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	before := Binding{Bot: 1, Chat: -2, Thread: 3, Workspace: "/work", Session: "/old.jsonl", SessionID: "abcd0000", Generation: 4, Running: true}
+	requireStoreOK(t, s.Save(before))
+	requireStoreOK(t, s.TrackPlan(before, true))
+	after := before
+	after.Generation++
+	after.Session, after.SessionID = "/next.jsonl", "abcd1111"
+	intent := StartIntent{Bot: before.Bot, Chat: before.Chat, Thread: before.Thread, Kind: "resume", Session: before.SessionID, Workspace: before.Workspace, Generation: after.Generation}
+	requireStoreOK(t, s.PrepareStart(before, intent))
+	check, err := s.CheckStartPlan(after, func(previous Binding) bool {
+		// Unrelated database users must not block on filesystem verification.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		var generation int64
+		requireStoreOK(t, s.DB.QueryRowContext(ctx, "SELECT generation FROM bindings").Scan(&generation))
+		return generation == previous.Generation
+	})
+	requireStoreOK(t, err)
+	replacement := before
+	replacement.Session, replacement.Running = "/copy.jsonl", false
+	requireStoreOK(t, s.Save(replacement))
+	if err := s.CommitCheckedStart(check, 0, ""); !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("verified continuation committed over a same-ID replacement: %v", err)
+	}
+	got, err := s.Binding(before.Bot, before.Chat, before.Thread)
+	requireStoreOK(t, err)
+	if got != replacement {
+		t.Fatalf("stale start replaced the binding: %+v", got)
+	}
+}
+
+func TestCommitStartPlanIdentity(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "session.jsonl")
+	alias := filepath.Join(dir, "alias.jsonl")
+	duplicate := filepath.Join(dir, "copy.jsonl")
+	requireStoreOK(t, os.WriteFile(file, nil, 0600))
+	requireStoreOK(t, os.Symlink(file, alias))
+	requireStoreOK(t, os.WriteFile(duplicate, nil, 0600))
+	for _, tc := range []struct {
+		name, kind, path, id string
+		carry                bool
+	}{
+		{"same", "resume", file, "abcd0000", true},
+		{"alias", "resume", alias, "ABCD0000", true},
+		{"copy", "resume", duplicate, "abcd0000", false},
+		{"changed ID", "resume", file, "abcd1111", false},
+		{"new", "new", file, "abcd0000", false},
+	} {
+		for _, state := range []string{"active", "notified"} {
+			t.Run(tc.name+"/"+state, func(t *testing.T) {
+				s := openTestStore(t, t.TempDir())
+				before := Binding{Bot: 1, Chat: -2, Thread: 3, Workspace: dir, Session: file, SessionID: "abcd0000", Generation: 4, Running: true}
+				requireStoreOK(t, s.Save(before))
+				requireStoreOK(t, s.TrackPlan(before, true))
+				if state == "notified" {
+					pending, err := s.NotifyPlanReset(before, "original notice")
+					requireStoreOK(t, err)
+					if !pending {
+						t.Fatal("reset did not require a choice")
+					}
+				}
+				after := before
+				after.Session, after.SessionID, after.Generation = tc.path, tc.id, before.Generation+1
+				intent := StartIntent{Bot: before.Bot, Chat: before.Chat, Thread: before.Thread, Kind: tc.kind, Workspace: dir, Generation: after.Generation}
+				if tc.kind == "resume" {
+					intent.Session = tc.id
+				}
+				requireStoreOK(t, s.PrepareStart(before, intent))
+				requireStoreOK(t, s.CommitStartWithArgsPreset(after, 1, "preset"))
+				pending, err := s.NotifyPlanReset(after, "notice after start")
+				requireStoreOK(t, err)
+				var notices, markers int
+				requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE text='notice after start'").Scan(&notices))
+				requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM meta WHERE key=?", planKey(after)).Scan(&markers))
+				wantNotices := 0
+				if tc.carry && state == "active" {
+					wantNotices = 1
+				}
+				if pending != tc.carry || notices != wantNotices || (markers != 0) != tc.carry {
+					t.Fatalf("after start: pending=%t new notices=%d markers=%d", pending, notices, markers)
+				}
+			})
+		}
+	}
+}
+
+func TestCommitStartPlanRollback(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	before := Binding{Bot: 1, Chat: -2, Thread: 3, Workspace: "/work", Session: "/work/s.jsonl", SessionID: "abcd0000", Generation: 4, Running: true}
+	requireStoreOK(t, s.Save(before))
+	requireStoreOK(t, s.TrackPlan(before, true))
+	after := before
+	after.Generation++
+	intent := StartIntent{Bot: before.Bot, Chat: before.Chat, Thread: before.Thread, Kind: "resume", Session: before.SessionID, Workspace: before.Workspace, Generation: after.Generation}
+	requireStoreOK(t, s.PrepareStart(before, intent))
+	if err := s.CommitStartWithArgsPreset(after, -1, "invalid"); err == nil {
+		t.Fatal("invalid preset committed")
+	}
+	var marker int64
+	requireStoreOK(t, s.DB.QueryRow("SELECT value FROM meta WHERE key=?", planKey(before)).Scan(&marker))
+	if marker != before.Generation {
+		t.Fatalf("failed start changed Plan generation to %d", marker)
+	}
+	requireStoreOK(t, s.CommitStart(after))
+	pending, err := s.NotifyPlanReset(after, "notice after retry")
+	requireStoreOK(t, err)
+	if !pending {
+		t.Fatal("retry lost the tracked Plan")
+	}
+}
+
+func TestDeleteBindingClearsPlanBeforeGenerationReuse(t *testing.T) {
+	for _, method := range []string{"closed", "session"} {
+		for _, state := range []string{"active", "notified"} {
+			t.Run(method+"/"+state, func(t *testing.T) {
+				s := openTestStore(t, t.TempDir())
+				b := Binding{Bot: 5000000001, Chat: -100000000002, Thread: 3, Workspace: "/work", Session: "/work/s.jsonl", SessionID: "abcd0000", Generation: 1, Running: true}
+				other := b
+				other.Thread++
+				other.Session = "/copy/s.jsonl"
+				for _, binding := range []Binding{b, other} {
+					requireStoreOK(t, s.Save(binding))
+					requireStoreOK(t, s.TrackPlan(binding, true))
+				}
+				if state == "notified" {
+					pending, err := s.NotifyPlanReset(b, "original notice")
+					requireStoreOK(t, err)
+					if !pending {
+						t.Fatal("reset did not require a choice")
+					}
+				}
+				requireStoreOK(t, s.SetRunning(b, false))
+				if method == "closed" {
+					deleted, err := s.DeleteClosedBinding(b.Bot, b.Chat, b.Thread, b.Generation)
+					requireStoreOK(t, err)
+					if !deleted {
+						t.Fatal("closed binding not deleted")
+					}
+				} else {
+					deleted, err := s.DeleteSessionReferences(b.Bot, b.SessionID, []string{b.Session})
+					requireStoreOK(t, err)
+					if deleted != 1 {
+						t.Fatalf("deleted %d bindings", deleted)
+					}
+				}
+				b.Session, b.SessionID = "/work/new.jsonl", "abcd1111"
+				requireStoreOK(t, s.Save(b))
+				pending, err := s.NotifyPlanReset(b, "unexpected notice")
+				requireStoreOK(t, err)
+				if pending {
+					t.Fatal("recreated binding inherited deleted Plan")
+				}
+				pending, err = s.NotifyPlanReset(other, "unrelated notice")
+				requireStoreOK(t, err)
+				if !pending {
+					t.Fatal("deletion cleared another conversation's Plan")
+				}
+			})
+		}
+	}
+}
+
+func TestMoveBindingCarriesPlanResetAtomically(t *testing.T) {
+	for _, mode := range []string{"active", "already notified", "stale", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			s := openTestStore(t, t.TempDir())
+			before := Binding{Bot: 1, Chat: -2, Thread: 3, Workspace: "/old", Session: "/old/s.jsonl", SessionID: "abcd0000", Generation: 4, Running: true}
+			requireStoreOK(t, s.Save(before))
+			requireStoreOK(t, s.TrackPlan(before, true))
+			switch mode {
+			case "already notified":
+				pending, err := s.NotifyPlanReset(before, "original notice")
+				requireStoreOK(t, err)
+				if !pending {
+					t.Fatal("reset did not require a choice")
+				}
+			case "stale":
+				before.Generation++
+				requireStoreOK(t, s.Save(before))
+			case "rollback":
+				_, err := s.DB.Exec(`CREATE TRIGGER reject_marker BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'marker unavailable'); END`)
+				requireStoreOK(t, err)
+			}
+			after := before
+			after.Workspace, after.Session, after.Generation = "/new", "/new/s.jsonl", before.Generation+1
+			err := s.MoveBinding(before, after)
+			if mode == "rollback" {
+				if err == nil {
+					t.Fatal("move ignored the Plan write failure")
+				}
+				got, readErr := s.Binding(before.Bot, before.Chat, before.Thread)
+				requireStoreOK(t, readErr)
+				if got != before {
+					t.Fatal("Plan failure committed a partial move")
+				}
+				return
+			}
+			requireStoreOK(t, err)
+			pending, err := s.NotifyPlanReset(after, "notice after move")
+			requireStoreOK(t, err)
+			var count int
+			requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox WHERE text='notice after move'").Scan(&count))
+			wantNotice := 0
+			if mode == "active" {
+				wantNotice = 1
+			}
+			if pending != (mode != "stale") || count != wantNotice {
+				t.Fatalf("after move: pending=%t new notices=%d", pending, count)
+			}
+		})
+	}
+}
+
 func TestMoveBindingPreservesAutoSessionNamePending(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	previous := Binding{Bot: 1, Chat: -2, Thread: 3, Workspace: "/workspace/old", Session: "/sessions/old.jsonl", SessionID: "abcd0000", Generation: 4, Running: true, AutoSessionNamePending: true}

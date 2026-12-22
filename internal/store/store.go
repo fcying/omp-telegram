@@ -515,6 +515,9 @@ preset_index INTEGER NOT NULL CHECK(preset_index>=1),args_fingerprint TEXT NOT N
 	if e = backfillSessionIDs(tx); e != nil {
 		return e
 	}
+	if _, e = tx.Exec(deleteBindingPlanTrigger); e != nil {
+		return e
+	}
 	if _, e = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_followup_expiry ON followup_requests(expires_at);
 CREATE INDEX IF NOT EXISTS idx_final_actions_claim ON final_actions(consumed_by);
 DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
@@ -1444,6 +1447,9 @@ func (s *Store) MoveBinding(previous, next Binding) error {
 	if changed != 1 {
 		return ErrStaleBinding
 	}
+	if err = carryPlan(tx, previous.Generation, next); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(`INSERT INTO session_favorites(bot,chat,thread,workspace,session_id)
 SELECT bot,chat,thread,?,session_id FROM session_favorites WHERE bot=? AND chat=? AND thread=? AND workspace=? AND session_id=? COLLATE NOCASE
 ON CONFLICT(bot,chat,thread,workspace,session_id) DO NOTHING`, next.Workspace, previous.Bot, previous.Chat, previous.Thread, previous.Workspace, previous.SessionID); err != nil {
@@ -1832,8 +1838,72 @@ func (s *Store) CommitStart(b Binding) error {
 	return s.CommitStartWithArgsPreset(b, 0, "")
 }
 
+// IDs can be shared by copies in different presets. Accept an alias only
+// for the very same file, and a changed ID only for a native continuation.
+func sameNativeSession(previous, next Binding, continues func(previous Binding) bool) bool {
+	if previous.SessionID == "" || previous.Session == "" || next.Session == "" {
+		return false
+	}
+	if !strings.EqualFold(previous.SessionID, next.SessionID) {
+		return continues != nil && continues(previous)
+	}
+	if previous.Session == next.Session {
+		return true
+	}
+	a, err := os.Stat(previous.Session)
+	if err != nil {
+		return false
+	}
+	b, err := os.Stat(next.Session)
+	return err == nil && os.SameFile(a, b)
+}
+
+// StartPlanCheck binds a filesystem check to the exact source and destination
+// identities. Only a resume of a marked generation needs filesystem work.
+type StartPlanCheck struct {
+	previous, next Binding
+	carry          bool
+}
+
+// CheckStartPlan releases the single SQLite connection before checking aliases
+// or asking the bridge to verify a native continuation with a different ID.
+func (s *Store) CheckStartPlan(next Binding, continues func(previous Binding) bool) (StartPlanCheck, error) {
+	check := StartPlanCheck{next: next}
+	if next.Generation <= 1 {
+		return check, nil
+	}
+	previous := &check.previous
+	err := s.DB.QueryRow(`SELECT b.generation,b.session,b.session_id FROM bindings b
+		JOIN startup_intents i USING(bot,chat,thread)
+		JOIN meta m ON m.key=? AND m.value IN (b.generation,~b.generation)
+		WHERE b.bot=? AND b.chat=? AND b.thread=? AND i.kind='resume' AND i.generation=?`,
+		planKey(next), next.Bot, next.Chat, next.Thread, next.Generation).Scan(&previous.Generation, &previous.Session, &previous.SessionID)
+	if err == sql.ErrNoRows {
+		return check, nil
+	}
+	if err != nil {
+		return check, err
+	}
+	if previous.Generation+1 != next.Generation {
+		return check, ErrStaleBinding
+	}
+	check.carry = sameNativeSession(*previous, next, continues)
+	return check, nil
+}
+
 // CommitStartWithArgsPreset also saves an inherited topic preset, if nonzero.
 func (s *Store) CommitStartWithArgsPreset(b Binding, index int, fingerprint string) error {
+	check, err := s.CheckStartPlan(b, nil)
+	if err != nil {
+		return err
+	}
+	return s.CommitCheckedStart(check, index, fingerprint)
+}
+
+// CommitCheckedStart revalidates the source of the Plan check in the same
+// transaction that publishes the binding, marker and inherited preset.
+func (s *Store) CommitCheckedStart(check StartPlanCheck, index int, fingerprint string) error {
+	b := check.next
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
@@ -1841,7 +1911,9 @@ func (s *Store) CommitStartWithArgsPreset(b Binding, index int, fingerprint stri
 	defer tx.Rollback()
 	var generation int64
 	var kind string
-	if err = tx.QueryRow("SELECT generation,kind FROM startup_intents WHERE bot=? AND chat=? AND thread=?", b.Bot, b.Chat, b.Thread).Scan(&generation, &kind); err != nil {
+	var marker sql.NullInt64
+	if err = tx.QueryRow(`SELECT generation,kind,(SELECT value FROM meta WHERE key=?)
+		FROM startup_intents WHERE bot=? AND chat=? AND thread=?`, planKey(b), b.Bot, b.Chat, b.Thread).Scan(&generation, &kind, &marker); err != nil {
 		return err
 	}
 	if generation != b.Generation {
@@ -1851,8 +1923,27 @@ func (s *Store) CommitStartWithArgsPreset(b Binding, index int, fingerprint stri
 		b.AutoSessionNamePending = false
 	}
 	lastUsedAt := b.LastUsedAt
-	if err = tx.QueryRow("SELECT last_used_at FROM bindings WHERE bot=? AND chat=? AND thread=?", b.Bot, b.Chat, b.Thread).Scan(&lastUsedAt); err != nil && err != sql.ErrNoRows {
+	var previous Binding
+	if err = tx.QueryRow(`SELECT last_used_at,generation,session,session_id FROM bindings WHERE bot=? AND chat=? AND thread=?`,
+		b.Bot, b.Chat, b.Thread).Scan(&lastUsedAt, &previous.Generation, &previous.Session, &previous.SessionID); err != nil && err != sql.ErrNoRows {
 		return err
+	}
+	if check.previous.Generation != 0 && previous != check.previous {
+		return ErrStaleBinding
+	}
+	if marker.Valid {
+		resume := kind == "resume" && (marker.Int64 == previous.Generation || marker.Int64 == ^previous.Generation)
+		if resume && check.previous.Generation == 0 {
+			return ErrStaleBinding
+		}
+		if resume && check.carry {
+			err = carryPlan(tx, previous.Generation, b)
+		} else {
+			_, err = tx.Exec("DELETE FROM meta WHERE key=?", planKey(b))
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec("INSERT INTO history(bot,chat,thread,workspace,session,generation) SELECT bot,chat,thread,workspace,session,generation FROM bindings WHERE bot=? AND chat=? AND thread=?", b.Bot, b.Chat, b.Thread); err != nil {
 		return err
@@ -2380,6 +2471,13 @@ WHERE inbox_id=? AND (?=0 OR message_id=?) AND retired=0`, firstID, lastID, inbo
 		return err
 	}
 	return tx.Commit()
+}
+
+// IsProgressMessage identifies a reply to a live preview after a restart.
+func (s *Store) IsProgressMessage(chat, messageID int64) (bool, error) {
+	var found bool
+	err := s.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM progress_messages WHERE chat=? AND message_id=?)`, chat, messageID).Scan(&found)
+	return found, err
 }
 
 // ProgressMessages snapshots known previews of one root before a UI boundary.

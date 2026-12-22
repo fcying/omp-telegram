@@ -92,6 +92,55 @@ func TestNativeStatusCannotSupplyConfiguredThinking(t *testing.T) {
 	}
 }
 
+func TestDetailedStatusShowsOnlyKnownFlagsAndCounts(t *testing.T) {
+	var state detailedStatusState
+	requireStoreOK(t, json.Unmarshal([]byte(`{
+		"model":{"id":"safe","provider":"fixture"},
+		"thinkingLevel":"medium","configuredThinkingLevel":"auto",
+		"planModeEnabled":false,"fastModeSupported":false,"fastModeEnabled":true,"fastModeActive":false,
+		"extendedContextEnabled":true,"computerActive":false,"advisorEnabled":true,
+		"advisors":[{"name":"PRIVATE","model":{"id":"PRIVATE"}},{"status":"PRIVATE"}],
+		"todoPhases":[{"name":"PRIVATE","tasks":[{"content":"PRIVATE","status":"completed"},{"status":"pending"}]},
+			{"tasks":[{"status":"in_progress","notes":["PRIVATE"]},{"status":"abandoned","details":"PRIVATE"}]}]
+	}`), &state))
+	state.ConfiguredThinking = "low"
+	for _, lang := range []i18n.Language{i18n.English, i18n.Chinese} {
+		text := formatRuntimeStatus(lang, state, "/work", "session", "", 0, 0, true)
+		for _, want := range []string{
+			i18n.Text(lang, i18n.Msg.StatusPlanMode, i18n.Text(lang, i18n.Msg.Off)),
+			i18n.Text(lang, i18n.Msg.StatusFastSupported, i18n.Text(lang, i18n.Msg.No)),
+			i18n.Text(lang, i18n.Msg.StatusExtendedContext, i18n.Text(lang, i18n.Msg.On)),
+			i18n.Text(lang, i18n.Msg.StatusAdvisor, i18n.Text(lang, i18n.Msg.On)),
+			i18n.Text(lang, i18n.Msg.StatusAdvisorCount, 2),
+			i18n.Text(lang, i18n.Msg.StatusComputerActive, i18n.Text(lang, i18n.Msg.No)),
+			i18n.Text(lang, i18n.Msg.StatusTodoCounts, 2, 2, 4), "auto",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("missing %q in %q", want, text)
+			}
+		}
+		if strings.Contains(text, "PRIVATE") || strings.Contains(text, "medium") || strings.Contains(text, "%!") {
+			t.Fatalf("detailed status exposed private or incorrect values: %q", text)
+		}
+	}
+}
+
+func TestDetailedStatusOmitsUnknownOrPartialCounts(t *testing.T) {
+	baseline := formatRuntimeStatus("en", detailedStatusState{}, "/work", "id", "", 0, 0, true)
+	for _, raw := range []string{
+		`{"planModeEnabled":null,"fastModeSupported":null,"advisorEnabled":null,"advisors":null,"todoPhases":null}`,
+		`{"planModeEnabled":"false","fastModeSupported":0,"extendedContextEnabled":{},"advisorEnabled":[],"computerActive":"PRIVATE"}`,
+		`{"advisors":[null],"todoPhases":[{"tasks":[{"status":"completed"}]},{}]}`,
+		`{"advisors":"PRIVATE","todoPhases":[{"tasks":[{"status":"PRIVATE"}]}]}`,
+	} {
+		var state detailedStatusState
+		requireStoreOK(t, json.Unmarshal([]byte(raw), &state))
+		if got := formatRuntimeStatus("en", state, "/work", "id", "", 0, 0, true); got != baseline {
+			t.Fatalf("unknown fields were displayed as confirmed: %q", got)
+		}
+	}
+}
+
 func TestStatusRendersNativeContextPercentage(t *testing.T) {
 	var state statusState
 	if err := json.Unmarshal([]byte(`{"contextUsage":{"tokens":67300,"contextWindow":272000,"percent":24.74}}`), &state); err != nil {
@@ -173,6 +222,28 @@ func TestStatusCommandPublishesDetailedReply(t *testing.T) {
 	}
 }
 
+func TestStatusUnknownPlanPreservesSessionAndGuard(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "unknown-type")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", "auto")
+	w, _, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	client := w.client
+	if client == nil || w.plan.tracked {
+		t.Fatal("unreadable Plan mode prevented startup or implied active Plan")
+	}
+	tracked := w.trackPlan(true)
+	if !tracked {
+		t.Fatal("could not record possible Plan entry")
+	}
+	command("/status")
+	var text string
+	requireStoreOK(t, w.b.db.DB.QueryRow("SELECT text FROM outbox ORDER BY id DESC LIMIT 1").Scan(&text))
+	fields := statusFields(text)
+	if w.client != client || !w.plan.tracked || fields["Model"] != "fixture/safe" || fields["Thinking"] != "auto" || strings.Contains(text, "PRIVATE") {
+		t.Fatal("unknown Plan mode cleared the guard, hid other fields or leaked raw state")
+	}
+}
+
 func TestClosedStatusDoesNotRestartRuntime(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	command("/new " + t.TempDir())
@@ -233,7 +304,7 @@ func TestChineseStatusPreservesNativeIdentityAndPaths(t *testing.T) {
 }
 
 func TestChineseStatusLocalizesMissingValuesWithoutTranslatingNativeSentinels(t *testing.T) {
-	missing := formatRuntimeStatus("zh", statusState{}, "/work", "", "", 0, -1, false)
+	missing := formatRuntimeStatus("zh", detailedStatusState{}, "/work", "", "", 0, -1, false)
 	if strings.Contains(missing, "n/a") || !strings.Contains(missing, "空闲: 不可用") {
 		t.Fatalf("Bridge-owned missing values were not localized: %q", missing)
 	}

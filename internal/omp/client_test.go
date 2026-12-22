@@ -616,6 +616,27 @@ func fixtureClient(t *testing.T) *Client {
 	return client
 }
 
+func TestGuardedCallChecksAfterWriterAdmission(t *testing.T) {
+	client := fixtureClient(t)
+	refused := errors.New("scope changed")
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	id := client.ReserveRequestID()
+	_, _, err := client.CallGuarded(ctx, id, "prompt", nil, func() error {
+		if len(client.writeGate) == 0 {
+			return errors.New("checked before acquiring writer")
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatalf("guarded submission = %v", err)
+	}
+	_, err = client.CallWithID(ctx, id, "get_state", nil)
+	if err != nil {
+		t.Fatalf("unsent request left the client unusable: %v", err)
+	}
+}
+
 func TestCallWithIDCorrelatesOutOfOrderResponsesAndRejectsPendingCollision(t *testing.T) {
 	client := fixtureClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

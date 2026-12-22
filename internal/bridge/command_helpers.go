@@ -60,7 +60,7 @@ func telegramCommandIdentifier(name string) bool {
 }
 
 func knownBridgeCommand(command string) bool {
-	if command == "/start" {
+	if command == "/start" || command == "/guided-goal" {
 		return true
 	}
 	if !strings.HasPrefix(command, "/") {
@@ -106,6 +106,9 @@ func (w *worker) showCommandHelp(cmd, arg string) {
 		return
 	}
 	name := strings.TrimPrefix(arg, "/")
+	if name == "guided-goal" {
+		name = "guided_goal"
+	}
 	command := lookupBridgeCommand(name)
 	if command == nil {
 		reply := w.nativeCommandHelp(name)

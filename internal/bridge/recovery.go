@@ -100,7 +100,8 @@ func (w *worker) restoreBinding() {
 		}
 		return
 	}
-	if !w.binding.Interrupted {
+	notified := w.notifyPlanReset()
+	if !notified || !w.binding.Interrupted {
 		return
 	}
 	parts := telegram.SplitForTelegram(w.tr(i18n.Msg.GatewayRestartedWhilePreviousTaskActiveInterruptedNotResubmitted), telegram.MaxMessageUTF16)
@@ -255,7 +256,10 @@ func deferredPrompt(message *telegram.Message, botUsername string) bool {
 	}
 	if command == "/goal" {
 		op := goalOperation(slashCommandArguments(tail))
-		return op == "create" || op == "resume"
+		return op == "create" || op == "resume" || op == "set" || op == "budget" || op == "pause"
+	}
+	if command == "/loop" || command == "/guided_goal" || command == "/guided-goal" {
+		return true
 	}
 	return command == "/review" || command == "/followup" || !knownBridgeCommand(command)
 }

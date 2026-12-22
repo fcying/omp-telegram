@@ -38,6 +38,7 @@ type Config struct {
 	QueueCapacity         int
 	DatabaseRetentionDays int
 	ProgressMode          string
+	ShowTodo              bool
 	ShowThinking          bool
 	ThinkingMaxLength     int
 	ProgressRecentTools   int
@@ -80,6 +81,7 @@ type telegramFileConfig struct {
 	AllowedUsers        []any               `toml:"allowed_users"`
 	AllowedChats        []any               `toml:"allowed_chats"`
 	ProgressMode        string              `toml:"progress_mode"`
+	ShowTodo            bool                `toml:"show_todo"`
 	ShowThinking        bool                `toml:"show_thinking"`
 	ThinkingMaxLength   any                 `toml:"thinking_max_length"`
 	ProgressRecentTools any                 `toml:"progress_recent_tools"`
@@ -151,6 +153,7 @@ func load(path, baseDir string) (Config, error) {
 	raw := fileConfig{
 		Telegram: telegramFileConfig{
 			Token:               "${OMP_TELEGRAM_BOT_TOKEN}",
+			ShowTodo:            true,
 			ProgressRecentTools: int64(DefaultProgressRecentTools),
 			ThinkingMaxLength:   int64(DefaultThinkingMaxLength),
 		},
@@ -371,6 +374,7 @@ func load(path, baseDir string) (Config, error) {
 		return c, errors.New("telegram.progress_recent_tools must be between 1 and 100")
 	}
 	c.ProgressRecentTools = int(recentTools)
+	c.ShowTodo = raw.Telegram.ShowTodo
 	c.ShowThinking = raw.Telegram.ShowThinking
 	thinkingLength, err := integer(raw.Telegram.ThinkingMaxLength, "telegram.thinking_max_length")
 	if err != nil {

@@ -19,6 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
+  - 最近适配的 OMP 版本: [v19.8.9](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.9).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -97,8 +98,9 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `telegram.token` | Telegram bot token. 推荐引用环境变量. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | 必填的数字 ID 白名单. 可直接填写整数, 或引用逗号分隔的环境变量值. |
 | `telegram.progress_mode` | 任务实时进度: `off`, `typing-only`, `summary` 或 `verbose`. 默认读取 `OMP_TELEGRAM_PROGRESS_MODE`; 为空或非法时回退到 `summary`. 见[进度界面](#进度界面). |
-| `telegram.show_thinking` | 在 `summary` 和 `verbose` 进度消息中显示思考阶段和可用的模型思考摘要. 默认 `false`. |
-| `telegram.thinking_max_length` | 思考摘要显示长度上限, 按 UTF-16 代码单元计. 默认 `1000`, 必须为正整数, 超过 `2200` 时按 `2200` 处理. |
+| `telegram.show_todo` | 在 `summary` 的 TODO 计数旁显示第一条进行中的任务正文. 默认 `true`. `verbose` 始终显示正文. |
+| `telegram.show_thinking` | 在 `summary` 和 `verbose` 进度消息中显示思考阶段和可用的模型思考摘要或标题. 默认 `false`. |
+| `telegram.thinking_max_length` | 思考摘要或标题的预览长度上限, 按 UTF-16 代码单元计. 默认 `1000`, 必须为正整数, 超过 `2200` 时按 `2200` 处理. |
 | `telegram.progress_recent_tools` | verbose Recent 历史保留的已完成工具上限. 默认 `5`, 范围 `1..100`; 受 Telegram 消息长度限制, 实际显示可能更少. |
 | `telegram.final_actions` | 可选的有序完成快捷按钮 `{ label, command }`. 省略或 `[]` 关闭. 最多六项; 标签非空, 单行, 最多 64 个 UTF-16 单位. Command 是一个 slash invocation, 可带固定字面参数, 不能含控制字符或换行. 见[完成快捷按钮](#完成快捷按钮). |
 | `telegram.status_bar.progress`, `.intermediate`, `.final` | 按顺序选择 Progress, 中间 assistant 消息和最终结果的字段. 内层数组中的字段用空格分隔, 外层各项用 ` \| ` 分隔. `[]` 关闭对应状态栏. 未配置时 `intermediate` 默认 `[]`, `progress` 和 `final` 默认 `["status", ["thinking", "model", "fast"], "context", "speed"]`. 见[状态栏](#状态栏). |
@@ -223,13 +225,15 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/title <标题>` | 请求 Telegram 重命名当前 topic. 不修改 OMP session 名称. |
 | `/model` | 用按钮选择 OMP 配置的 model role. |
 | `/model provider/model` | 空闲时切换到指定 model. |
-| `/thinking` | 空闲时选择 thinking level. |
+| `/thinking` | 空闲时从当前模型支持的思考级别中选择. 配置的选项和实际生效级别可能不同. |
 | `/fast [on\|ultra\|off]` | 转发 OMP 原生 fast 控制, 任务运行中也可执行. 裸 `/fast` 直接切换开关, 不弹选择器; 用 `/status` 查看 fast 是否启用, 空闲时用 `/session info` 区分 Fast 和 Ultrafast. |
 | `/compact` | 空闲时直接压缩当前 context, 无需确认. 状态消息原位更新结果和 context 使用量. |
-| `/handoff [补充要求]` | 空闲且队列为空时运行 OMP 原生 handoff, deadline 为 180 秒. |
+| `/handoff [--local\|补充要求]` | `/handoff --local` 保存本地交接摘要, 不调用模型. 也可用 `/handoff` 请求模型总结并附加要求, 两者不能混用. 需要空闲且队列为空, 超时 180 秒. |
 | `/migrate` | 在同一 workspace 中将 handoff 上下文迁入新 session. 先启用 `omp.migration_extension`. |
 | `/review [arguments]` | 作为排队任务运行 OMP 原生 `/review` 命令. |
 | `/goal <目标>` | 启动 OMP 原生目标. 用 `/goal status`、`/goal resume` 或 `/goal off` 查看、恢复或移除目标. |
+| `/guided_goal [简述]` | 让 OMP 引导你定义目标. 用普通消息逐轮回答, OMP 创建目标后会在触发创建的那条回答上继续执行. 也可使用 `/guided-goal`. |
+| `/loop <次数\|时长> <提示>` | 按上限循环执行提示. `/loop off` 在当前轮结束后停止循环. |
 | `/autoresearch [goal\|off\|clear]` | 当前 OMP 公布支持时控制原生 autoresearch. 安全边界和停止行为见下文. |
 | `/lang [en\|zh]` | 查看全局 Bridge 界面语言, 或将所有私聊和 topic 统一切换为英文或中文. |
 | `/help [command]` | 查看 Bridge 命令和当前版本 (与 `-v` 一致). 用 `/help goal`, `/help /goal` 或 `/help reload` 查看单个命令的用法. |
@@ -290,19 +294,40 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 
 在群组 topic 中, 所有获准使用 bot 的用户共享该 topic 的 OMP session 和 workspace, 包括上下文及命令效果. bot 的用户白名单不限制 Telegram 群成员查看消息: 能查看该 topic 的其他成员也能看到 bot 回复和导出文件. 敏感任务只应在可信的群组 topic 中运行.
 
+在 OMP 设置中使用 `modelRoleStorage: session` 时, OMP 将角色编辑和预设切换保存到当前会话. 恢复会话时还原, 新会话从启动设置开始. 这与使用 `/model` 选择模型是不同的操作.
+
+`/status` 按 OMP 提供的信息显示计划模式, 快速模式支持情况, 扩展上下文, 顾问配置, 是否已加载电脑操作功能和 TODO 数量, 不显示 TODO 正文.
+
+### 计划模式
+
+原生支持时, `/plan on` 开启计划模式, `/plan <任务>` 开始制定计划, `/plan off` 退出. 显式切换模式时, 后续任务等待 OMP 确认. 切换无法提交或确认失败时取消这些排队任务, 不自动重放. 计划模式下空闲超时不会释放会话. 不要同时运行目标, 循环或自动研究.
+
+OMP 重启后会重置计划模式, 包括重新打开同一会话, 跟随原生续接会话或在迁移后恢复原会话. 请直接发送 `/plan on` 继续制定计划, 或发送 `/plan off` 确认普通执行, 然后重新发送任务. 快捷按钮和 Follow-up 不能代替这次选择. `/help` 和 `/status` 仍可使用.
+
+只有任务发起人可以请求展示完整计划. **当前对话内所有人都能看到正文.** 逐页查看后才能批准或要求修改. 仅支持工作区内当前会话的 `local` 目录中不超过 256 KiB 的 UTF-8 计划. 工作区外, 无法安全读取或已变更的计划不会获批. Bridge 不迁移 OMP 存储, 不开启自动审批.
+
+如果 OMP 将会话存储在工作区外, Telegram 无法批准计划. 新会话可在该工作区的 `omp.args` 预设中加入 `--session-dir /path/to/project/.omp-sessions`, 重启 Bridge 并在 `/new` 前选择该预设. 请使用项目内的私有目录, 排除版本控制, 不要跨项目共用. 已有会话仍留在原位置.
+
 ### 目标模式
 
 需要支持原生 goal RPC 的 OMP. 在 OMP 设置中配置 `goal.enabled: true` 和 `goal.continuationModes: [rpc]`, Bridge 不会替你修改. 在对话空闲、队列为空且 autoresearch 关闭时直接发送 `/goal <目标>`. OMP 的各轮回复都归属于同一个 Telegram 任务.
 
 目标直接使用当前 OMP 预设的工具和扩展, 不需要单独的 goal 预设.
 
-- `/goal` 或 `/goal status` 查看当前目标, 运行期间也可使用.
-- 启动, 恢复或移除目标时, 会话须空闲, 队列须为空且自动研究已关闭.
+- `/goal`, `/goal show` 和 `/goal status` 查看目标, 状态及可用的 token 用量, 预算, 余额和累计用时. 运行期间也可使用.
+- `/goal set <目标>` 明确设置或替换目标. `/goal pause` 在空闲时暂停活动目标. `/goal budget <N>` 设置正整数 token 预算, `/goal budget off` 移除预算限制. 替换目标和变更预算可能触发续跑. 已暂停的目标不能直接替换或调整预算.
+- 所有目标变更都要求会话空闲, 队列为空且自动研究已关闭. 要中断正在运行的目标, 请用 `/stop`, 而不是 `/goal pause`.
 - `/stop` 中断执行但不移除目标, 清空 Telegram 队列, 并撤回 OMP 尚未执行的引导输入. 使用 `/goal resume` 继续执行已暂停的目标.
-- 要更换未完成的目标, 请在空闲时发送 `/goal off` (或 `/goal drop`), 等待确认移除后再发送 `/goal <新目标>`. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
+- 要更换已暂停的目标, 请发送 `/goal off` (或 `/goal drop`), 等待确认移除后再发送 `/goal <新目标>`. 如果 OMP 没有加载已保存的目标, 例如使用 `--no-tools` 时, `/goal off` 无法移除该目标.
 - OMP 可能在目标未达成时停止续跑. Bridge 会说明状态, 并先暂停仍为 active 的目标再放行队列, 避免无关提示重新触发目标.
 - 如果 Agent 移除当前目标, Bridge 会保留回复, 并提示目标未完成.
 - 如果 `goal.enabled` 未开启、当前处于计划模式或会话使用 `--no-tools`, Bridge 会说明 OMP 拒绝启动目标的原因, 不会关闭实例.
+
+### 有上限的循环
+
+`/loop 3 检查构建` 首次运行后最多再执行三次. 也可用 `/loop 10m 检查构建` 按时长限制重复执行 (`s`, `m`, `h`). 同一条消息必须包含上限和普通提示. 不接受裸命令, Shell 条件和嵌套命令. 循环和目标命令请直接发送, 不要通过排队追加或附件说明提交.
+
+开始时须空闲, 队列为空, 没有未完成的目标且自动研究已关闭. 普通消息排在循环之后. `/status` 显示循环状态和按次数限制时的剩余重复次数. `/loop off` 取消尚未完成的启动预检, 或在当前轮结束后停止循环. `/stop` 中断任务并清空队列. 循环不会在重启后自动恢复.
 
 ### Autoresearch
 
@@ -423,7 +448,11 @@ Extensions 仍独立支持基于 questions 的 `ui.askDialog` 和 `set_ask_dialo
 - `summary` - 显示活动工具, 任务状态及当前 assistant 正文预览.
 - `verbose` - 额外显示近期可观察的工具活动. 工具详情不脱敏, 可能含有凭据或私人内容, 能查看对话的人都可见.
 
-在 `[telegram]` 下设置 `show_thinking = true`, 收到思考事件时显示 **正在思考...**. 思考摘要保留原有换行, 去掉空行, 不同块之间只换行一次. 超出 `thinking_max_length` 时从顶部整行移除旧内容. 只有最新一行本身超限时才截取该行末尾. 开始输出正文或调用工具时清空摘要. 能查看对话的人都能看到摘要. 如果模型服务没有明确标记摘要, 则只显示思考阶段. 此选项不改变 `/thinking` 等级, 也不向正式回复添加内容.
+当 OMP 上报 TODO 时, `summary` 和 `verbose` 都会显示已结束数量 (完成或放弃) 和总数. 默认情况下, `summary` 也会显示第一条进行中的任务正文. 在 `[telegram]` 下设置 `show_todo = false`, 即可只显示计数且不修改进度模式. `verbose` 始终显示该正文. 对话内所有人都能看到正文.
+
+在 `[telegram]` 下设置 `show_thinking = true`, 收到思考事件时显示 **正在思考...** 和模型服务明确标记的摘要或标题. 使用支持此功能的 Claude 模型时, 还可在 OMP 设置中启用 `thinkingTitles: true`, 用实时短标题代替摘要. 没有明确标记时只显示思考阶段. 能查看对话的人都能看到预览. 此选项不改变 `/thinking` 等级, 也不向正式回复添加内容.
+
+预览保留原有换行, 去掉空行, 不同块之间只换行一次. 超出 `thinking_max_length` 时从顶部整行移除旧内容. 只有最新一行本身超限时才截取该行末尾. 开始输出正文或调用工具时清空预览.
 
 Progress 延迟约三秒显示, 同一行带有 **Stop | Follow-up** 按钮. **Stop** 中止当前任务; **Follow-up (后续输入)** 打开回复提示, 不暂停也不 steer 当前任务. 选择 `status` 字段后, **⚙️** 标记与可用状态字段位于同一首行. `/stop` 还会清空等待任务. 进度更新和清理属于尽力而为, 不延迟正式回复. `progress_mode = "off"` 和 `"typing-only"` 时两个按钮都不创建.
 
@@ -645,7 +674,7 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 
 - [ ] **Undo/rewind 和 redo.** 原生树导航已经可用, 但安全的输入身份关联, 持久化回退和活动 steer 撤销仍未解决. 跟踪 [#53](https://github.com/fcying/omp-telegram/issues/53). 对话上下文回退不会撤销文件修改或其他外部副作用.
 - [ ] **Stop 后复用 OMP 进程.** 等待上游提供可靠的取消机制. 目前 Stop 会退役进程, 保留 session.
-- [ ] **定时监控.** 等待 OMP 原生支持所需的持久化调度与恢复后再接入; Bridge 不单独实现调度器. 跟踪上游 [#2763](https://github.com/can1357/oh-my-pi/issues/2763).
+- [ ] **定时监控.** 有上限的循环不是持久化调度器. 上游 [#2763](https://github.com/can1357/oh-my-pi/issues/2763) 已关闭且暂无支持计划. Bridge 不单独实现调度器.
 - [ ] **下一条消息建议.** 等待上游 RPC 支持合并并发布后, 将 OMP 的下一条消息建议接入 Telegram 对话. 跟踪 [OMP PR #18659](https://github.com/can1357/oh-my-pi/pull/18659); Telegram 交互方式和最终 RPC 契约尚待确定.
 
 ## 开发

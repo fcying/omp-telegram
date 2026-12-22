@@ -74,6 +74,24 @@ func endReplyStatus(w *worker) {
 	w.event([]byte(`{"type":"agent_end","messages":[{"role":"assistant","stopReason":"stop","model":"safe","provider":"fixture","duration":3000,"usage":{"output":100,"totalTokens":5500},"content":[{"type":"text","text":"answer"}]}]}`))
 }
 
+func TestLoopFinalStatusYieldsToQueuedNativeWake(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	client := w.client
+	nativeInput(t, w, 100, "/loop 1 check", false)
+	nativeUntil(t, w, func() bool { return w.steerFence.terminalSeen })
+	w.finishReplyWithStatus(false)
+	sample := receiveReplyStatus(t, w)
+	nativeRPC(t, w, "fixture_goal_status_wake", nil)
+	w.operationReturned(sample)
+	if w.replyStatus.pending != nil || !w.loopRunning() || queueState(t, w, 100) != "submitted" {
+		t.Fatal("Loop status committed the old turn before a queued native wake")
+	}
+	nativeUntil(t, w, func() bool { return !w.taskActive() })
+	if w.client != client || queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "answer: /loop 1 check\n\nextension wake during final status" {
+		t.Fatal("Loop lost ownership of the wake during final status sampling")
+	}
+}
+
 func TestFinalReplyUsesWholeTaskAverageAndPostOutputContext(t *testing.T) {
 	w, f, _, _ := replyStatusWorker(t)
 	w.progress.NativeStatus = "Context: 10% (1k / 10k) | Speed: 999 tok/s"

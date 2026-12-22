@@ -123,7 +123,7 @@ func (w *worker) commandCatalogFinished(result commandCatalogResult) {
 		for i := 0; i < len(w.queue); {
 			q := w.queue[i]
 			if q.kind == queuedSlashPending && q.finalAction != nil {
-				w.cancelQueuedTask(q.id)
+				w.rejectQueuedCommand(q.id)
 				continue
 			}
 			i++
@@ -412,7 +412,7 @@ func (w *worker) rejectUnsupportedSlash(catalog omp.CommandCatalog, text string,
 	if catalog.State != omp.CatalogUnsupported || !strings.HasPrefix(text, "/") {
 		return false
 	}
-	if !w.cancelQueuedTask(inbox) && !w.mark(inbox, store.InboxCancelled) {
+	if !w.rejectQueuedCommand(inbox) && !w.mark(inbox, store.InboxCancelled) {
 		return true
 	}
 	w.say(w.tr(i18n.Msg.OMPDoesNotSupportNativeCommandDiscoverySlashInput))
@@ -436,6 +436,14 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 		}
 		w.say(w.errorText(err))
 		w.mark(in.id, store.InboxDone)
+		return
+	}
+	if w.plan.reset {
+		if strict || !w.planCommand(queued{text: text}) {
+			w.rejectPlanInput(in.id)
+			return
+		}
+		w.handlePlanChoice(in, text)
 		return
 	}
 	catalog := client.CommandCatalog()
@@ -475,6 +483,10 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 		} else if strict {
 			w.mark(in.id, store.InboxCancelled)
 			w.say(w.tr(i18n.Msg.ActionUnavailable))
+		} else if planChoice(text, w.b.bot.Username) != "" {
+			// Even a host without the builtin can verify /plan off. Never
+			// turn a choice into steering or decorate it with reply context.
+			w.enqueuePreparedPrompt(in, text, text)
 		} else {
 			w.routePrompt(in, text)
 		}
@@ -537,7 +549,7 @@ func (w *worker) resolveSlashInputs() {
 		if _, research := autoresearchArguments(q.text, w.b.bot.Username); research {
 			in := incoming{id: q.id, msg: q.reply}
 			if !w.researchAvailable(client) {
-				w.cancelQueuedTask(q.id)
+				w.rejectQueuedCommand(q.id)
 				w.say(w.tr(i18n.Msg.AutoresearchNotAvailableCurrentNativeExtensionCatalogNoCommand))
 			} else {
 				_, normalized, _ := advertisedCommand(catalog, q.text, w.b.bot.Username)
@@ -556,14 +568,14 @@ func (w *worker) resolveSlashInputs() {
 		}
 		alias, expanded := w.expandCommandAlias(client, catalog, q.text)
 		if expanded == "" {
-			w.cancelQueuedTask(q.id)
+			w.rejectQueuedCommand(q.id)
 			w.aliasUnavailable(alias)
 			continue
 		}
 		name, normalized, native := advertisedCommand(catalog, expanded, w.b.bot.Username)
 		if native {
 			if !catalog.HasExecutableCommand(name) {
-				if w.cancelQueuedTask(q.id) {
+				if w.rejectQueuedCommand(q.id) {
 					w.unsupportedCommandSourceNotice(catalog, name)
 				}
 				continue
@@ -573,6 +585,7 @@ func (w *worker) resolveSlashInputs() {
 				return w.consumeFinalAction()
 			}()
 			if !accepted {
+				w.rejectQueuedCommand(q.id)
 				return
 			}
 			q.kind, q.nativeName, q.text, q.reply = queuedNativeCommand, name, normalized, nil
@@ -582,8 +595,13 @@ func (w *worker) resolveSlashInputs() {
 			continue
 		}
 		if q.strictCommand {
-			w.cancelQueuedTask(q.id)
+			w.rejectQueuedCommand(q.id)
 			w.say(w.tr(i18n.Msg.ActionUnavailable))
+			continue
+		}
+		if planChoice(q.text, w.b.bot.Username) != "" {
+			q.kind, q.reply = queuedPrompt, nil
+			i++
 			continue
 		}
 		if w.canSteer() {
@@ -618,26 +636,31 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 		return false
 	}
 	q := w.queue[0]
+	if managedCommand(q.text, w.b.bot.Username) {
+		w.rejectQueuedCommand(q.id)
+		w.say(w.tr(i18n.Msg.ManagedDirect))
+		return false
+	}
 	if _, research := autoresearchArguments(q.text, w.b.bot.Username); research {
 		if q.kind == queuedSlashPending || q.kind == queuedNativeCommand && client.CommandCatalog().State == omp.CatalogUnknown {
 			w.refreshCommandCatalog(client)
 			return false
 		}
 		if q.kind != queuedNativeCommand || q.nativeName != "autoresearch" || !w.researchAvailable(client) {
-			if w.cancelQueuedTask(q.id) {
+			if w.rejectQueuedCommand(q.id) {
 				w.say(w.tr(i18n.Msg.SendAutoresearchDirectlyUsingCurrentNativeExtensionCommandNot))
 			}
 			return false
 		}
 		args, _ := autoresearchArguments(q.text, w.b.bot.Username)
 		if autoresearchClear(args) || args == "off" {
-			w.cancelQueuedTask(q.id)
+			w.rejectQueuedCommand(q.id)
 			w.say(w.tr(i18n.Msg.AutoresearchControlsMustSentDirectlyClearAlsoRequiresConfirmation))
 			return false
 		}
 	}
 	if command := unsupportedNativeCommand(q.text, w.b.bot.Username); command != "" {
-		if w.cancelQueuedTask(q.id) {
+		if w.rejectQueuedCommand(q.id) {
 			w.unsupportedNativeCommandNotice(command)
 		}
 		return false
@@ -659,13 +682,13 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 		// can only invoke skills, even when a different alias starts with skill_.
 		alias, expanded := w.expandCommandAlias(client, catalog, q.text)
 		if expanded == "" {
-			w.cancelQueuedTask(q.id)
+			w.rejectQueuedCommand(q.id)
 			w.aliasUnavailable(alias)
 			return false
 		}
 		skillCaption := q.directory != "" && strings.HasPrefix(q.text, "/"+skillAliasPrefix)
 		if skillCaption && (alias == "" || !strings.HasPrefix(expanded, "/skill:")) {
-			w.cancelQueuedTask(q.id)
+			w.rejectQueuedCommand(q.id)
 			w.say(w.tr(i18n.Msg.SkillAliasUnavailable))
 			return false
 		}
@@ -677,13 +700,13 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 		}
 	}
 	if q.commandAlias != "" && w.commandAliases(client, catalog)[q.commandAlias] != q.nativeName {
-		w.cancelQueuedTask(q.id)
+		w.rejectQueuedCommand(q.id)
 		w.say(w.tr(i18n.Msg.QueuedNativeCommandNoLongerAvailableCanceledNotSent))
 		return false
 	}
 	name, _, native := advertisedCommand(catalog, q.text, w.b.bot.Username)
 	if native && !catalog.HasExecutableCommand(name) {
-		if w.cancelQueuedTask(q.id) {
+		if w.rejectQueuedCommand(q.id) {
 			w.unsupportedCommandSourceNotice(catalog, name)
 		}
 		return false
@@ -692,7 +715,7 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 		return true
 	}
 	if q.kind == queuedNativeCommand && (q.nativeSession != catalog.SessionID || !native || name != q.nativeName) {
-		w.cancelQueuedTask(q.id)
+		w.rejectQueuedCommand(q.id)
 		w.say(w.tr(i18n.Msg.QueuedNativeCommandNoLongerAvailableCanceledNotSent))
 		return false
 	}

@@ -3,12 +3,15 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 )
+
+var errControlWithdrawn = errors.New("native control withdrawn before submission")
 
 // Native controls own only their submission, never the running task's lifecycle.
 type nativeControlRequest struct {
@@ -93,7 +96,21 @@ func (w *worker) cancelNativeControl() {
 }
 
 func (w *worker) submitNativeControl(c *nativeControlRequest) {
-	if !w.nativeControlScope(c) || !c.client.CommandCatalog().HasBuiltinCommand("fast") {
+	name := "fast"
+	switch c.text {
+	case "/loop off":
+		name = "loop"
+	case "/plan on", "/plan off":
+		name = "plan"
+	}
+	builtin := c.client.CommandCatalog().HasBuiltinCommand(name)
+	// Headless hosts may not offer /plan. An explicit choice of normal
+	// mode is still safe if get_state proves that planning is off.
+	if !w.nativeControlScope(c) || !builtin && c.text != "/plan off" {
+		if name == "plan" {
+			w.clearQueue()
+			w.notifyPlanReset()
+		}
 		w.endNativeControl(c)
 		w.mark(c.inbox, store.InboxCancelled)
 		w.say(w.tr(i18n.Msg.NativeControlUnavailable))
@@ -111,8 +128,31 @@ func (w *worker) submitNativeControl(c *nativeControlRequest) {
 	w.startOperation("native_control", c.client, func(context.Context) (json.RawMessage, error) {
 		ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 		defer cancel()
-		return c.client.Call(ctx, "prompt", map[string]any{"message": c.text})
+		if builtin {
+			ack, _, err := c.client.CallGuarded(ctx, c.client.ReserveRequestID(), "prompt", map[string]any{"message": c.text}, func() error {
+				catalog := c.client.CommandCatalog()
+				if catalog.Epoch != c.epoch || catalog.SessionID != c.sessionID || !catalog.HasBuiltinCommand(name) {
+					return errControlWithdrawn
+				}
+				return nil
+			})
+			if name != "plan" || err != nil {
+				return ack, err
+			}
+			if !localControlAck(ack) {
+				return nil, nil
+			}
+		}
+		return c.client.Call(ctx, "get_state", nil)
 	}, 0, "", c)
+}
+
+func localControlAck(data json.RawMessage) bool {
+	var acknowledgment struct {
+		AgentInvoked *bool `json:"agentInvoked"`
+	}
+	err := json.Unmarshal(data, &acknowledgment)
+	return err == nil && acknowledgment.AgentInvoked != nil && !*acknowledgment.AgentInvoked
 }
 
 func (w *worker) nativeControlFinished(result operationResult) {
@@ -130,18 +170,39 @@ func (w *worker) nativeControlFinished(result operationResult) {
 		w.submitNativeControl(c)
 		return
 	}
-	var acknowledgment struct {
-		AgentInvoked *bool `json:"agentInvoked"`
+	confirmed := w.nativeControlScope(c) && result.err == nil && !result.cancelled
+	choice := c.text == "/plan on" || c.text == "/plan off"
+	reset := w.plan.reset
+	if confirmed && choice {
+		var state struct {
+			Session  string `json:"sessionId"`
+			Planning *bool  `json:"planModeEnabled"`
+		}
+		err := json.Unmarshal(result.data, &state)
+		confirmed = err == nil && state.Session == c.sessionID && state.Planning != nil && *state.Planning == (c.text == "/plan on")
+		if confirmed {
+			confirmed = w.confirmPlanChoice(*state.Planning)
+		}
+	} else if confirmed {
+		confirmed = localControlAck(result.data)
 	}
-	local := json.Unmarshal(result.data, &acknowledgment) == nil && acknowledgment.AgentInvoked != nil && !*acknowledgment.AgentInvoked
-	if w.nativeControlScope(c) && result.err == nil && !result.cancelled && local {
+	if confirmed {
+		if choice && reset {
+			w.say(w.tr(i18n.Msg.PlanChoiceConfirmed, c.text))
+		}
 		w.endNativeControl(c)
 		w.mark(c.inbox, store.InboxDone)
 		w.touchBinding()
 		return
 	}
 	current := w.client == c.client && w.binding.Generation == c.generation
-	uncertain := result.err == nil || uncertainOperationOutcome(result.err, result.cancelled)
+	uncertain := !errors.Is(result.err, errControlWithdrawn) && (result.err == nil || uncertainOperationOutcome(result.err, result.cancelled))
+	if current && choice {
+		w.clearQueue()
+		if !uncertain {
+			w.notifyPlanReset()
+		}
+	}
 	w.endNativeControl(c)
 	if uncertain {
 		w.mark(c.inbox, store.InboxUncertain)
@@ -158,7 +219,7 @@ func (w *worker) nativeControlFinished(result operationResult) {
 }
 
 func (w *worker) stopNativeControl(notice string) {
-	if w.steerFence.goal != nil {
+	if w.steerFence.goal != nil || w.steerFence.run != nil {
 		w.cancelNativeControl()
 		w.requestAbort(notice)
 		return

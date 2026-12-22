@@ -639,6 +639,10 @@ func (c *Client) supervise(ctx context.Context, waited <-chan error) {
 
 // Send writes a one-way frame, preserving the caller's correlation ID.
 func (c *Client) Send(ctx context.Context, frame map[string]any) error {
+	return c.send(ctx, frame, nil)
+}
+
+func (c *Client) send(ctx context.Context, frame map[string]any, check func() error) error {
 	data, err := json.Marshal(frame)
 	if err != nil {
 		return errors.New("omp: cannot encode RPC request")
@@ -661,6 +665,12 @@ func (c *Client) Send(ctx context.Context, frame map[string]any) error {
 	case <-c.stop:
 		return c.failure()
 	default:
+	}
+	if check != nil {
+		err = check()
+		if err != nil {
+			return err
+		}
 	}
 	if frame["type"] == "prompt" {
 		err := c.prepareUsagePrompt(ctx, frame["id"])
@@ -702,7 +712,7 @@ func (c *Client) Call(ctx context.Context, typeName string, fields map[string]an
 
 // CallWithID registers its correlation ID before writing the RPC request.
 func (c *Client) CallWithID(ctx context.Context, id, typeName string, fields map[string]any) (json.RawMessage, error) {
-	got := c.call(ctx, id, typeName, fields, nil)
+	got := c.call(ctx, id, typeName, fields, nil, nil)
 	return got.data, got.err
 }
 
@@ -715,7 +725,13 @@ func (c *Client) CallWithEventBoundary(ctx context.Context, typeName string, fie
 
 // CallWithIDAndEventBoundary is CallWithEventBoundary with a pre-reserved correlation ID.
 func (c *Client) CallWithIDAndEventBoundary(ctx context.Context, id, typeName string, fields map[string]any) (json.RawMessage, uint64, error) {
-	got := c.call(ctx, id, typeName, fields, nil)
+	return c.CallGuarded(ctx, id, typeName, fields, nil)
+}
+
+// CallGuarded checks admission after acquiring the writer, before any request
+// side effect. The check must not block or attempt another RPC.
+func (c *Client) CallGuarded(ctx context.Context, id, typeName string, fields map[string]any, check func() error) (json.RawMessage, uint64, error) {
+	got := c.call(ctx, id, typeName, fields, nil, check)
 	return got.data, got.events, got.err
 }
 
@@ -723,11 +739,11 @@ func (c *Client) CallWithIDAndEventBoundary(ctx context.Context, id, typeName st
 // count to cutoff before the result or any subsequent Event becomes visible.
 // cutoff may be nil.
 func (c *Client) CallWithEventCutoff(ctx context.Context, typeName string, fields map[string]any, cutoff *EventCutoff) (json.RawMessage, uint64, error) {
-	got := c.call(ctx, c.ReserveRequestID(), typeName, fields, cutoff)
+	got := c.call(ctx, c.ReserveRequestID(), typeName, fields, cutoff, nil)
 	return got.data, got.events, got.err
 }
 
-func (c *Client) call(ctx context.Context, id, typeName string, fields map[string]any, cutoff *EventCutoff) result {
+func (c *Client) call(ctx context.Context, id, typeName string, fields map[string]any, cutoff *EventCutoff, check func() error) result {
 	if id == "" {
 		return result{err: errors.New("omp: empty RPC request ID")}
 	}
@@ -752,7 +768,8 @@ func (c *Client) call(ctx context.Context, id, typeName string, fields map[strin
 	}
 	frame["type"] = typeName
 	frame["id"] = id
-	if err := c.Send(ctx, frame); err != nil {
+	err := c.send(ctx, frame, check)
+	if err != nil {
 		return result{err: err}
 	}
 	select {

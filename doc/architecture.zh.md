@@ -208,6 +208,28 @@ Goal root 复用 steer 结算围栏, 不改变当前 OMP 预设. 接纳前检查
 
 Bridge 在自动暂停目标前会再次检查. OMP 19.4.11 的检查与暂停不是原子操作: 如果目标恰好在两者之间开始完成, `/goal status` 仍可能显示本应清除的 `complete` 目标. Bridge 不通过中断或重启 OMP 来规避这个竞态, 因为两者都可能打断刚启动的原生轮次.
 
+OMP 19.8.8 仅通过原生 `goal` 内置命令提供目标替换和预算变更. 本地确认也可能触发续跑, 因此这两种操作在结算前保留目标任务归属. 暂停和移除必须在确认前观察到对应目标事件. 首轮启动前收到匹配请求的错误或中止结果时, 即使 `agentInvoked: true` 也不能按本地命令成功结算, 不自动重放.
+
+引导式目标从提交起即使用 Goal 停止逻辑. 各轮提问可以正常结束. 后续回答成功执行原生 `goal create` 时, 从工具结果确认目标身份, 续跑和结算归属该回答, 不归属首次提问. 不保留可能误接管后续无关消息的访谈标记.
+
+有上限的循环要求原生命令可用且提交前 `get_state.loop: null`. 只接受直接发送的次数或时长加普通提示. 等待中或暂停的循环可能捕获下一条输入, 因此已空闲但循环仍开启时退役运行时, 不向其派发队首. 每次让出后使用新的同会话快照确认已结算, 空闲, 无待处理工作且循环已关闭. `/loop off` 走原生控制路径, 不进入提示队列.
+
+Loop 和 Goal 都要等原生交互结束后才能结算, 包括最终状态采样期间到达的交互. 工具创建的目标必须仍属原任务的会话 epoch. 在途的自动研究查询不能接管该目标的 Stop 请求.
+
+实时进度消费 `todo_updated` 及原生 TODO 工具结果. `summary` 和 `verbose` 默认都保留计数并显示第一条进行中任务的限长字面正文. 设置 `telegram.show_todo = false` 后, `summary` 仅保留计数. 工具详情仍仅在 `verbose` 下显示. 详细状态从 `todoPhases` 读取计数, 不显示任务文本. 目标统计是可选字段, 剩余 token 最小为零, 无效统计不改变操作校验.
+
+在 inbox 序列化之前清除回复中回传的进度和计划预览, 包括手动引用, 保留新消息和附件. 依据 bot 的标记, 近期聊天及消息 ID 和持久进度记录识别预览. 来源无法识别的外部引用仍作为普通引用上下文处理. 预览索引只保存身份, 不保存正文. 受理前或外部回合中的无归属计划审批不能借用待提交任务的用户身份.
+
+Loop, 引导目标及结构化目标创建和恢复操作在写入前复核原始 `get_state` 的事件边界. 预检过期或请求过大时取消输入, 按无任务归属的运行时事件重新处理暂存事件. 会话变化时同时退役运行时. ACK 丢失仍按不确定处理, 不重放. `/loop off` 按请求身份取消尚未完成的预检, 可抢占只读状态查询, 不抢占修改操作. 目标和循环的两种停止入口都在中断前取消尚未完成的状态查询并撤销 Ask 交互. 循环让出后只能由专用探测结算, Watchdog 的空闲结果不能证明 `loop: null`.
+
+显式 `/plan on` 和 `/plan off` 保持排队顺序, 后续引导不得越过模式切换. 本地 ACK 不代表切换成功, 须核对同一会话的 `planModeEnabled` 后才放行后续任务, 失败则取消这些任务. `/plan <任务>` 仍按原生任务执行.
+
+完整公布的命令名 (如 `plan:off`) 优先于内置命令的冒号分隔语法. 引用消息发送 Follow-up 不会将模式选择变为普通模型输入. 在 RPC 写锁内再次核对原生命令来源. 自动研究准入须等待尚未完成的 Plan 刷新. 已关闭绑定只可借用临时进程关闭自动研究, 不接收任务. 显式恢复时, 只有经校验的原生续接链可以继承标记, 普通 fork 或独立副本不继承. 迁移恢复仅在返回原会话时继承标记.
+
+自动空闲释放前, 支持计划模式的运行时必须通过有序的同会话 `get_state` 确认已结算, 空闲且 `planModeEnabled: false`. 已开启时保持进程直至有新活动. 缺失或过期的证据不能触发释放. `meta` 只记录可能进入计划模式的绑定代际, 不存计划正文. 恢复时在同一事务中将该代际标记为等待用户选择并排入一次重置提示. 查询状态和再次重启都不能解除限制. 移动工作区时, 两种标记状态都随绑定在同一事务中迁移. 即使模式选择正在等待确认, 也要在收集相册或消费 Follow-up 请求前拦截输入, 取消且不重放. 只有直接发送 `/plan on` 或 `/plan off`, 并经同一会话的 `get_state` 确认后才放行.
+
+计划审批复用 Ask 的用户, 话题, 代际和请求校验. 用户明确同意展示后, 只允许在工作区内通过固定的无符号链接目录逐级打开当前会话的 `local/*plan.md`. 通过已固定的会话文件描述符在前 8 条记录及 1 MiB 内查找首条 session 记录, 允许 title 在前, 核对完整会话 ID 和工作目录. 计划限单链接, 不超过 256 KiB 的普通 UTF-8 文件. 正文按字面量分页, 与控制按钮分开发送. 批准前重新校验摘要. OMP 会自行重读文件, 协议无法消除最终校验与重读之间的竞态.
+
 ### 资源与隐私边界
 
 | 资源 | 上限及失败行为 |
@@ -376,7 +398,7 @@ Stop 会记录任务级 UI 接纳围栏, 即使当前没有 `askRequest`, 仅剩
 
 手动 `/compact` 要求逻辑 session 空闲, 不要求进程已连接; 恢复已释放 runtime 后直接开始, 无需确认. 它尝试用五秒超时发送无按钮 `Compacting...`, 再以 180 秒 deadline 在 operation 通道执行原生 `compact`. 成功后 `get_state` 在剩余 deadline 内最多再用三秒. 缺失/非法 usage 或采样失败显示 `n/a`, 不把确认完成的 compaction 改为失败. 不同且非空的原生 session ID 还会退役 runtime, 保留原绑定/claim. 完成后替换状态消息; 状态消息不存在或 edit 失败则经持久 outbox 发送结果.
 
-`/handoff` 要求 session 控制空闲且队列为空, 将可选 `customInstructions` 传给原生 RPC, 并阻止后续队列在结果返回前派发. Operation deadline 为 180 秒. Compact/handoff 明确拒绝保留可复用 runtime; 错误, 超时, 取消及未确认结果释放 runtime 供 lazy resume. 两者都不创建模型 root, 不借用其 progress/Stop 键盘. Session/model/argument 选择及原生 export/path resolution 是独立生命周期接口; [`render.go`](../internal/omp/render.go) 通过 `omp render` 解析原生历史路径, 不负责 Telegram 最终答案格式化.
+`/handoff` 要求 session 控制空闲且队列为空, 向原生 RPC 传递 `local: true` 或可选 `customInstructions`, 并阻止后续队列在结果返回前派发. 本地交接成功返回 `null` 表示没有任务记录, 不关闭会话. 迁移仍使用模型交接. Operation deadline 为 180 秒. Compact/handoff 明确拒绝保留可复用 runtime; 错误, 超时, 取消及未确认结果释放 runtime 供 lazy resume. 两者都不创建模型 root, 不借用其 progress/Stop 键盘. Session/model/argument 选择及原生 export/path resolution 是独立生命周期接口; [`render.go`](../internal/omp/render.go) 通过 `omp render` 解析原生历史路径, 不负责 Telegram 最终答案格式化.
 
 Bridge 自有会话, 绑定, 模型角色和参数预设列表复用 `selectionPages`, 在正文中以 literal 展示完整条目, 按内容分页, 续段保留全局编号. 会话动作保留 `resumePickerOption.session`; 绑定删除保留原绑定索引和身份; 模型及参数选择通过当前页 `[start,end)` 范围将页内按钮映射到原条目. 模型和参数菜单翻页不应用设置; 生成页正文已有展示预算, 不再经过通用确认的源文字截断. 绑定名称及队列更新重建分页并收敛请求页码, 不改变快照顺序或任务 ID. 队列正文仍使用有界的 80 UTF-16 单位预览, 不维护第二份 prompt 历史; 取消仍以原 inbox ID 为目标. 既有 owner, token, message, generation, mutation epoch 和预设校验继续生效. 简短的 thinking level, 确认及完成快捷按钮不变.
 `appendSelectionButton` 只将编号选项按每行最多五个分组, 保留 callback 索引和多选/当前预设标记. 控制按钮另起行, 不混入未满的编号行. 会话, 绑定和队列的逐条动作行不重新分组.
@@ -415,7 +437,9 @@ Telegram 文字发送选项最多允许一个 markup 对象: `Keyboard` 新增�
 
 [`worker.renderProgress`](../internal/bridge/bridge.go) 使用可编辑的工具/状态内存 preview, 包含当前 assistant 正文的有界尾部. 每 1.5 秒 worker tick 在三秒初始延迟后判断是否创建. `off` 关闭 progress Send/Edit 和 typing, 不关闭已完成的 assistant 消息. `typing-only` 关闭 progress Send/Edit, 但保留 typing action. `summary` 显示状态, 活动工具及正文预览; `verbose` 增加有界原始参数, 最新 partial/final result 和最多 `telegram.progress_recent_tools` 条近期工具结果 (默认 5, 范围 1..100), 另计省略的更早调用数. 渲染超出 preview 预算时丢弃最旧行, 保留最新可见后缀. Retry/compaction 有明确状态. 只有匹配 `tool_execution_end` 才完成工具; host callback 可修正名称/参数但不能虚构完成. 不向此气泡追加原始 reasoning 或整帧.
 
-开启 `telegram.show_thinking` 后, `summary` 和 `verbose` 从每次 assistant 快照中重建以 `message.content[contentIndex]` 结尾的连续 `thinking` 块. 逐块检查 `summary: true`, 只按原顺序显示明确标记的非空摘要. 块内和块间都去掉空行, 非空行之间只保留一个换行符. 按 `telegram.thinking_max_length` 保留末尾内容 (默认 1000 个 UTF-16 单位, 含分隔符; 加载配置时要求正整数, 超过 2200 时按 2200 处理). 从最新一行往前保留完整行, 遇到放不下的行即停止. 仅最新一行本身超限时按 Unicode 码点边界截取末尾. 不使用 delta 或签名兜底. 预览仅驻留内存, 与 assistant 正文流、日志和持久化 outbox 隔离, 在正文、工具、重试及消息边界清空.
+开启 `telegram.show_thinking` 后, `summary` 和 `verbose` 从每次 assistant 快照中重建以 `message.content[contentIndex]` 结尾的连续 `thinking` 块. 逐块检查 `summary: true` 或 `titles: true`, 只按原顺序显示明确标记的非空摘要或标题. 块内和块间都去掉空行, 非空行之间只保留一个换行符. 按 `telegram.thinking_max_length` 保留末尾内容 (默认 1000 个 UTF-16 单位, 含分隔符; 加载配置时要求正整数, 超过 2200 时按 2200 处理). 从最新一行往前保留完整行, 遇到放不下的行即停止. 仅最新一行本身超限时按 Unicode 码点边界截取末尾. 不使用 delta 或签名兜底. 预览仅驻留内存, 与 assistant 正文流、日志和持久化 outbox 隔离, 在正文、工具、重试及消息边界清空.
+
+工具 schema 校验失败时, OMP 可能先发送 `message_end` 再决定是否重试. 当 `stopReason: error` 且 `stopDetails.type` 或 `stopDetails.category` 为 `schema_enforcement_failed` 时, 计入消息位置但丢弃该次草稿和未执行的调用. 非终态暂停保留任务和队列, 最终失败仍提示错误. 只由 OMP 发起重试.
 
 Assistant 预览保留当前文字尾部最多 2200 UTF-16 单位, 不修改正式正文. 最多显示六个活动工具, 名称最多 64 单位, payload 字段最多 100 单位, detail 总预算 1600 单位, preview 总预算 3500 单位. 有界 JSON payload decoder 扫描事件但只复制有限前缀. Verbose payload 不脱敏, 可向所有能读此会话的人暴露凭据或私有文件; 截断不是隐私过滤.
 
@@ -445,7 +469,7 @@ Progress 关闭或被抑制时, 采样仍可服务中间状态栏. 已完成中�
 
 最终分片按完整表头和行转换后的长度计算预算, 包括 compact table 的标签. 普通表格重复表头; 表头或单行过长时, 整表降级为未转义的带标签文本, 再按字面围栏分片, 仅在最终转换时转义. Code 和字面表格片段保留正文字符及换行顺序, 不拆可容纳的完整行, 硬切后选择不冲突的围栏. 超长普通段落复用已配对的 inline token, 按可见正文切分并重建可独立转换的 Markdown. 常数种 delimiter 编码均与原始 span 语义, 实际渲染 UTF-16 长度及块解释核对. 当前上下文没有合法编码时, 由生成 delimiter 的事件定位必要的实体边界分片; 未决的单字形实体使用结构上有效的终端编码, 不依赖源文触发 panic, 不丢弃正文. 实体上下文可表达时保留完整短行; 超长行硬切, 不可表达的实体边界可能需要额外消息. 段落可见正文和非空白字形的格式保持不变. 边缘空白可置于 emphasis 外, 纯空白正文按字面代码保护. 块外围既有的空行规范化及总字节/消息数截断预算保持不变.
 
-[`compact_status.go`](../internal/bridge/compact_status.go) 中的 `compactFields` 和 `renderCompactFields` 投影安全数值, 再按配置顺序选择. Model, configured thinking, fast 活动, context, speed, quota 和 Git 是独立字段; 未知值为空, 不显示占位或多余分隔符. Metrics 为 nil 时使用原生样本; 已确认回复的 metrics 提供整轮速度和包含输出的 context, 并校验 model 专属设置的归属. Thinking 来源是由本地 `/effort` 元数据查询和 `thinking_level_changed` 填充的 runtime configured-selector 缓存, 而非有效 `get_state.thinkingLevel`. 未知/model-default/不可调 selector 省略; 详细 `/status` 仍可显示 `n/a`. Runtime 停止清空缓存. 可选 selector 读取失败不推翻已验证设置变更; 已 stopping client 仍不能复用. 不从 text delta 估算 tokens/s.
+[`compact_status.go`](../internal/bridge/compact_status.go) 中的 `compactFields` 和 `renderCompactFields` 投影安全数值, 再按配置顺序选择. Model, configured thinking, fast 活动, context, speed, quota 和 Git 是独立字段; 未知值为空, 不显示占位或多余分隔符. Metrics 为 nil 时使用原生样本; 已确认回复的 metrics 提供整轮速度和包含输出的 context, 并校验 model 专属设置的归属. Thinking 优先使用同一状态快照的 `configuredThinkingLevel`. 仅字段缺失时回退到由 `thinking_level_changed` 或旧版 `/effort` 查询填充的运行时缓存. `thinkingLevel` 是独立的实际生效值. 未知/model-default/不可调 selector 省略; 详细 `/status` 仍可显示 `n/a`. Runtime 停止清空缓存. 可选 selector 读取失败不推翻已验证设置变更; 已 stopping client 仍不能复用. 不从 text delta 估算 tokens/s.
 
 ### 已确认最终渲染与指标
 
@@ -453,7 +477,7 @@ Progress 关闭或被抑制时, 采样仍可服务中间状态栏. 已完成中�
 
 Progress 和中间/最终回复 header 共用 model/thinking/fast 格式, 精简 context (`46% (500k)`), 速度单位 (`3.8 t/s`) 和字段分隔符. 实时数值仍使用原生采样; 最终数值仍使用包含输出的 context 和整轮平均速度. 三类 header 从同一份 last-good 缓存读取可选 provider 额度, 渲染不触发查询. 详细 `/status` 渲染不变. 换行由 Telegram 客户端决定, 一个逻辑 header 行不保证只占一个视觉行.
 
-首字段的行内字面值若使用较长反引号围栏, 外层加 emphasis 以避免被识别为段落级代码块. 不增加可见字符, 保留正文 Markdown 实体, 额外编码计入 512 UTF-16 单位状态栏预算. Research root 在既有结算围栏后重新填入 actor 已确认的 thinking selector; 原生 `get_state` 不会填充该 actor 投影.
+首字段的行内字面值若使用较长反引号围栏, 外层加 emphasis 以避免被识别为段落级代码块. 不增加可见字符, 保留正文 Markdown 实体, 额外编码计入 512 UTF-16 单位状态栏预算. Research 结算在核对归属后使用相同的快照和回退规则. 进度按钮回调在 inbox 中保留路由和消息身份, 不保留回传的进度正文.
 
 通过 splitter 的截断标记及片段数量区分实际 assistant 正文与纯生成提示, 不按正文是否等于本地化截断提示分类. 即使真实正文与提示完全同名, 仍保留其可编辑最终目标, 包括 terminal-only 完成和后续额度编辑; 生成提示不替换此前的真实正文目标.
 
@@ -673,8 +697,8 @@ Clear 要求实例空闲, 队列为空, 没有未解决引导, 并取得绑定�
 
 1. 预留运行时名额, 替换已有连接时可复用名额; `/new` 还要准备目录.
 2. `PrepareStart` 将目标, 类型和下一代际写入 `startup_intents`. 事务核对预期旧绑定或确实未绑定的目标, 并使旧运行中绑定不再可惰性恢复. 只有准备成功后才拆除被替换的旧运行时.
-3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; 忽略三行身份信息之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配. 如果 OMP 打开续接会话, 只跟随明确的 `continuationOf` 链, 不接受普通 fork. 惰性恢复时保存的文件和完整 ID 必须匹配同一个祖先.
-4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools.
+3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; `CWD:` 必须紧跟 `Session:` 和可选的 `Title:` 行. 忽略之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配. 如果 OMP 打开续接会话, 只跟随明确的 `continuationOf` 链, 不接受普通 fork. 惰性恢复时保存的文件和完整 ID 必须匹配同一个祖先.
+4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools. 无法解析的 Thinking 或 Plan 设置不影响会话身份校验. 无法解析的 Plan 标志不代表已关闭: `/status` 省略该项, 已有保护仍生效, 自动空闲释放仍须确认 `false`.
 5. `CommitStart` 发布 `running=true` 的已验证绑定并删除意图. 至此新逻辑会话才就绪. 惰性恢复则保留已有绑定与代际.
 
 [`startInternalWithArgs`](../internal/bridge/bridge.go)负责此流程; [`Client.SessionInfo`](../internal/omp/session.go)不启动模型轮次即可取得身份. 新原生会话可能已获得 ID 和绝对文件路径, 但尚未写入历史文件; 身份查询不会创建历史文件.
@@ -884,7 +908,7 @@ Bridge 先取得 SQLite 写预留, 再接受文件系统证明. 事务中逐路�
 | --- | --- |
 | `/model` | 原生只读配置查询取得 `cycleOrder` 和 `modelRoles`; 选择时执行原生 `/model @role`. |
 | `/model provider/model` | 调用 `set_model`, 使用原生返回身份. |
-| `/thinking` | 调用 `set_thinking_level`, 然后验证 `get_state.thinkingLevel`, 报告 OMP 的实际调整. |
+| `/thinking` | 优先使用 `get_state.thinkingLevels`. 选择时复查模型和选项. `set_thinking_level` 后区分 `configuredThinkingLevel` 与实际 `thinkingLevel`. 仅缺少选项列表时使用旧菜单. |
 | `/fast [on\|ultra\|off]` | 通过 RPC `prompt` 提交原生 `/fast` 命令; 要求明确 `agentInvoked=false`. 裸 `/fast` 直接切换, 不弹选择器. |
 
 [`native_control.go`](../internal/bridge/native_control.go)独立于运行中的 root 管理 fast 提交. 有活动任务或排队工作时仍可接受控制, 不新增 prompt/steer 任务, 不改变 root 身份, turn, owner 或最终回复. 其他活动控制及 Bridge 管理的 compact/handoff 仍与它互斥. 共享异步 RPC 通道串行等待 acknowledgment, 不等待任务完成; 下一个排队 root 等待控制结算后才启动. 目录发现等待和 prompt RPC 各有 15 秒 deadline. 提交要求当前目录公布 builtin; 提交和 acknowledgment 受 catalog epoch/session, client 和 binding generation 栅栏保护. Reader 发布的新目录可满足发现条件, 无需等待旧查询响应; 命令不可用或并非 builtin 时取消, 不作为模型文本转发.
@@ -897,7 +921,7 @@ Provider 能力, role 默认值, effective thinking 调整和 fast service tier 
 
 ### Configured thinking 与元数据失败分类
 
-显示用 thinking 不是 `get_state` 的 effective level. 身份验证后通过三秒本地 `/effort` 查询获取 configured selector, 保留 `auto`; model default 或不可调整结果视为未知. 运行时范围缓存用于详细 status 及精简 progress/最终回复头. 运行时停止即清空, 恢复重新读取, 不持久化. `thinking_level_changed` 优先使用 `configured`, 缺省时使用 `thinkingLevel`; 成功确认的 model/role/thinking 修改在释放排队工作前重新同步. configured 数据缺失显示 `n/a` 或省略精简指示, 不用 effective 值替代. `/thinking` 修改回执仍报告经验证的 effective level.
+启动和切换模型时从 `get_state` 读取 `configuredThinkingLevel`, 保留 `auto` 而非其实际级别. 显式 `thinkingLevels: []` 时不显示选择器, 也不回退到缓存. 仅当可调模型或旧版 OMP 缺失配置字段时, 才在独占操作中使用三秒本地 `/effort` 查询. 状态和回复采样不发起此查询. 运行时缓存停止即清空, 恢复重新读取, 不持久化. `thinking_level_changed` 优先使用 `configured`, 缺省时使用 `thinkingLevel`. 配置值未知时显示 `n/a` 或省略精简指示. `/thinking` 修改回执仍报告经验证的实际级别.
 
 [`SessionInfo`](../internal/omp/session.go), [`SetModelRole`](../internal/omp/model.go), [`ConfiguredThinking`](../internal/omp/thinking.go)共享排他的元数据通道, 因为原生 `command_output` 没有请求关联 ID. 必需输出先于 acknowledgment; 不等待后来的无关输出替代缺失结果. 截获的元数据不是普通 Telegram 回复. 失败边界有意区分:
 

@@ -74,7 +74,7 @@ func compactFields(language i18n.Language, s statusState, metrics *replyMetrics,
 	if model := menuText(modelID, 256); model != "" {
 		values.model = progressToolLiteral(model)
 		if matchesState && s.Model.ID != "" {
-			values.thinking = compactThinkingStatus(s.ConfiguredThinking)
+			values.thinking = compactThinkingStatus(s.ThinkingSelector().Or(s.ConfiguredThinking))
 			values.fast = compactFastStatus(language, s)
 		}
 	}

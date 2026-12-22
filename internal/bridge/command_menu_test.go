@@ -871,7 +871,7 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 					t.Fatalf("incorrect export arguments: %q", entry.Description)
 				}
 			case "goal":
-				if usage != "[objective|status|resume|off|drop]" {
+				if usage != "[objective|set|show|status|pause|resume|budget|off|drop]" {
 					t.Fatalf("missing goal operations: %q", entry.Description)
 				}
 			case "thinking":
@@ -890,16 +890,16 @@ func TestSingleCommandHelpStaysLocal(t *testing.T) {
 		command("/help goal")
 		goal := latestLanguageOutput(t, w)
 		rendered := telegram.ConvertMarkdown(goal)
-		conditions := []string{"Starting, resuming or removing", "idle session", "empty queue", "autoresearch off"}
+		conditions := []string{"/goal set", "Remove a paused goal", "idle session", "empty queue", "autoresearch off"}
 		if language == i18n.Chinese {
-			conditions = []string{"启动, 恢复或移除", "会话须空闲", "队列须为空", "自动研究已关闭"}
+			conditions = []string{"/goal set", "替换已暂停的目标前须先移除", "会话须空闲", "队列须为空", "自动研究已关闭"}
 		}
 		for _, condition := range conditions {
 			if !strings.Contains(rendered, condition) {
 				t.Fatalf("goal help omitted mutation conditions: %q", rendered)
 			}
 		}
-		for _, part := range []string{"/goal status", "/goal resume", "/goal off", "/goal drop", "/stop"} {
+		for _, part := range []string{"/goal status", "/goal show", "/goal pause", "/goal resume", "/goal budget off", "/goal off", "/goal drop", "/stop"} {
 			if !strings.Contains(rendered, "<code>"+part+"</code>") {
 				t.Fatalf("missing %s in goal help: %q", part, goal)
 			}

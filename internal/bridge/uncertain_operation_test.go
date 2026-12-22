@@ -587,7 +587,7 @@ func TestModelRoleFailureRetiresRuntimeWithoutClosingBinding(t *testing.T) {
 	client := w.client
 	w.beginControlOperation(controlModel)
 	w.startOperation("model_set_role", client, func(ctx context.Context) (json.RawMessage, error) {
-		model, err := client.SetModelRole(ctx, "slow")
+		model, _, err := client.SetModelRole(ctx, "slow")
 		if err != nil {
 			return nil, err
 		}
@@ -666,7 +666,7 @@ func TestModelRoleFailureDoesNotRaceClientDone(t *testing.T) {
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseResult) }) }
 	w.startOperation("model_set_role", client, func(ctx context.Context) (json.RawMessage, error) {
-		model, err := client.SetModelRole(ctx, "slow")
+		model, _, err := client.SetModelRole(ctx, "slow")
 		if err != nil {
 			<-client.Done()
 			<-releaseResult

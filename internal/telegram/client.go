@@ -46,6 +46,18 @@ type TextQuote struct {
 	IsManual bool   `json:"is_manual"`
 }
 
+// External replies carry an origin instead of the original message body.
+type MessageOrigin struct {
+	Type       string `json:"type"`
+	SenderUser *User  `json:"sender_user,omitempty"`
+}
+
+type ExternalReplyInfo struct {
+	Origin    MessageOrigin `json:"origin"`
+	Chat      *Chat         `json:"chat,omitempty"`
+	MessageID int64         `json:"message_id,omitempty"`
+}
+
 type Message struct {
 	MessageID         int64              `json:"message_id"`
 	MessageThreadID   int64              `json:"message_thread_id"`
@@ -58,6 +70,8 @@ type Message struct {
 	Video             *Video             `json:"video,omitempty"`
 	MediaGroupID      string             `json:"media_group_id"`
 	ReplyToMessage    *Message           `json:"reply_to_message"`
+	ReplyMarkup       *Keyboard          `json:"reply_markup,omitempty"`
+	ExternalReply     *ExternalReplyInfo `json:"external_reply,omitempty"`
 	Quote             *TextQuote         `json:"quote"`
 	ForumTopicCreated *ForumTopicCreated `json:"forum_topic_created,omitempty"`
 	ForumTopicEdited  *ForumTopicEdited  `json:"forum_topic_edited,omitempty"`

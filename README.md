@@ -19,6 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
+  - Last tested OMP version: [v19.8.9](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.9).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -97,8 +98,9 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `telegram.token` | Telegram bot token. Prefer an environment reference. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | Required numeric ID allowlists. Values may be literal integers or comma-separated environment values. |
 | `telegram.progress_mode` | Live task progress: `off`, `typing-only`, `summary`, or `verbose`. The default reads `OMP_TELEGRAM_PROGRESS_MODE`; empty or invalid values fall back to `summary`. See [Progress UI](#progress-ui). |
-| `telegram.show_thinking` | Show the thinking phase and available provider summaries in `summary` and `verbose` progress. Default: `false`. |
-| `telegram.thinking_max_length` | Maximum length of the visible thinking summary in UTF-16 units. Default: `1000`. Must be positive. Values above `2200` use `2200`. |
+| `telegram.show_todo` | Show the first active TODO's text alongside the counts in `summary`. Default: `true`. `verbose` always shows it. |
+| `telegram.show_thinking` | Show the thinking phase and available provider summaries or titles in `summary` and `verbose` progress. Default: `false`. |
+| `telegram.thinking_max_length` | Maximum preview length for thinking summaries or titles in UTF-16 units. Default: `1000`. Must be positive. Values above `2200` use `2200`. |
 | `telegram.progress_recent_tools` | Maximum completed tools retained in verbose Recent history. Default: `5`; range: `1..100`. Display may show fewer to fit Telegram's message limit. |
 | `telegram.final_actions` | Optional ordered completion shortcuts `{ label, command }`. Omitted or `[]` disables them. At most six buttons; labels are nonempty, single-line and at most 64 UTF-16 units. Commands are one slash invocation with optional literal fixed arguments and no controls or line breaks. See [Completion shortcuts](#completion-shortcuts). |
 | `telegram.status_bar.progress`, `.intermediate`, `.final` | Ordered field arrays for Progress, intermediate assistant messages, and final results. Nested arrays group fields with spaces; outer items use ` \| `. `[]` disables that header. Omitted `intermediate` defaults to `[]`; `progress` and `final` default to `["status", ["thinking", "model", "fast"], "context", "speed"]`. See [Status bars](#status-bars). |
@@ -223,13 +225,15 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/title <title>` | Ask Telegram to rename the current topic. Does not rename the OMP session. |
 | `/model` | Choose a configured OMP model role with buttons. |
 | `/model provider/model` | Switch to a specific model while idle. |
-| `/thinking` | Choose the thinking level while idle. |
+| `/thinking` | Choose from the current model's supported thinking levels while idle. The configured selector can differ from the effective level. |
 | `/fast [on\|ultra\|off]` | Forward OMP's native fast control, including while a task is running. Bare `/fast` toggles the setting without a picker. Use `/status` to check whether fast is enabled; use `/session info` while idle to distinguish Fast from Ultrafast. |
 | `/compact` | Compact the current context immediately while idle, without confirmation. The status message updates with the result and context usage. |
-| `/handoff [instructions]` | Run OMP's native handoff while idle with an empty queue, with a 180-second deadline. |
+| `/handoff [--local\|instructions]` | Save a brief with `/handoff --local` without calling a model, or request a model summary with optional instructions. Do not combine them. Requires idle and an empty queue. Timeout: 180 seconds. |
 | `/migrate` | Move handoff context to a fresh session in the same workspace. Enable `omp.migration_extension` first. |
 | `/review [arguments]` | Run OMP's native `/review` command as a queued task. |
 | `/goal <objective>` | Start an OMP goal. Use `/goal status`, `/goal resume`, or `/goal off` to inspect, resume, or remove it. |
+| `/guided_goal [brief]` | Define a goal with OMP. Answer each question in a normal message. When OMP creates the goal, work continues on that answer. `/guided-goal` also works. |
+| `/loop <count\|duration> <prompt>` | Repeat a prompt with a limit. `/loop off` stops repetition after the current turn. |
 | `/autoresearch [goal\|off\|clear]` | Control native autoresearch when advertised by OMP. See the safety and stopping behavior below. |
 | `/lang [en\|zh]` | Show the global Bridge interface language, or switch it to English or Chinese for all chats and topics. |
 | `/help [command]` | Show Bridge commands and the running version (`-v`). Try `/help goal`, `/help /goal` or `/help reload` for one command. |
@@ -291,19 +295,40 @@ Use `/reload` (or `/refresh`, its alias) to force pending context changes to app
 
 In a group topic, all allowed users share that topic's OMP session and workspace, including its context and command effects. Telegram group membership is not restricted by the bot's user allowlist: other members who can view the topic can also see bot replies and exported files. Use a trusted group topic for sensitive work.
 
+With `modelRoleStorage: session` in OMP settings, OMP saves role edits and preset switches in the current session. Resuming restores them. New sessions start from the launch settings. This is separate from selecting a model with `/model`.
+
+`/status` includes Plan, Fast support, extended context, advisor settings, whether computer use is loaded, and TODO counts when OMP reports them. It never includes TODO text.
+
+### Plan mode
+
+When available, `/plan on` keeps the session in planning mode, `/plan <task>` starts planning and `/plan off` exits. Later tasks wait for OMP to confirm an explicit mode change. If the switch cannot be submitted or confirmed, those queued tasks are canceled, not replayed. An idle timeout does not release an active Plan session. Do not combine planning with Goal, Loop or autoresearch.
+
+Restarting OMP resets Plan mode, including when reopening the same session, following a native continuation or recovering the original session after a migration. Send `/plan on` to keep planning or `/plan off` to allow normal execution, then resend your task. Send this choice directly, not via a shortcut or follow-up. `/help` and `/status` remain available.
+
+Only the task owner can request the full plan. **Everyone in the conversation can see it.** Review each page before approving or requesting changes. Only UTF-8 plans up to 256 KiB in the current session's `local` directory inside the workspace can be reviewed. Plans outside the workspace, unreadable or changed plans are not approved. The bridge does not relocate OMP storage or enable automatic approval.
+
+If OMP stores sessions outside the workspace, Telegram cannot approve the plan. For a new session, add e.g. `--session-dir /path/to/project/.omp-sessions` to the `omp.args` preset for that workspace, restart the bridge and select the preset before `/new`. Use a private directory inside the project, exclude it from version control and do not share it across projects. Existing sessions stay in their original location.
+
 ### Goal mode
 
 Use OMP with native goal RPC support and set `goal.enabled: true` and `goal.continuationModes: [rpc]` in your OMP settings. The Bridge does not change these settings. Send `/goal <objective>` directly in an idle conversation with an empty queue and autoresearch off. All native goal rounds reply to that Telegram task.
 
 Goals use the selected OMP preset as-is, including its tools and extensions. No goal-specific preset is required.
 
-- `/goal` or `/goal status` reads the current goal, including while it runs.
-- Starting, resuming or removing a goal requires an idle session, an empty queue and autoresearch off.
+- `/goal`, `/goal show` and `/goal status` show the objective, status, token usage, budget, remaining tokens and cumulative time when available, including while running.
+- `/goal set <objective>` explicitly sets or replaces an objective. `/goal pause` pauses an active goal while idle. `/goal budget <N>` sets a positive token budget; `/goal budget off` removes the limit. Replacement and budget changes can start more work. A paused goal cannot be replaced or re-budgeted directly.
+- All goal changes require an idle session, an empty queue and autoresearch off. To interrupt a running goal, use `/stop`, not `/goal pause`.
 - `/stop` interrupts the running goal without removing it, clears the Telegram queue, and withdraws steering that OMP has not acted on. Use `/goal resume` to continue a paused goal.
-- To replace an unfinished goal, send `/goal off` (or `/goal drop`) while idle, wait for removal, then send `/goal <new objective>`. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
+- To replace a paused goal, send `/goal off` (or `/goal drop`), wait for removal, then send `/goal <new objective>`. If OMP does not load a saved goal, for example under `--no-tools`, `/goal off` cannot remove it.
 - OMP may stop running without completing the objective. The Bridge reports that distinction and pauses a still-active goal before allowing queued work to run, so an unrelated prompt cannot restart it.
 - If the agent drops the goal, the Bridge keeps the reply and reports that the objective was not completed.
 - If OMP refuses to start a goal because `goal.enabled` is off, plan mode is active, or the session uses `--no-tools`, the Bridge explains why without closing the instance.
+
+### Bounded loops
+
+Send `/loop 3 check the build` for one initial turn and up to three repeats, or `/loop 10m check the build` to limit repetition by time (`s`, `m`, `h`). Use a plain prompt and a limit in the same message. Bare loops, shell conditions and nested commands are not accepted. Send loop and goal commands directly, not as follow-ups or captions.
+
+Start while idle with an empty queue, no unfinished goal and autoresearch off. Ordinary messages wait behind the loop. `/status` shows loop state and remaining repeats for a count limit. `/loop off` cancels a pending startup check or stops repetition after the current turn. `/stop` interrupts the task and clears the queue. Loops do not restart automatically.
 
 ### Autoresearch
 
@@ -424,7 +449,11 @@ An oversized assistant reply is truncated with a notice. Later replies and the f
 - `summary` shows active tools, task state, and the current assistant text preview.
 - `verbose` additionally shows recent observable tool activity. Tool details are unredacted and may contain credentials or private content visible to everyone who can read the conversation.
 
-Set `show_thinking = true` under `[telegram]` to show **Thinking...** during reported thinking phases. The preview preserves line breaks in provider-marked summaries, skips blank lines and starts each new block on the next line. The preview drops whole lines from the top to fit `thinking_max_length`. Only if the newest line alone exceeds the limit does it show just the end of that line. The summary clears when output or a tool call begins. Everyone in the conversation can see the summaries. Without a marked summary, only the phase appears. This does not change `/thinking` or add text to formal replies.
+When OMP reports TODOs, `summary` and `verbose` show the number completed or abandoned out of the total. By default, `summary` also shows the first active task's text. Set `show_todo = false` under `[telegram]` to show only the counts without changing the mode. `verbose` always shows the task text. Everyone in the conversation can see it.
+
+Set `show_thinking = true` under `[telegram]` to show **Thinking...** and any provider-marked summaries or titles. For short live titles instead of summaries on supported Claude models, also set `thinkingTitles: true` in OMP settings. Without an explicit marker, only the phase appears. Everyone in the conversation can see the preview. This does not change `/thinking` or add text to formal replies.
+
+The preview preserves line breaks, skips blank lines and starts each new block on the next line. It drops whole lines from the top to fit `thinking_max_length`. Only if the newest line alone exceeds the limit does it show just the end of that line. The preview clears when output or a tool call begins.
 
 Progress appears after about three seconds and includes **Stop | Follow-up** in one row. **Stop** cancels the current task; **Follow-up** opens a reply prompt without pausing or steering it. With the `status` field selected, its **⚙️** marker shares the first line with available status fields. `/stop` also clears waiting tasks. Progress updates and cleanup are best-effort and do not delay formal replies. `progress_mode = "off"` and `"typing-only"` create neither button.
 
@@ -646,7 +675,7 @@ Logs are written to stderr; use your process manager for storage and rotation. P
 
 - [ ] **Undo/rewind and redo.** Native tree navigation is available, but safe input identification, durable rewind and active steer cancellation remain unresolved. Track [#53](https://github.com/fcying/omp-telegram/issues/53). Rewinding conversation context would not undo file changes or other external side effects.
 - [ ] **Reuse the OMP process after Stop.** Requires reliable upstream cancellation. For now, Stop retires the process while preserving its session.
-- [ ] **Scheduled monitoring.** Integrate OMP's native scheduling when it supports the required persistent scheduling and recovery; the bridge will not implement a separate scheduler. Track upstream [#2763](https://github.com/can1357/oh-my-pi/issues/2763).
+- [ ] **Scheduled monitoring.** Bounded loops are not a persistent scheduler. Upstream closed [#2763](https://github.com/can1357/oh-my-pi/issues/2763) as not planned. The bridge will not implement a separate scheduler.
 - [ ] **Next-message suggestions.** After upstream RPC support is merged and released, integrate OMP's suggested next messages into Telegram conversations. Track [OMP PR #18659](https://github.com/can1357/oh-my-pi/pull/18659); the Telegram interaction and final RPC contract remain to be determined.
 
 ## Development

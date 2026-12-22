@@ -81,6 +81,11 @@ func (w *worker) stuckTaskEligible() bool {
 	if w.research.root || w.ask != nil {
 		return false
 	}
+	// Only the ordered loop probe checks both settlement and loop:null.
+	// A paused loop can look idle while waiting to capture the next prompt.
+	if w.loopRunning() && (w.steerFence.terminalSeen || w.controlOp == controlAbort) {
+		return false
+	}
 	if goal := w.steerFence.goal; goal != nil && (!goal.accepted || w.steerFence.terminalSeen || w.controlOp == controlAbort) {
 		return false
 	}

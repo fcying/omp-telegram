@@ -190,6 +190,44 @@ var Msg = struct {
 	CommandsUnknownUnsupportedSourceNotSupportedBridgeNoCommand               Message
 	CompactContextWhileIdle                                                   Message
 	GoalCommand                                                               Message
+	GoalUsage                                                                 Message
+	GoalNotActive                                                             Message
+	GoalPaused                                                                Message
+	GoalBudget                                                                Message
+	ThinkingAuto                                                              Message
+	ThinkingPersistent                                                        Message
+	NoThinkingLevels                                                          Message
+	ThinkingConfiguredEffective                                               Message
+	TodoProgress                                                              Message
+	HandoffLocalEmpty                                                         Message
+	PlanReset                                                                 Message
+	PlanChoiceConfirmed                                                       Message
+	PlanPreviewOutside                                                        Message
+	PlanConflict                                                              Message
+	PlanPreview                                                               Message
+	PlanPreviewPrompt                                                         Message
+	PlanPreviewSend                                                           Message
+	PlanPreviewFailed                                                         Message
+	PlanPreviewChanged                                                        Message
+	GoalTokensUsed                                                            Message
+	GoalTokensRemaining                                                       Message
+	GoalTimeUsed                                                              Message
+	StatusPlanMode                                                            Message
+	StatusFastSupported                                                       Message
+	StatusExtendedContext                                                     Message
+	StatusAdvisor                                                             Message
+	StatusAdvisorCount                                                        Message
+	StatusComputerActive                                                      Message
+	StatusTodoCounts                                                          Message
+	GuidedGoalCommand                                                         Message
+	LoopCommand                                                               Message
+	HelpLoop                                                                  Message
+	LoopStatus                                                                Message
+	LoopRemaining                                                             Message
+	LoopOff                                                                   Message
+	LoopUnavailable                                                           Message
+	ManagedDirect                                                             Message
+	NativeRunFailed                                                           Message
 	GoalIdleRequired                                                          Message
 	GoalUnavailable                                                           Message
 	GoalAlreadyPaused                                                         Message
@@ -783,9 +821,9 @@ var Msg = struct {
 	GoalIdleRequired:           message("Start, resume, or remove a goal only in an idle session with an empty queue and autoresearch off. Use /stop to interrupt a running goal.", "仅在会话空闲、队列为空且 autoresearch 关闭时启动、恢复或移除目标. 要中断运行中的目标, 请用 /stop."),
 	GoalUnavailable:            message("Could not read native goal state. Check that OMP supports the goal RPC and retry.", "无法读取原生目标状态. 请确认 OMP 支持 goal RPC 后重试."),
 	GoalAlreadyPaused:          message("This session already has a paused goal. Use /goal resume to continue it, or /goal off to remove it before creating a new goal.", "当前会话已有暂停的目标. 使用 /goal resume 继续执行, 或先用 /goal off 移除旧目标, 再创建新目标."),
-	GoalRejected:               message("This session already has an unfinished goal (status: %s). Check /goal status. To replace it, use /goal off while idle, then create a new goal.", "当前会话已有未完成的目标 (状态: %s). 使用 /goal status 查看详情. 如需更换目标, 请在空闲时用 /goal off 移除旧目标, 再创建新目标."),
+	GoalRejected:               message("This session already has an unfinished goal (status: %s). Check /goal status. While idle, use /goal set <objective> to replace an active goal or /goal off to remove it.", "当前会话已有未完成的目标 (状态: %s). 使用 /goal status 查看详情. 会话空闲时可用 /goal set <目标> 替换活动目标, 或用 /goal off 移除它."),
 	GoalDisabled:               message("OMP did not start the goal. Enable goal.enabled in OMP settings.", "OMP 未启动目标. 请在 OMP 设置中开启 goal.enabled."),
-	GoalPlanMode:               message("OMP did not start the goal. Exit plan mode and retry.", "OMP 未启动目标. 请退出计划模式后重试."),
+	GoalPlanMode:               message("Exit plan mode with `/plan off` and retry.", "请使用 `/plan off` 退出计划模式后重试."),
 	GoalNoTools:                message("OMP did not start the goal. Goal mode is unavailable in a --no-tools session.", "OMP 未启动目标. --no-tools 会话不支持目标模式."),
 	GoalScopeChanged:           message("The native session changed before the goal command was sent. No goal command was submitted.", "发送目标命令前原生会话已切换. 未提交目标命令."),
 	GoalOutcomeUncertain:       message("Goal outcome is uncertain. The OMP instance was closed; the command will not be replayed. Use /goal status to inspect the saved state.", "目标执行结果不确定. 已关闭 OMP 实例, 不会重放命令. 用 /goal status 检查已保存状态."),
@@ -1084,8 +1122,46 @@ var Msg = struct {
 	HelpTitle:                                message("Renames only the Telegram topic. In a supergroup, the bot needs permission to manage topics. Use `/name <name>` for the OMP session.", "只修改 Telegram 话题标题. 在超级群组中, 机器人需要有管理话题的权限. 要修改 OMP 会话名称, 请用 `/name <name>`."),
 	HelpThinking:                             message("Run `/thinking` while idle and choose a level with the buttons. A typed level is not accepted.", "空闲时发送 `/thinking`, 用按钮选择思考级别. 不支持直接输入级别参数."),
 	HelpCompact:                              message("While idle, `/compact` immediately asks OMP to compact this session's context. It does not start a new session.", "空闲时发送 `/compact` 会立即请求 OMP 压缩当前会话的上下文, 不会新建会话."),
-	HelpHandoff:                              message("Run native handoff while idle with an empty queue. Add instructions to guide the summary. Use `/migrate` to transfer context to a new session.", "空闲且队列为空时执行原生交接, 可附加摘要要求. 要将上下文迁入新会话, 请用 `/migrate`."),
-	HelpGoal:                                 message("`/goal <objective>` - Start a goal.\n`/goal` or `/goal status` - Show the goal.\n`/stop` - Pause execution and clear the queue, keeping the goal.\n`/goal resume` - Continue a paused goal.\n`/goal off` or `/goal drop` - Remove the goal.\n\nStarting, resuming or removing a goal requires an idle session, an empty queue and autoresearch off.", "`/goal <objective>` - 启动目标.\n`/goal` 或 `/goal status` - 查看目标.\n`/stop` - 暂停执行并清空队列, 保留目标.\n`/goal resume` - 继续已暂停的目标.\n`/goal off` 或 `/goal drop` - 移除目标.\n\n启动, 恢复或移除目标时, 会话须空闲, 队列须为空且自动研究已关闭."),
+	HelpHandoff:                              message("Use `/handoff --local` to save a brief without calling a model. For a model summary, use `/handoff` with optional instructions instead. Both require an idle session and an empty queue. `/migrate` transfers context to a new session.", "空闲且队列为空时使用 `/handoff --local` 保存本地交接摘要, 不调用模型. 需要模型总结时使用 `/handoff`, 可附加要求. 两者不能混用. `/migrate` 将上下文迁入新会话."),
+	HelpGoal:                                 message("`/goal <objective>` - Start a goal. `/goal set <objective>` starts a goal or replaces an active one.\n`/goal`, `/goal show` or `/goal status` - Show the goal.\n`/goal pause` - Pause an active goal while idle. `/stop` interrupts running work and clears the queue.\n`/goal resume` - Continue a paused goal.\n`/goal budget <N>` or `/goal budget off` - Change or remove the token limit.\n`/goal off` or `/goal drop` - Remove the goal. Remove a paused goal before replacing it.\n\nGoal changes require an idle session, an empty queue and autoresearch off.", "`/goal <objective>` - 启动目标. `/goal set <objective>` 可启动或替换活动目标.\n`/goal`, `/goal show` 或 `/goal status` - 查看目标.\n`/goal pause` - 空闲时暂停活动目标. `/stop` 会中断正在运行的任务并清空队列.\n`/goal resume` - 继续已暂停的目标.\n`/goal budget <N>` 或 `/goal budget off` - 设置或移除 token 预算.\n`/goal off` 或 `/goal drop` - 移除目标. 替换已暂停的目标前须先移除它.\n\n变更目标时, 会话须空闲, 队列须为空且自动研究已关闭."),
+	GoalUsage:                                message("Usage: /goal <objective> | set <objective> | show | pause | resume | off | budget <N|off>", "用法: /goal <目标> | set <目标> | show | pause | resume | off | budget <N|off>"),
+	GoalNotActive:                            message("An active goal is required. Check /goal status.", "需要活动中的目标. 请检查 /goal status."),
+	GoalPaused:                               message("OMP goal paused.", "已暂停 OMP 目标."),
+	GoalBudget:                               message("OMP goal token budget: %s", "OMP 目标 token 预算: %s"),
+	ThinkingAuto:                             message("auto", "自动"),
+	ThinkingPersistent:                       message("persistent", "持续"),
+	NoThinkingLevels:                         message("This model has no adjustable thinking level.", "此模型没有可调的思考级别."),
+	ThinkingConfiguredEffective:              message("Thinking: %s\nCurrent effective level: %s", "思考: %s\n当前有效级别: %s"),
+	TodoProgress:                             message("TODO: %d/%d closed", "待办: 已结束 %d/%d"),
+	HandoffLocalEmpty:                        message("No recorded task is available for a local handoff.", "当前会话没有可生成本地交接摘要的任务记录."),
+	PlanReset:                                message("Plan mode was reset. No pending work will be replayed. Choose `/plan on` for planning or `/plan off` for normal execution, then resend your task.", "计划模式已重置. 等待中的任务不会自动执行. 请发送 `/plan on` 重新制定计划, 或 `/plan off` 确认普通执行, 然后重新发送任务."),
+	PlanChoiceConfirmed:                      message("Confirmed `%s`. Please resend your task.", "已确认 `%s`. 请重新发送任务."),
+	PlanPreviewOutside:                       message("The session stores its plan outside this workspace. Approval canceled. For a new session, configure `--session-dir` inside the workspace.", "当前会话的计划存储在工作区外, 已取消审批. 如需预览, 请为新会话配置位于工作区内的 `--session-dir`."),
+	PlanConflict:                             message("Plan mode and autoresearch cannot run together. Disable the active mode and check `/status` first.", "计划模式和自动研究不能同时运行. 请先关闭已启用的模式并用 `/status` 确认."),
+	PlanPreview:                              message("Plan for review", "待审核计划"),
+	PlanPreviewPrompt:                        message("Review the full plan before deciding. Sending it here shares it with everyone in this conversation.", "决定前请查看完整计划. 发送后当前对话中的所有人都能看到计划内容."),
+	PlanPreviewSend:                          message("Show full plan here", "在此查看完整计划"),
+	PlanPreviewFailed:                        message("Cannot safely show the complete plan. Approval canceled.", "无法安全展示完整计划. 已取消审批."),
+	PlanPreviewChanged:                       message("The plan changed or is no longer available. Approval canceled.", "计划已变更或已不可用. 已取消审批."),
+	GoalTokensUsed:                           message("Tokens used: %d", "已用 token: %d"),
+	GoalTokensRemaining:                      message("Tokens remaining: %d", "剩余 token: %d"),
+	GoalTimeUsed:                             message("Cumulative time: %s", "累计用时: %s"),
+	StatusPlanMode:                           message("Plan mode: %s", "计划模式: %s"),
+	StatusFastSupported:                      message("Fast supported: %s", "支持快速模式: %s"),
+	StatusExtendedContext:                    message("Extended context: %s", "扩展上下文: %s"),
+	StatusAdvisor:                            message("Advisor: %s", "顾问: %s"),
+	StatusAdvisorCount:                       message("Configured advisors: %d", "已配置顾问: %d"),
+	StatusComputerActive:                     message("Computer use loaded: %s", "已加载电脑操作功能: %s"),
+	StatusTodoCounts:                         message("Todo: %d phases, %d/%d closed", "待办: %d 个阶段, 已结束 %d/%d"),
+	GuidedGoalCommand:                        message("Start a guided goal interview", "引导创建目标"),
+	LoopCommand:                              message("Run a bounded OMP loop", "运行有上限的 OMP 循环"),
+	HelpLoop:                                 message("`/loop 3 check the build` or `/loop 10m check the build` - Repeat a plain prompt while idle. Use `/loop off` to end repetition after this turn. Shell conditions and waiting for a later prompt are not supported.", "`/loop 3 检查构建` 或 `/loop 10m 检查构建` - 空闲时循环执行普通提示. `/loop off` 在当前轮结束后停止循环. 不支持 Shell 条件或等待下一条消息作为提示."),
+	LoopStatus:                               message("Loop: %s", "循环: %s"),
+	LoopRemaining:                            message("%d remaining", "剩余 %d 次"),
+	LoopOff:                                  message("Loop mode is off.", "循环已关闭."),
+	LoopUnavailable:                          message("Use an idle session with no active goal or autoresearch and a supported OMP command.", "请使用支持此命令的空闲 OMP 会话, 且没有活动目标或自动研究."),
+	ManagedDirect:                            message("Send goal and loop commands directly, not as a follow-up or attachment.", "请直接发送目标或循环命令, 不要通过排队追加或附件提交."),
+	NativeRunFailed:                          message("OMP did not confirm a safe end to this run. The runtime was retired without replay.", "OMP 未确认任务已安全结束. 已释放运行时, 不会自动重放."),
 	HelpResume:                               message("Use `/resume` to browse sessions or provide the OMP session ID directly.", "使用 `/resume` 浏览会话, 或直接指定 OMP 会话 ID."),
 	HelpArgs:                                 message("Use `/args` to list presets or `/args 1` to select the first preset while idle.", "使用 `/args` 查看预设, 或在空闲时用 `/args 1` 选择第一个预设."),
 	HelpExport:                               message("Use `/export` for JSONL or `/export html` for an HTML viewer. Omit the OMP session ID to open the picker. Exports may contain secrets.", "使用 `/export` 导出 JSONL, `/export html` 导出 HTML. 省略 OMP 会话 ID 时打开选择菜单. 导出内容可能包含敏感信息."),

@@ -32,6 +32,7 @@ type deferredSteer struct {
 type steerFence struct {
 	active, settled, terminalSeen bool
 	goal                          *goalRoot
+	run                           *nativeRun
 	revision, admission           uint64
 	terminal                      terminalResult
 	notice                        string
@@ -49,6 +50,7 @@ type steerProbeResult struct {
 	goalSession, goalStatus string
 	goalSupported           bool
 	goalCompleted           bool
+	loopDisabled            bool
 	err                     error
 }
 
@@ -57,8 +59,14 @@ func (w *worker) pendingInputFull() bool {
 }
 
 func (w *worker) canSteer() bool {
+	// Guidance must not overtake an earlier, queued Plan mode change.
+	for i := range w.queue {
+		if w.queuePlanChoice(w.queue[i]) != "" {
+			return false
+		}
+	}
 	goal := w.steerFence.goal
-	return w.controlOp != controlAbort && w.taskActive() && w.activeInputKind != queuedNativeCommand &&
+	return !w.loopRunning() && w.controlOp != controlAbort && w.taskActive() && w.activeInputKind != queuedNativeCommand &&
 		w.runtime == runtimeConnected && w.client != nil &&
 		(goal == nil || goal.started && !w.steerFence.goalSteeringClosed())
 }
@@ -105,6 +113,11 @@ func (w *worker) steer(in incoming, text string) {
 }
 
 func (w *worker) submitSteer(in incoming, prompt string) {
+	if managedCommand(prompt, w.b.bot.Username) {
+		w.mark(in.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.ManagedDirect))
+		return
+	}
 	client := w.client
 	id := client.ReserveRequestID()
 	if err := w.b.db.Submit(in.id, in.msg.MessageID); err != nil {
@@ -327,7 +340,7 @@ func (w *worker) newSteeredRun() {
 }
 
 func (w *worker) deferSteeredTerminal(e rpcEvent) {
-	if w.steerFence.goal != nil {
+	if w.managedRun() {
 		w.steerFence.revision++
 		w.steerFence.settled = false
 		w.steerFence.receiptDeadline = time.Time{}
@@ -342,16 +355,22 @@ func (w *worker) deferSteeredTerminal(e rpcEvent) {
 	w.maybeFinishSteeredRoot()
 }
 
+// A managed run can look idle while native is waiting for a UI response.
+// Check at probe admission, result delivery and final settlement alike.
+func (w *worker) managedSettlementBlocked() bool {
+	return w.managedRun() && (w.controlOp == controlAbort || w.pendingNativeUI())
+}
+
 func (w *worker) maybeFinishSteeredRoot() {
 	if w.research.root {
 		return
 	}
 	fence := &w.steerFence
 	w.requeueClosedGoalSteers()
-	if goal := fence.goal; goal != nil && (!goal.accepted || w.controlOp == controlAbort || w.replyStatus.pending != nil || w.pendingNativeUI()) {
+	if !fence.active || !fence.terminalSeen || w.replyStatus.pending != nil || w.managedSettlementBlocked() {
 		return
 	}
-	if !fence.active || !fence.terminalSeen {
+	if fence.goal != nil && !fence.goal.accepted {
 		return
 	}
 	if !fence.settled || len(w.steers) != 0 {
@@ -424,10 +443,10 @@ func (w *worker) steeredProbeReady(now time.Time) bool {
 		return false
 	}
 	fence := &w.steerFence
-	if goal := fence.goal; goal != nil && (!goal.accepted || goal.pausing || w.controlOp == controlAbort || w.pendingNativeUI()) {
+	if !fence.active || w.client == nil || fence.settled || fence.probeCancel != nil || !fence.terminalSeen || w.replyStatus.pending != nil {
 		return false
 	}
-	if !fence.active || w.client == nil || fence.settled || fence.probeCancel != nil || !fence.terminalSeen || w.replyStatus.pending != nil {
+	if goal := fence.goal; goal != nil && (!goal.accepted || goal.pausing) || w.managedSettlementBlocked() {
 		return false
 	}
 	if len(w.steers) != 0 && (fence.goal == nil || w.rpcOperationActive || len(w.rpcOperations) != 0 || now.Before(fence.receiptDeadline)) {
@@ -448,6 +467,7 @@ func (w *worker) probeSteeredQuiescenceAt(now time.Time) {
 	fence.probeCancel = cancel
 	result := steerProbeResult{client: w.client, generation: w.binding.Generation, rootID: w.active, turn: w.turn, revision: fence.revision}
 	goalProbe := fence.goal != nil
+	loopProbe := w.loopRunning()
 	if goalProbe {
 		result.goalCompleted = fence.goal.completedAt != 0
 	}
@@ -459,7 +479,11 @@ func (w *worker) probeSteeredQuiescenceAt(now time.Time) {
 		raw, err := result.client.Call(ctx, "get_state", nil)
 		result.err = err
 		if err == nil {
-			if goalProbe {
+			if loopProbe {
+				idle, settled, pending := rpcIdleState(raw)
+				result.settled = idle && settled && !pending
+				result.loopDisabled, _ = nativeRunAllowed(raw, "loop")
+			} else if goalProbe {
 				idle, settled, pending := rpcIdleState(raw)
 				result.settled = idle && settled && !pending
 				session, goal, supported := readGoalState(raw)
@@ -503,9 +527,12 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 		return
 	}
 	w.cancelSteerProbe()
+	if w.managedSettlementBlocked() {
+		return
+	}
 	now := time.Now()
 	if goal := fence.goal; goal != nil {
-		if w.controlOp == controlAbort || w.pendingNativeUI() || (goal.completedAt != 0) != result.goalCompleted {
+		if (goal.completedAt != 0) != result.goalCompleted {
 			return
 		}
 		if !w.goalSessionCurrent(goal.session, goal.epoch) || result.err == nil && (!result.goalSupported || result.goalSession != goal.session) {
@@ -542,6 +569,17 @@ func (w *worker) steeredQuiescenceFinished(result steerProbeResult) {
 	if result.err != nil {
 		w.retireTaskRuntime(w.tr(i18n.Msg.SteeringStateCouldNotConfirmedTaskOutcomeUncertainWill))
 		return
+	}
+	if w.loopRunning() {
+		if !result.settled {
+			fence.nextProbe = now.Add(time.Second)
+			return
+		}
+		// Even a settled but paused loop would capture the next queued input.
+		if !result.loopDisabled || !w.goalSessionCurrent(fence.run.session, fence.run.epoch) {
+			w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
+			return
+		}
 	}
 	if result.settled {
 		fence.settled = true
@@ -610,9 +648,9 @@ func (w *worker) retireSteeredRuntime(notice string, keepGoalAnswer bool) {
 }
 
 func (w *worker) steeredTick(now time.Time) {
-	// A yielded goal may get no further events. Retry on the worker tick,
-	// subject to the receipt grace, not the ordinary watchdog quiet period.
-	if w.steerFence.goal == nil && (w.lastActivity.IsZero() || now.Sub(w.lastActivity) < stuckTaskQuietPeriod) {
+	// Yielded goals and loops may get no further events. Let the dedicated
+	// probe's nextProbe deadline govern retries, not the watchdog's quiet period.
+	if !w.managedRun() && (w.lastActivity.IsZero() || now.Sub(w.lastActivity) < stuckTaskQuietPeriod) {
 		return
 	}
 	w.probeSteeredQuiescenceAt(now)

@@ -48,6 +48,20 @@ func TestAutoresearchNaturalOffCompletesRootAndReleasesQueuedWork(t *testing.T) 
 	}
 }
 
+func TestAutoresearchSettlementOmitsNonAdjustableThinking(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", `[]`)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", "auto")
+	w, _, _ := researchWorker(t, "autoresearch")
+	researchRoot(t, w, 100, "/autoresearch finite goal")
+	w.configuredThinking = "high"
+	researchFinishNaturally(t, w, "final finite result")
+	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
+	header, _ := attachedReplyBody(t, researchReplies(t, w, 100)[0])
+	if !strings.Contains(header, "safe") || strings.ContainsAny(header, "⟳◒◑") {
+		t.Fatalf("settlement lost the model or displayed non-adjustable thinking: %q", header)
+	}
+}
+
 func TestAutoresearchSettlementModeErrorPausesWithoutReplay(t *testing.T) {
 	for _, mode := range []string{"error", "malformed"} {
 		t.Run(mode, func(t *testing.T) {

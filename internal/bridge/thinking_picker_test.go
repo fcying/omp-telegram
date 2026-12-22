@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/telegram"
 )
 
@@ -20,6 +21,134 @@ func assertThinkingLevel(t *testing.T, w *worker, want string) {
 	}
 	if err := json.Unmarshal(raw, &state); err != nil || state.Level != want || state.Runs != 0 {
 		t.Fatalf("thinking state = %+v, want level %q and no model run, err=%v", state, want, err)
+	}
+}
+
+func TestThinkingPickerAdvertisedSelectorsAndAuto(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", `["auto","medium","high","persistent"]`)
+	// A current runtime reports its configured selector directly. Even the
+	// first /effort query would fail, despite the verified get_state response.
+	t.Setenv("OMP_TELEGRAM_FIXTURE_EFFORT_AFTER", "1")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_EFFORT_MODE", "reject")
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	command("/thinking")
+	buttons := pickerButtons(t, f)
+	want := []string{"auto", "* medium", "high", "persistent", w.tr(i18n.Msg.Cancel)}
+	if len(buttons) != len(want) {
+		t.Fatalf("model-specific options = %v, want %v", buttons, want)
+	}
+	for i, label := range want {
+		if buttons[i]["text"] != label {
+			t.Fatalf("button %d = %v, want %q", i, buttons[i], label)
+		}
+	}
+	messageID := f.messageCount()
+	clickKeyboard(w, 7, buttons[0]["callback_data"].(string))
+	if got := settingsMenuResult(t, f, messageID); got != i18n.Text(i18n.English, i18n.Msg.ThinkingConfiguredEffective, "auto", "medium") {
+		t.Fatalf("auto was adjusted or reported as a fixed level: %q", got)
+	}
+	assertThinkingLevel(t, w, "medium")
+	command("/status")
+	if got := nativeOutputs(t, w); !strings.Contains(got, "Thinking: auto\n") {
+		t.Fatalf("status lost the configured selector: %q", got)
+	}
+	w.b.setLanguage(i18n.Chinese)
+	command("/thinking")
+	title, _ := pickerView(t, f)
+	buttons = pickerButtons(t, f)
+	if !strings.Contains(title, "medium") || len(buttons) != len(want) ||
+		buttons[0]["text"] != "* "+i18n.Text(i18n.Chinese, i18n.Msg.ThinkingAuto) ||
+		buttons[1]["text"] != i18n.Text(i18n.Chinese, i18n.Msg.Medium) ||
+		buttons[3]["text"] != i18n.Text(i18n.Chinese, i18n.Msg.ThinkingPersistent) {
+		t.Fatalf("localized menu mixed up configured and effective thinking: %q, %v", title, buttons)
+	}
+	messageID = f.messageCount()
+	clickKeyboard(w, 7, buttons[3]["callback_data"].(string))
+	assertThinkingLevel(t, w, "persistent")
+	if got := settingsMenuResult(t, f, messageID); got != i18n.Text(i18n.Chinese, i18n.Msg.ThinkingLevel, "persistent") {
+		t.Fatalf("translated selection did not use the native selector: %q", got)
+	}
+}
+
+func TestThinkingPickerRejectsInvalidAdvertisements(t *testing.T) {
+	for _, levels := range []string{`[]`, `null`, `"low"`, `["low",null]`, `["low","low"]`, `["auto","inherit"]`, `["low","PRIVATE_SELECTOR"]`} {
+		t.Run(levels, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", levels)
+			w, _, command := setupWorkspaceWorker(t)
+			command("/new " + t.TempDir())
+			w.configuredThinking = "auto"
+			command("/thinking")
+			text := nativeOutputs(t, w)
+			want := i18n.Msg.FailedReadModelSettings
+			if levels == "[]" {
+				want = i18n.Msg.NoThinkingLevels
+				if w.configuredThinking != "" {
+					t.Fatal("non-adjustable picker retained a stale selector")
+				}
+			}
+			if len(w.confirms) != 0 || !strings.Contains(text, w.tr(want)) || strings.Contains(text, "PRIVATE_SELECTOR") {
+				t.Fatalf("unsupported options enabled a menu or leaked native data: %q", text)
+			}
+		})
+	}
+}
+
+func TestThinkingPickerRejectsStaleSelectors(t *testing.T) {
+	for _, scenario := range []string{"model", "withdrawn", "missing", "invalid", "empty"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS", `["off","auto","medium"]`)
+			_, trace := fixtureRPCControlFiles(t, "")
+			w, f, command := setupWorkspaceWorker(t)
+			command("/new " + t.TempDir())
+			command("/thinking")
+			messageID := f.messageCount()
+			button := pickerButtons(t, f)[0]
+			if button["text"] != "off" {
+				t.Fatalf("advertised off was not offered: %v", button)
+			}
+			if scenario == "model" {
+				command("/model fixture/other")
+			}
+			w.callback(&telegram.CallbackQuery{ID: "stale-effort", From: telegram.User{ID: 7}, Data: button["callback_data"].(string)})
+			result := waitOperation(t, w)
+			var state map[string]json.RawMessage
+			requireStoreOK(t, json.Unmarshal(result.data, &state))
+			switch scenario {
+			case "withdrawn":
+				state["thinkingLevels"] = json.RawMessage(`["auto","medium"]`)
+			case "missing":
+				delete(state, "thinkingLevels")
+			case "invalid":
+				state["thinkingLevels"] = json.RawMessage(`["off","off"]`)
+			case "empty":
+				state["thinkingLevels"] = json.RawMessage(`[]`)
+				state["configuredThinkingLevel"] = json.RawMessage(`"off"`)
+			}
+			var err error
+			result.data, err = json.Marshal(state)
+			requireStoreOK(t, err)
+			w.operationReturned(result)
+			drainControlOperations(t, w)
+			if got := settingsMenuResult(t, f, messageID); got != w.tr(i18n.Msg.ThinkingSelectionUnavailableOpenThinkingChooseAgain) || researchTraceCount(trace, "set_thinking_level", "") != 0 {
+				t.Fatalf("stale choice allowed a mutation or did not explain recovery: %q", got)
+			}
+			assertThinkingLevel(t, w, "medium")
+		})
+	}
+}
+
+func TestThinkingPickerWithoutProvisionalLevel(t *testing.T) {
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	w.showThinkingPicker(7)
+	result := waitOperation(t, w)
+	result.data = json.RawMessage(`{"configuredThinkingLevel":"auto","thinkingLevels":["auto","max"]}`)
+	w.operationReturned(result)
+	text, _ := pickerView(t, f)
+	buttons := pickerButtons(t, f)
+	if !strings.Contains(text, "Current effective level: n/a") || len(buttons) != 3 || buttons[0]["text"] != "* auto" || buttons[1]["text"] != "max" {
+		t.Fatalf("missing provisional effort hid or invented a selector: %q, %v", text, buttons)
 	}
 }
 
@@ -65,6 +194,10 @@ func TestThinkingPickerRejectsUnavailableActions(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			w, f, command := setupWorkspaceWorker(t)
 			command("/new " + t.TempDir())
+			if scenario == "rpc-failure" {
+				command("/model fixture/reject-thinking")
+			}
+			client := w.client
 			command("/thinking")
 			buttons := resumeButtons(t, f)
 			messageID := f.messageCount()
@@ -81,8 +214,6 @@ func TestThinkingPickerRejectsUnavailableActions(t *testing.T) {
 				command("deferred")
 			case "generation":
 				w.binding.Generation++
-			case "rpc-failure":
-				command("/model fixture/reject-thinking")
 			}
 			clickKeyboard(w, 7, buttons[index]["callback_data"].(string))
 			assertThinkingLevel(t, w, "medium")
@@ -101,6 +232,9 @@ func TestThinkingPickerRejectsUnavailableActions(t *testing.T) {
 				t.Fatalf("rejected thinking selection appeared successful: %q", completed)
 			}
 			if scenario == "rpc-failure" {
+				if w.client != client || completed != w.tr(i18n.Msg.ThinkingLevelChangeCouldNotConfirmedOpenThinkingCheck) {
+					t.Fatalf("expected a rejected mutation on a reusable client: %q", completed)
+				}
 				command("/close")
 				if got := settingsMenuResult(t, f, messageID); got != completed {
 					t.Fatal("closing after a native thinking rejection rewrote its failure")

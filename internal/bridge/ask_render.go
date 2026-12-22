@@ -8,6 +8,25 @@ import (
 	"omp-telegram/internal/telegram"
 )
 
+// Fence the plan before splitting, so Markdown cannot hide destinations or
+// synthesize links. Telegram's literal splitter keeps complete lines when
+// possible and protects fence-only lines exposed by hard cuts.
+func planPages(body string) []string {
+	used := make(map[int]bool)
+	for line := range strings.SplitSeq(body, "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) >= 3 && strings.Trim(line, "`") == "" {
+			used[len(line)] = true
+		}
+	}
+	n := 3
+	for used[n] {
+		n++
+	}
+	fence := strings.Repeat("`", n)
+	return telegram.SplitForTelegram(fence+"\n"+body+"\n"+fence, 3600)
+}
+
 func askOptionLabel(index int, label string) string {
 	return fmt.Sprintf("%d. %s", index+1, label)
 }

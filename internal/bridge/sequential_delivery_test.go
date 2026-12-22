@@ -822,6 +822,71 @@ func TestStopAndFailurePreserveCommittedBodyAndTruthfulNotice(t *testing.T) {
 	}
 }
 
+func TestSchemaRetryPreservesOwnerAndQueue(t *testing.T) {
+	const failed = `{"role":"assistant","stopReason":"error","stopDetails":{"type":"schema_enforcement_failed"},"content":[{"type":"text","text":"discarded draft"},{"type":"toolCall","id":"ignored","name":"telegram_send"}]}`
+	for _, owner := range []string{"ordinary", "goal", "loop"} {
+		t.Run(owner, func(t *testing.T) {
+			w, trace := goalFixture(t, "running")
+			if owner == "goal" {
+				fixtureStartGoal(t, w)
+			} else {
+				fastRoot(t, w)
+				if owner == "loop" {
+					w.steerFence = steerFence{active: true, run: &nativeRun{op: "loop", session: w.sessionID, epoch: w.client.CommandCatalog().Epoch, started: true}}
+				}
+			}
+			nativeInput(t, w, 101, "/followup independent", false)
+			turn, goal, run := w.turn, w.steerFence.goal, w.steerFence.run
+			// Use the real event pipe so Goal's pause fence sees the same prefix.
+			emit := func(frame string) {
+				t.Helper()
+				nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": json.RawMessage(frame)})
+				consumed := w.consumeRPCPrefix(w.client, w.client.QueuedEventSequence())
+				if !consumed {
+					t.Fatal("retry lost the RPC client")
+				}
+			}
+			for i := range 2 {
+				emit(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"discarded stream"}}`)
+				if i == 0 {
+					emit(`{"type":"message_end","message":` + failed + `}`)
+					emit(`{"type":"auto_retry_start"}`)
+					emit(`{"type":"agent_end","isTerminal":false,"yielded":false,"messageCount":1,"messages":[]}`)
+				} else {
+					// The corrective continuation need not emit auto_retry_start.
+					message := strings.Replace(failed, `"type":`, `"category":`, 1)
+					emit(`{"type":"agent_end","isTerminal":false,"yielded":false,"messages":[` + message + `]}`)
+				}
+				w.dispatch()
+				if w.active != 100 || w.turn != turn || w.steerFence.goal != goal || w.steerFence.run != run || w.steerFence.terminalSeen || w.steerFence.probeCancel != nil || w.hostBatch != nil || w.stream.Len() != 0 || strings.Contains(nativeOutputs(t, w), "discarded") || queueState(t, w, 100) != "submitted" || queueState(t, w, 101) != "pending" {
+					t.Fatal("native retry leaked a failed attempt or released its Telegram owner")
+				}
+				emit(`{"type":"agent_start"}`)
+				if i == 0 {
+					emit(`{"type":"auto_retry_end"}`)
+				}
+			}
+			nativeRPC(t, w, "fixture_finish_root", nil)
+			nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+			if queueState(t, w, 100) != "done" || researchBody(t, w, 100) != "root completed" || researchTraceCount(trace, "prompt", "independent") != 1 {
+				t.Fatal("retry did not preserve the final reply and release queued work exactly once")
+			}
+		})
+	}
+}
+
+func TestSchemaRetryExhaustedReportsFailureWithoutDraft(t *testing.T) {
+	w, _, _, _ := replyStatusWorker(t)
+	assistantMessage(t, w, "earlier confirmed reply")
+	w.event([]byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"discarded stream"}}`))
+	w.event([]byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"error","stopDetails":{"type":"schema_enforcement_failed"},"errorMessage":"Schema rejected","content":[]}}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	body := researchBody(t, w, 2)
+	if queueState(t, w, 2) != "uncertain" || !strings.Contains(body, "earlier confirmed reply") || !strings.Contains(body, "Schema rejected") || strings.Contains(body, "discarded") {
+		t.Fatalf("unexpected terminal failure: %q", body)
+	}
+}
+
 func TestEveryMessageEndSendsConfirmedBodyWithoutFinalQuery(t *testing.T) {
 	w, f, _, _ := replyStatusWorker(t)
 	reasons := []string{"", "toolUse", "stop", "error", "aborted"}

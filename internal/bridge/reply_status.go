@@ -196,7 +196,7 @@ func (w *worker) replyStatusFinished(result operationResult) {
 		return
 	}
 	request := sample.request
-	if !request.round && w.steerFence.goal != nil && w.replyStatusMatches(request) && request.client != nil {
+	if !request.round && w.managedRun() && w.replyStatusMatches(request) && request.client != nil {
 		if w.controlOp == controlAbort || request.client.Stopping() {
 			return
 		}
@@ -289,7 +289,7 @@ func (w *worker) replyStatusEvent(e rpcEvent) bool {
 	if w.replyStatus.pending == nil {
 		return false
 	}
-	if w.steerFence.goal != nil && !w.replyStatus.pending.round {
+	if w.managedRun() && !w.replyStatus.pending.round {
 		if e.Type == "agent_start" {
 			w.replyStatus.pending.cancel()
 			w.replyStatus.pending = nil

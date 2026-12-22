@@ -163,11 +163,11 @@ func TestModelThinkingFailureDoneBeforeOperationReturn(t *testing.T) {
 	t.Cleanup(release)
 	w.beginControlOperation(controlModel)
 	w.startOperation("model_set_role", client, func(ctx context.Context) (json.RawMessage, error) {
-		model, err := client.SetModelRole(ctx, "slow")
+		model, thinking, err := client.SetModelRole(ctx, "slow")
 		if err != nil {
 			return nil, err
 		}
-		data, err := modelSelectionWithThinking(ctx, client, model)
+		data, err := modelSelectionWithThinking(ctx, client, model, &thinking)
 		<-client.Done()
 		select {
 		case <-releaseResult:
@@ -233,7 +233,7 @@ func TestModelThinkingOptionalQueryUsesParentDeadline(t *testing.T) {
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 		defer cancel()
-		return modelSelectionWithThinking(queryCtx, client, model)
+		return modelSelectionWithThinking(queryCtx, client, model, nil)
 	}, 0, "", modelOperationRequest{action: "model_switch"})
 	var result operationResult
 	select {

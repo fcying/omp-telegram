@@ -37,7 +37,7 @@ func (w *worker) researchAdmissionReady(client *omp.Client) bool {
 	if probe != nil && probe.ready {
 		if catalog.Epoch != probe.epoch || probe.sessionID != "" && catalog.SessionID != probe.sessionID {
 			w.research.known = false
-			w.cancelQueuedTask(probe.inbox)
+			w.rejectQueuedCommand(probe.inbox)
 			w.researchModeFailure()
 			return false
 		}
@@ -95,7 +95,7 @@ func (w *worker) researchAdmissionFinished(result operationResult) {
 	}
 	if result.err != nil {
 		w.research.known = false
-		w.cancelQueuedTask(probe.inbox)
+		w.rejectQueuedCommand(probe.inbox)
 		w.researchModeFailure()
 		return
 	}
