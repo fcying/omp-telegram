@@ -330,7 +330,7 @@ func (w *worker) showBindingsPage(c confirmation, page int, messageID int64) {
 		text.WriteString(w.tr(i18n.Msg.SavedBindingsPage, page+1, pages))
 	}
 	if currentPage.text != "" {
-		text.WriteString("\n\n" + askLiteral(currentPage.text, 3*len(currentPage.text)+16))
+		text.WriteString(currentPage.literalLine())
 	}
 	keyboard := &telegram.Keyboard{}
 	button := func(label, action string) telegram.Button {
@@ -463,7 +463,7 @@ func (w *worker) showQueuePage(c confirmation, page int, messageID int64) {
 	var keyboard *telegram.Keyboard
 	if len(w.queue) != 0 {
 		text.WriteString(w.tr(i18n.Msg.Page, page+1, pages))
-		text.WriteString("\n\n" + askLiteral(currentPage.text, 3*len(currentPage.text)+16))
+		text.WriteString(currentPage.literalLine())
 		keyboard = &telegram.Keyboard{}
 		for i, q := range w.queue[start:end] {
 			index := start + i + 1

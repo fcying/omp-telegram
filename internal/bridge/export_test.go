@@ -337,7 +337,7 @@ func TestExportPickerShowsFormatAndCurrentWorkspace(t *testing.T) {
 	var found bool
 	for _, message := range f.messages {
 		text, _ := message["text"].(string)
-		if len(text) > 0 && containsAll(text, "Export omp session", "Format: HTML", sessions[0].ID, before.Workspace) {
+		if containsAll(text, "Export omp session", "Page 1/1\nFormat: HTML\n<pre>", sessions[0].ID, before.Workspace) {
 			found = true
 			break
 		}

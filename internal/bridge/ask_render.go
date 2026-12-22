@@ -31,6 +31,15 @@ func askOptionLabel(index int, label string) string {
 	return fmt.Sprintf("%d. %s", index+1, label)
 }
 
+// Keep the fence outside the payload without padding the last content line.
+func literalBlock(text string) string {
+	marker := "```"
+	for strings.Contains(text, marker) {
+		marker += "`"
+	}
+	return "\n" + marker + "\n" + text + "\n" + marker
+}
+
 // Bound the encoded source too: a literal containing backticks needs longer fences.
 func askLiteral(text string, budget int) string {
 	if budget < 16 {
@@ -41,14 +50,12 @@ func askLiteral(text string, budget int) string {
 		text = truncateUTF8(text, budget-11) + "..."
 	}
 	for {
-		literal := progressToolLiteral(text)
+		var literal string
 		// Edge spaces and backticks need fences; long inline delimiters can open blocks.
 		if strings.TrimSpace(text) != text || strings.HasPrefix(text, "`") || strings.HasSuffix(text, "`") || strings.Contains(text, "``") {
-			marker := "```"
-			for strings.Contains(text, marker) {
-				marker += "`"
-			}
-			literal = "\n" + marker + "\n" + text + "\n" + marker
+			literal = literalBlock(text)
+		} else {
+			literal = progressToolLiteral(text)
 		}
 		if len(literal) <= budget {
 			return literal

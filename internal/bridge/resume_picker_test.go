@@ -335,6 +335,9 @@ func TestResumePickerListsNativeDirectoryAndNavigates(t *testing.T) {
 	for {
 		text, rows := pickerView(t, f)
 		pages++
+		if strings.Contains(text, "\n\n<pre>") {
+			t.Fatalf("unexpected blank line before session choices: %q", text)
+		}
 		if len(rows) < 2 || len(rows)-1 > 10 {
 			t.Fatalf("session page has invalid row count: %v", rows)
 		}

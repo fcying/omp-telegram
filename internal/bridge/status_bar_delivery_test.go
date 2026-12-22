@@ -65,8 +65,15 @@ func TestAssistantStatusBarTransitionsPreserveDeliveredBody(t *testing.T) {
 					}
 					last := f.messages[len(f.messages)-1]
 					text, _ := last["text"].(string)
-					if !final && text != "answer" {
-						t.Fatalf("disabled final header left whitespace/icon on Telegram: %q", text)
+					if delivered && intermediate && f.messages[0]["text"] != telegram.ConvertMarkdown(initialHeader)+"\nanswer" {
+						t.Fatalf("unexpected intermediate spacing: %q", f.messages[0]["text"])
+					}
+					want := "answer"
+					if final {
+						want = telegram.ConvertMarkdown(header) + "\n" + want
+					}
+					if text != want {
+						t.Fatalf("unexpected final spacing: %q, want %q", text, want)
 					}
 					if wantRequests == 2 && last["message_id"] != float64(1) {
 						t.Fatalf("final metadata was sent as a new message instead of editing: %+v", last)
@@ -299,7 +306,7 @@ func TestResearchFinalThinkingPreservesActorSelection(t *testing.T) {
 			researchRound(t, w, "middle")
 			awaitReplyStatus(t, w)
 			rows := researchReplies(t, w, 100)
-			if len(rows) != 1 || rows[0] != scenario.symbol+"\n\nmiddle" || queueState(t, w, 100) != "submitted" {
+			if len(rows) != 1 || rows[0] != scenario.symbol+"\nmiddle" || queueState(t, w, 100) != "submitted" {
 				t.Fatalf("round lost actor thinking or completed its root: %q", rows)
 			}
 			nativeRPC(t, w, "fixture_autoresearch_continue", nil)
@@ -307,7 +314,7 @@ func TestResearchFinalThinkingPreservesActorSelection(t *testing.T) {
 			researchFinishNaturally(t, w, "final")
 			nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
 			rows = researchReplies(t, w, 100)
-			if len(rows) != 2 || rows[0] != scenario.symbol+"\n\nmiddle" || rows[1] != scenario.symbol+"\n\nfinal" {
+			if len(rows) != 2 || rows[0] != scenario.symbol+"\nmiddle" || rows[1] != scenario.symbol+"\nfinal" {
 				t.Fatalf("root settlement lost actor thinking or duplicated a body: %q", rows)
 			}
 		})
@@ -358,7 +365,7 @@ func TestRealTruncationNoticeBodyRemainsFinalHeaderTarget(t *testing.T) {
 					wantRequests++
 				}
 				last := f.messages[len(f.messages)-1]
-				if len(f.messages) != wantRequests || last["text"] != telegram.ConvertMarkdown(assistantCompletedIcon+"\n\n"+notice) {
+				if len(f.messages) != wantRequests || last["text"] != telegram.ConvertMarkdown(assistantCompletedIcon+"\n"+notice) {
 					t.Fatalf("Telegram final header lost or duplicated body: %+v", f.messages)
 				}
 				if delivered && last["message_id"] != float64(wantBodies) {

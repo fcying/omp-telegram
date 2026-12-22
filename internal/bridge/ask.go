@@ -399,7 +399,7 @@ func (w *worker) renderAsk(a *askRequest) {
 		if !a.input {
 			budget = 500
 		}
-		footer = "**" + w.tr(i18n.Msg.AskCustom) + "**\n" + askLiteral(a.custom, budget)
+		footer = "**" + w.tr(i18n.Msg.AskCustom) + "**" + askLine(askLiteral(a.custom, budget))
 	}
 	text := ""
 	if !a.inlineInput {
@@ -483,13 +483,13 @@ func (w *worker) renderAsk(a *askRequest) {
 		a.inputToken = rand.Text()
 		if a.inlineInput {
 			if a.placeholder != "" {
-				footer = "**" + w.tr(i18n.Msg.AskPlaceholder) + "**\n" + progressToolLiteral(clipUTF16(a.placeholder, 500)+"\n")
+				footer = "**" + w.tr(i18n.Msg.AskPlaceholder) + "**" + literalBlock(clipUTF16(a.placeholder, 500))
 			}
 			if (a.method == "editor" || a.form != nil) && a.prefill != nil {
 				if footer != "" {
-					footer += "\n\n"
+					footer += "\n"
 				}
-				footer += "**" + w.tr(i18n.Msg.AskPrefill) + "**\n" + progressToolLiteral(clipUTF16(*a.prefill, 500)+"\n")
+				footer += "**" + w.tr(i18n.Msg.AskPrefill) + "**" + literalBlock(clipUTF16(*a.prefill, 500))
 			}
 			text = w.askQuestionTextBudget(question, start, end, footer, 3700, false) + "\n" + askMarkerPrefix + a.inputToken + "]"
 			keyboard.ForceReply = true
@@ -501,15 +501,15 @@ func (w *worker) renderAsk(a *askRequest) {
 			detail := clipUTF16(question.Question, questionLimit)
 			if a.method != "ask" {
 				if a.placeholder != "" {
-					detail += "\n\n" + w.tr(i18n.Msg.AskPlaceholder) + "\n" + clipUTF16(a.placeholder, 500)
+					detail += "\n" + w.tr(i18n.Msg.AskPlaceholder) + "\n" + clipUTF16(a.placeholder, 500)
 				}
 				if (a.method == "editor" || a.form != nil) && a.prefill != nil {
-					detail += "\n\n" + w.tr(i18n.Msg.AskPrefill) + "\n" + clipUTF16(*a.prefill, 500)
+					detail += "\n" + w.tr(i18n.Msg.AskPrefill) + "\n" + clipUTF16(*a.prefill, 500)
 				}
 			}
 			// Keep question Markdown from introducing extra selective mentions.
 			prompt = "[" + w.tr(i18n.Msg.AskInput) + "](tg://user?id=" + strconv.FormatInt(a.user, 10) + ")" +
-				progressToolLiteral(detail+"\n") + "\n" + askMarkerPrefix + a.inputToken + "]"
+				literalBlock(detail) + "\n" + askMarkerPrefix + a.inputToken + "]"
 		}
 	}
 	result := askDisplay{request: a, epoch: a.epoch, messageID: a.messageID, token: a.token, inlineInput: a.inlineInput, inputInline: inputInline}

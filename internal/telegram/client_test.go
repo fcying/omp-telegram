@@ -493,6 +493,40 @@ func TestUnchangedEditIsSuccess(t *testing.T) {
 	}
 }
 
+func TestMessageHeaderDoesNotTurnBodyIntoTable(t *testing.T) {
+	const header = "`model` | ready"
+	const body = "|---|\n**answer**\n\n```\nline 1\n\nline 3\n```"
+	const rendered = "<code>model</code> | ready\n|---|\n<b>answer</b>\n\n<pre>line 1\n\nline 3</pre>"
+	client := localClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var fields map[string]any
+		err := json.NewDecoder(r.Body).Decode(&fields)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if fields["parse_mode"] == "HTML" {
+			if fields["text"] != rendered {
+				t.Errorf("header changed body Markdown: %q", fields["text"])
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}`)
+			return
+		}
+		if fields["text"] != header+"\n"+body {
+			t.Errorf("plain fallback changed header or body: %q", fields["text"])
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":8}}`)
+	})
+	msg, err := client.Send(t.Context(), 1, 0, body, SendOptions{Header: header})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.EditWithHeader(t.Context(), 1, msg.MessageID, header, body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEntityRejectionKeepsLongRenderedTextWithinLimit(t *testing.T) {
 	for _, text := range []struct {
 		name, visible string

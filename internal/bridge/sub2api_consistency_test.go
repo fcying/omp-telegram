@@ -75,7 +75,7 @@ func TestSub2apiAttributionSurvivesLongStreamAndDelayedLedger(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			header, _, _ := strings.Cut(edit.Text, "\n\n")
+			header, _, _ := strings.Cut(edit.Text, "\n")
 			if edit.MessageID == originalMessage.Load() && strings.Contains(header, "Plus 1% 16%") {
 				editedOriginal.Store(&edit.Text)
 			}

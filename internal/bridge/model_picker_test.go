@@ -82,7 +82,10 @@ func TestModelPickerUsesCycleRolesAndOwner(t *testing.T) {
 	command("/new " + t.TempDir())
 	original := w.binding
 	command("/model")
-	_, rows := pickerView(t, f)
+	text, rows := pickerView(t, f)
+	if strings.Contains(text, "\n\n") {
+		t.Fatalf("unexpected blank line before model choices: %q", text)
+	}
 	if len(rows) != 2 || len(rows[0]) != 4 || len(rows[1]) != 1 || rows[1][0]["text"] != "Cancel" {
 		t.Fatalf("model picker rows = %v, want four cycle roles and separate cancel", rows)
 	}

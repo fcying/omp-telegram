@@ -8,7 +8,6 @@ import (
 
 	"omp-telegram/internal/config"
 	"omp-telegram/internal/i18n"
-	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
 )
 
@@ -222,9 +221,9 @@ func TestCompactLeadingLiteralPreservesTelegramBodyAndFieldOrder(t *testing.T) {
 					wantHeader = "<code>" + model + "</code> | <code>" + branch + "</code> | ◒"
 				}
 				header := renderCompactFieldsLimit(selected, values, assistantHeaderUnits)
-				output := store.Output{Header: header, Text: body}
-				want := wantHeader + "\n\n<b>bold</b> answer with <code>body code</code>"
-				if got := telegram.ConvertMarkdown(assistantOutputText(output)); got != want {
+				want := wantHeader + "\n<b>bold</b> answer with <code>body code</code>"
+				got := telegram.ConvertMarkdownWithHeader(header, body)
+				if got != want {
 					t.Fatalf("leading literal changed field visibility, order, or body entities:\ngot:  %s\nwant: %s", got, want)
 				}
 				if got := renderCompactFieldsLimit([][]string{}, values, assistantHeaderUnits); got != "" {
@@ -264,9 +263,9 @@ func TestCompactLeadingLiteralIncludesEncodingInHeaderBudget(t *testing.T) {
 					} else if got := utf16Length(header); got != units {
 						t.Fatalf("encoded header used %d UTF-16 units, want %d", got, units)
 					}
-					output := store.Output{Header: header, Text: body}
-					want := wantHeader + "\n\n<b>bold</b> answer with <code>body code</code>"
-					if got := telegram.ConvertMarkdown(assistantOutputText(output)); got != want {
+					want := wantHeader + "\n<b>bold</b> answer with <code>body code</code>"
+					got := telegram.ConvertMarkdownWithHeader(header, body)
+					if got != want {
 						t.Fatalf("budgeted literal changed visible text or body entities:\ngot:  %s\nwant: %s", got, want)
 					}
 				})

@@ -98,7 +98,8 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `telegram.token` | Telegram bot token. Prefer an environment reference. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | Required numeric ID allowlists. Values may be literal integers or comma-separated environment values. |
 | `telegram.progress_mode` | Live task progress: `off`, `typing-only`, `summary`, or `verbose`. The default reads `OMP_TELEGRAM_PROGRESS_MODE`; empty or invalid values fall back to `summary`. See [Progress UI](#progress-ui). |
-| `telegram.show_todo` | Show the first active TODO's text alongside the counts in `summary`. Default: `true`. `verbose` always shows it. |
+| `telegram.show_todo` | Show the TODO list alongside the counts in `summary`. Default: `true`. `verbose` always shows the list. |
+| `telegram.todo_max_items` | Maximum tasks shown in live progress. Default: `5`; range: `1..100`. Fewer may fit in a long progress message. |
 | `telegram.show_thinking` | Show the thinking phase and available provider summaries or titles in `summary` and `verbose` progress. Default: `false`. |
 | `telegram.thinking_max_length` | Maximum preview length for thinking summaries or titles in UTF-16 units. Default: `1000`. Must be positive. Values above `2200` use `2200`. |
 | `telegram.progress_recent_tools` | Maximum completed tools retained in verbose Recent history. Default: `5`; range: `1..100`. Display may show fewer to fit Telegram's message limit. |
@@ -249,7 +250,6 @@ Selections from `/model`, `/thinking` and `/args` update the original menu with 
 Session (`/resume`, `/export`), binding, model-role and argument-preset lists show names and identifying details in the message body. Buttons use matching numbers and short actions such as **Pin 2** or **Delete 2**. Long entries use content-based pages, with the same number on continuation pages. Queue task previews also appear in the body, with numbered Cancel actions. Paging does not select, delete, or cancel an item; destructive actions retain their confirmation steps. `/args` shows configured labels or preset numbers, never raw arguments.
 
 Ask, native selection, model-role and argument-preset menus arrange numbered choices in rows of up to five buttons. Controls stay on separate rows; session, binding and queue actions keep their per-entry rows.
-Ask questions and completed native-selection receipts use compact section spacing while preserving line breaks and blank lines inside the original question and answers. Adjacent options do not receive extra blank lines.
 
 `/fast` runs immediately, including during a task. OMP determines supported arguments and models. Changes affect subsequent model requests, not one already in flight; its receipt is separate from the task's answer.
 
@@ -446,14 +446,16 @@ An oversized assistant reply is truncated with a notice. Later replies and the f
 
 - `off` disables progress messages and typing actions.
 - `typing-only` disables progress messages but keeps typing actions.
-- `summary` shows active tools, task state, and the current assistant text preview.
-- `verbose` additionally shows recent observable tool activity. Tool details are unredacted and may contain credentials or private content visible to everyone who can read the conversation.
+- `summary` shows task state, TODOs, optional thinking summaries, active tools, and a preview of the current assistant reply.
+- `verbose` also shows recent tool activity and unredacted tool details. These may contain credentials or private content visible to everyone who can read the conversation.
 
-When OMP reports TODOs, `summary` and `verbose` show the number completed or abandoned out of the total. By default, `summary` also shows the first active task's text. Set `show_todo = false` under `[telegram]` to show only the counts without changing the mode. `verbose` always shows the task text. Everyone in the conversation can see it.
+When OMP reports TODOs, `summary` and `verbose` show `▶` in progress first, then `○` pending, then `✓` completed or `×` abandoned. `TODO: 5/10` means 5 of 10 tasks are completed or abandoned, including tasks not shown. Closed tasks appear newest first. Tasks reported closed in the same update appear in reverse list order.
+
+Everyone in the conversation can see task text, including pending and closed tasks. For counts only, use `summary` with `show_todo = false` under `[telegram]`. `verbose` always shows the list.
 
 Set `show_thinking = true` under `[telegram]` to show **Thinking...** and any provider-marked summaries or titles. For short live titles instead of summaries on supported Claude models, also set `thinkingTitles: true` in OMP settings. Without an explicit marker, only the phase appears. Everyone in the conversation can see the preview. This does not change `/thinking` or add text to formal replies.
 
-The preview preserves line breaks, skips blank lines and starts each new block on the next line. It drops whole lines from the top to fit `thinking_max_length`. Only if the newest line alone exceeds the limit does it show just the end of that line. The preview clears when output or a tool call begins.
+The preview drops older lines to fit `thinking_max_length`. If the newest line alone exceeds the limit, only its end is shown. The preview clears when output or a tool call begins.
 
 Progress appears after about three seconds and includes **Stop | Follow-up** in one row. **Stop** cancels the current task; **Follow-up** opens a reply prompt without pausing or steering it. With the `status` field selected, its **⚙️** marker shares the first line with available status fields. `/stop` also clears waiting tasks. Progress updates and cleanup are best-effort and do not delay formal replies. `progress_mode = "off"` and `"typing-only"` create neither button.
 

@@ -38,8 +38,8 @@ func finalReplyStatus(t *testing.T, w *worker, id int64, bodies ...string) strin
 
 func attachedReplyBody(t *testing.T, text string) (string, string) {
 	t.Helper()
-	header, body, ok := strings.Cut(text, "\n\n")
-	if !ok || header == "" || strings.Contains(header, "\n") || body == "" {
+	header, body, ok := strings.Cut(text, "\n")
+	if !ok || header == "" || body == "" {
 		t.Fatalf("missing compact header above an intact final body: %q", text)
 	}
 	return header, body

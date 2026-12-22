@@ -420,7 +420,7 @@ func TestPhotoAlbumAggregatesIntoOneTask(t *testing.T) {
 		// The final header may arrive as an edit after the initial body-only send.
 		body, _ := message["text"].(string)
 		if !strings.HasPrefix(body, "answer: ") {
-			_, body, _ = strings.Cut(body, "\n\n")
+			_, body, _ = strings.Cut(body, "\n")
 		}
 		if strings.HasPrefix(body, "answer: ") {
 			answers = append(answers, body)

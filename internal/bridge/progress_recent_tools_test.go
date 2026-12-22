@@ -32,8 +32,9 @@ func TestConfiguredRecentToolsKeepChronologicalNewestHistory(t *testing.T) {
 				t.Fatalf("configured history did not retain newest %d outcomes: %+v", tc.want, w.progress)
 			}
 			got := w.renderProgress()
-			if !strings.Contains(got, w.tr(i18n.Msg.EarlierOmitted, total-tc.want)) {
-				t.Fatalf("rendered history omitted the evicted count: %q", got)
+			heading := fmt.Sprintf("**Recent tools:** (%d earlier omitted)\n- tool-%02d:", total-tc.want, total-tc.want)
+			if !strings.Contains(got, heading) {
+				t.Fatalf("expected the omitted count beside the heading and the first retained tool below: %q", got)
 			}
 			previous := -1
 			for i := range total {
@@ -117,7 +118,8 @@ func TestLargeRecentToolsRenderingKeepsNewestBoundedSuffix(t *testing.T) {
 		visible++
 		previous = position
 	}
-	if visible == 0 || visible >= 100 || !strings.Contains(got, w.tr(i18n.Msg.EarlierOmitted, total-visible)) {
+	heading := fmt.Sprintf("**Recent tools:** (%d earlier omitted)\n- recent-%03d-", total-visible, total-visible)
+	if visible == 0 || visible >= 100 || !strings.Contains(got, heading) {
 		t.Fatalf("large history did not account for display omissions: visible=%d, text=%q", visible, got)
 	}
 	latest := w.progress.RecentTools[(total-1)%100]

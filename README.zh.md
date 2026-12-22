@@ -98,7 +98,8 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `telegram.token` | Telegram bot token. 推荐引用环境变量. |
 | `telegram.allowed_users`, `telegram.allowed_chats` | 必填的数字 ID 白名单. 可直接填写整数, 或引用逗号分隔的环境变量值. |
 | `telegram.progress_mode` | 任务实时进度: `off`, `typing-only`, `summary` 或 `verbose`. 默认读取 `OMP_TELEGRAM_PROGRESS_MODE`; 为空或非法时回退到 `summary`. 见[进度界面](#进度界面). |
-| `telegram.show_todo` | 在 `summary` 的 TODO 计数旁显示第一条进行中的任务正文. 默认 `true`. `verbose` 始终显示正文. |
+| `telegram.show_todo` | 在 `summary` 的 TODO 计数下显示任务列表. 默认 `true`. `verbose` 始终显示列表. |
+| `telegram.todo_max_items` | 实时进度中最多显示的任务数. 默认 `5`, 范围 `1..100`. 进度消息较长时实际显示可能更少. |
 | `telegram.show_thinking` | 在 `summary` 和 `verbose` 进度消息中显示思考阶段和可用的模型思考摘要或标题. 默认 `false`. |
 | `telegram.thinking_max_length` | 思考摘要或标题的预览长度上限, 按 UTF-16 代码单元计. 默认 `1000`, 必须为正整数, 超过 `2200` 时按 `2200` 处理. |
 | `telegram.progress_recent_tools` | verbose Recent 历史保留的已完成工具上限. 默认 `5`, 范围 `1..100`; 受 Telegram 消息长度限制, 实际显示可能更少. |
@@ -249,7 +250,6 @@ Model 或 thinking 修改成功后, 仍可能因无法读取配置等级而显�
 会话 (`/resume`, `/export`), 绑定, 模型角色和参数预设列表将名称及识别信息放在正文中. 按钮使用对应编号和简短动作, 如 **置顶 2** 或 **删除 2**. 长条目按内容分页, 续页保持同一编号. 队列任务预览也放在正文中, 取消按钮附带对应编号. 翻页不会选择, 删除或取消条目; 破坏性操作保留原有确认步骤. `/args` 只显示配置标签或预设编号, 不显示原始参数.
 
 Ask, 原生选择, 模型角色和参数预设菜单的编号选项每行最多五个按钮. 控制按钮另起行; 会话, 绑定和队列动作仍按条目单独排列.
-Ask 问题和原生选择完成后的结果均使用紧凑的段落间距, 相邻选项不额外插入空行; 原问题和答案内容内部的换行及空行仍保留.
 
 `/fast` 立即执行, 任务运行中也可使用. 支持的参数和模型由 OMP 决定. 修改影响后续模型请求, 不改变已经发出的请求; 回执独立于任务答案.
 
@@ -445,14 +445,16 @@ Extensions 仍独立支持基于 questions 的 `ui.askDialog` 和 `set_ask_dialo
 
 - `off` - 关闭 progress 消息和 typing action.
 - `typing-only` - 关闭 progress 消息, 但保留 typing action.
-- `summary` - 显示活动工具, 任务状态及当前 assistant 正文预览.
-- `verbose` - 额外显示近期可观察的工具活动. 工具详情不脱敏, 可能含有凭据或私人内容, 能查看对话的人都可见.
+- `summary` - 显示任务状态, TODO, 可选的思考摘要, 活动工具和当前回复预览.
+- `verbose` - 额外显示近期工具活动和未经脱敏的工具详情. 这些信息可能包含凭据或私人内容, 能查看对话的人都可见.
 
-当 OMP 上报 TODO 时, `summary` 和 `verbose` 都会显示已结束数量 (完成或放弃) 和总数. 默认情况下, `summary` 也会显示第一条进行中的任务正文. 在 `[telegram]` 下设置 `show_todo = false`, 即可只显示计数且不修改进度模式. `verbose` 始终显示该正文. 对话内所有人都能看到正文.
+当 OMP 上报 TODO 时, `summary` 和 `verbose` 先显示 `▶` 进行中, 再显示 `○` 待办, 最后显示 `✓` 已完成或 `×` 已放弃. `待办: 5/10` 表示全部 10 条任务中有 5 条已完成或已放弃, 未显示的任务也计入统计. 最近结束的任务排在前面, 同一批结束的任务按原列表倒序显示.
+
+对话内所有人都能看到任务正文, 包括待办和已结束的任务. 如需只显示计数, 请使用 `summary` 并在 `[telegram]` 下设置 `show_todo = false`. `verbose` 始终显示列表.
 
 在 `[telegram]` 下设置 `show_thinking = true`, 收到思考事件时显示 **正在思考...** 和模型服务明确标记的摘要或标题. 使用支持此功能的 Claude 模型时, 还可在 OMP 设置中启用 `thinkingTitles: true`, 用实时短标题代替摘要. 没有明确标记时只显示思考阶段. 能查看对话的人都能看到预览. 此选项不改变 `/thinking` 等级, 也不向正式回复添加内容.
 
-预览保留原有换行, 去掉空行, 不同块之间只换行一次. 超出 `thinking_max_length` 时从顶部整行移除旧内容. 只有最新一行本身超限时才截取该行末尾. 开始输出正文或调用工具时清空预览.
+超出 `thinking_max_length` 时, 预览从顶部整行移除旧内容. 只有最新一行本身超限时才截取该行末尾. 开始输出正文或调用工具时清空预览.
 
 Progress 延迟约三秒显示, 同一行带有 **Stop | Follow-up** 按钮. **Stop** 中止当前任务; **Follow-up (后续输入)** 打开回复提示, 不暂停也不 steer 当前任务. 选择 `status` 字段后, **⚙️** 标记与可用状态字段位于同一首行. `/stop` 还会清空等待任务. 进度更新和清理属于尽力而为, 不延迟正式回复. `progress_mode = "off"` 和 `"typing-only"` 时两个按钮都不创建.
 

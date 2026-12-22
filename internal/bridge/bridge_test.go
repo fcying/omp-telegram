@@ -2815,7 +2815,7 @@ func TestHelpVersionAndHiddenStartAlias(t *testing.T) {
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{db: db, fatal: make(chan error, 1), version: testAppVersion}), key: target{chat: -10, thread: 11}, ctx: ctx, cancel: cancel})
 	w.handle(incoming{id: 1, msg: &telegram.Message{Text: "/help"}})
 	help, err := db.NextOutput()
-	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n\n/new [name|path] - ") || strings.Contains(help.Text, "\n/start - ") {
+	if err != nil || !strings.HasPrefix(help.Text, "omp-telegram "+testAppVersion+"\n/new [name|path] - ") || strings.Contains(help.Text, "\n/start - ") {
 		t.Fatalf("versioned help = %#v, err = %v", help, err)
 	}
 	requireStoreOK(t, db.MarkOutput(help.ID, store.OutboxSending))
@@ -3465,7 +3465,7 @@ func TestProgressThinkingGroupsAdjacentSummaries(t *testing.T) {
 		f.mu.Lock()
 		text := f.messages[len(f.messages)-1]["text"].(string)
 		f.mu.Unlock()
-		_, summary, _ := strings.Cut(text, "Thinking summary:\n")
+		_, summary, _ := strings.Cut(text, "<b>Thinking summary:</b>\n")
 		if summary != "Reviewing files\n"+tc.want {
 			t.Fatalf("unexpected Telegram summary: %q", summary)
 		}
@@ -3483,7 +3483,7 @@ func TestProgressThinkingConfiguredLength(t *testing.T) {
 		w.b.cfg.ThinkingMaxLength = limit
 		want := strings.Repeat("x", limit-1) + "Z"
 		w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", "prefix"+want, 1)))
-		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "<b>Thinking summary:</b>\n")
 		if summary != want {
 			t.Fatalf("limit %d: unexpected rendered summary length %d", limit, utf16Length(summary))
 		}
@@ -3504,7 +3504,7 @@ func TestProgressThinkingIgnoresTrimmedWhitespaceInBudget(t *testing.T) {
 	} {
 		w.b.cfg.ThinkingMaxLength = tc.limit
 		w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", tc.input, 1)))
-		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+		_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "<b>Thinking summary:</b>\n")
 		if summary != tc.want {
 			t.Fatalf("limit %d, input %q: got %q, want %q", tc.limit, tc.input, summary, tc.want)
 		}
@@ -3534,7 +3534,7 @@ func TestProgressThinkingTailAndReset(t *testing.T) {
 	}
 	w.b.cfg.ThinkingMaxLength = 23
 	w.event([]byte(strings.Replace(progressSummaryEvent, "Reviewing files", `**Older heading**\n**Latest**\n**Done**`, 1)))
-	_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "Thinking summary:\n")
+	_, summary, _ := strings.Cut(telegram.ConvertMarkdown(w.renderProgress()), "<b>Thinking summary:</b>\n")
 	if summary != "<b>Latest</b>\n<b>Done</b>" {
 		t.Fatalf("expected only complete recent headings, got %q", summary)
 	}
@@ -3560,7 +3560,7 @@ func TestProgressRenderingTracksConcurrentToolsAndLifecycle(t *testing.T) {
 		t.Fatal("ending one tool removed a concurrent tool")
 	}
 	progress := w.renderProgress()
-	for _, want := range []string{"Status: Running tool...", "Tools:\n- bash: running"} {
+	for _, want := range []string{"**Status:** Running tool...", "**Tools:**\n- bash: running"} {
 		if !strings.Contains(progress, want) {
 			t.Fatalf("summary progress missing %q: %q", want, progress)
 		}
@@ -3576,7 +3576,7 @@ func TestProgressRenderingTracksConcurrentToolsAndLifecycle(t *testing.T) {
 	w.b.cfg.ProgressMode = "verbose"
 	w.event([]byte(`{"type":"tool_execution_end","toolCallId":"bash-1","isError":true,"result":"SECRET result"}`))
 	verbose := w.renderProgress()
-	for _, want := range []string{"Status: Running\n\nRecent tools:\n- bash: failed (", "Result: `\"SECRET result\"`"} {
+	for _, want := range []string{"**Status:** Running\n\n**Recent tools:**\n- bash: failed (", "Result: `\"SECRET result\"`"} {
 		if !strings.Contains(verbose, want) {
 			t.Fatalf("verbose progress missing %q: %q", want, verbose)
 		}
@@ -3587,7 +3587,8 @@ func TestProgressRenderingTracksConcurrentToolsAndLifecycle(t *testing.T) {
 		}
 	}
 	w.b.cfg.ProgressMode = "summary"
-	if got := w.renderProgress(); strings.Contains(got, "Recent tools:") || strings.Contains(got, "bash: failed") || !strings.Contains(got, "Status: Running") {
+	got := w.renderProgress()
+	if strings.Contains(got, "Recent tools:") || strings.Contains(got, "bash: failed") || !strings.Contains(got, "**Status:** Running") {
 		t.Fatalf("summary showed verbose tool history: %q", got)
 	}
 }
@@ -3737,12 +3738,12 @@ func TestProgressStatusPriorityAndBounds(t *testing.T) {
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{ProgressMode: "verbose"}}), taskState: taskState{active: 10, busy: true}})
 	w.startProgressTool("tool-1", "bash")
 	w.compacting = true
-	if !strings.Contains(w.renderProgress(), "Status: Compacting context...") {
+	if !strings.Contains(w.renderProgress(), "**Status:** Compacting context...") {
 		t.Fatal("compaction status was not rendered")
 	}
 	w.progress.Retrying = true
 	progress := w.renderProgress()
-	if !strings.Contains(progress, "Status: Retrying automatically...") || len(utf16.Encode([]rune(progress))) > maxProgressUnits {
+	if !strings.Contains(progress, "**Status:** Retrying automatically...") || len(utf16.Encode([]rune(progress))) > maxProgressUnits {
 		t.Fatalf("retry priority or progress bound failed: %d UTF-16 units", len(utf16.Encode([]rune(progress))))
 	}
 	const completedToolCalls = 9

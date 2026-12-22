@@ -41,6 +41,15 @@ func ConvertMarkdown(md string) string {
 	return strings.Join(out, "\n")
 }
 
+// ConvertMarkdownWithHeader keeps the header's pipes and inline delimiters
+// from interacting with the first line of the body, even without a blank line.
+func ConvertMarkdownWithHeader(header, text string) string {
+	if header == "" {
+		return ConvertMarkdown(text)
+	}
+	return ConvertMarkdown(header) + "\n" + ConvertMarkdown(text)
+}
+
 var (
 	headingRe  = regexp.MustCompile(`^\s{0,3}(#{1,6})\s+(.+)$`)
 	ruleRe     = regexp.MustCompile(`^\s*(?:-{3,}|\*{3,}|_{3,})\s*$`)

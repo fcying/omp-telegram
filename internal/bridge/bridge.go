@@ -1146,7 +1146,7 @@ func (b *Bridge) deliver(ctx context.Context) error {
 		var message telegram.Message
 		switch o.Kind {
 		case "text":
-			message, err = b.tg.Send(ctx, o.Chat, o.Thread, assistantOutputText(o), telegram.SendOptions{ReplyToMessageID: o.ReplyTo, Keyboard: finalActionKeyboard(o.FinalActions)})
+			message, err = b.tg.Send(ctx, o.Chat, o.Thread, o.Text, telegram.SendOptions{Header: o.Header, ReplyToMessageID: o.ReplyTo, Keyboard: finalActionKeyboard(o.FinalActions)})
 		case "photo", "document":
 			_, err = b.tg.SendFile(ctx, o.Chat, o.Thread, o.Kind, o.Path, o.Name, o.Text, telegram.SendOptions{ReplyToMessageID: o.ReplyTo})
 		default:
@@ -4582,12 +4582,6 @@ func (w *worker) finishResult(localOnly bool) {
 		parts, truncated := w.boundedAssistantRepliesWithHeader(w.stream.String(), header)
 		hasBody := assistantReplyHasBody(parts, truncated)
 		if hasBody {
-			if header != "" {
-				body, attached := strings.CutPrefix(parts[0], header)
-				if attached && strings.HasPrefix(body, "\n\n") {
-					parts[0] = body[2:]
-				}
-			}
 			target = 0
 		} else if target == 0 {
 			header = ""
@@ -5568,15 +5562,12 @@ func (w *worker) progressStatus() string {
 }
 
 func progressToolLiteral(detail string) string {
-	marker := "`"
 	if strings.ContainsRune(detail, '\n') {
-		marker = "```"
+		return literalBlock(detail)
 	}
+	marker := "`"
 	for strings.Contains(detail, marker) {
 		marker += "`"
-	}
-	if strings.ContainsRune(detail, '\n') {
-		return "\n" + marker + "\n" + detail + "\n" + marker
 	}
 	return marker + detail + marker
 }
@@ -5601,19 +5592,34 @@ func (w *worker) renderProgress() string {
 		return ""
 	}
 	nativeStatus := w.progressNativeStatus()
-	header := w.renderStatusBar("progress", w.progressStatusFields())
-	sections := make([]string, 0, 3)
-	if header != "" {
-		sections = append(sections, header)
+	// Defer spacing until the next nonempty section so empty groups leave no gaps.
+	const groupBreak = "\n\n"
+	var text strings.Builder
+	separator := ""
+	startGroup := func() {
+		if text.Len() > 0 {
+			separator = groupBreak
+		}
 	}
-	if status := w.progressStatus(); status != "" {
-		sections = append(sections, w.tr(i18n.Msg.StatusValue, status))
+	appendSection := func(section string) {
+		if section == "" {
+			return
+		}
+		text.WriteString(separator)
+		text.WriteString(section)
+		separator = "\n"
 	}
+	appendSection(w.renderStatusBar("progress", w.progressStatusFields()))
+	status := w.progressStatus()
+	if status != "" {
+		appendSection(w.tr(i18n.Msg.StatusValue, status))
+	}
+	// Budget thinking and running tools first, but display TODO above both.
 	detailBudget := max(0, maxToolDetailsUnits-utf16Length(nativeStatus))
+	var thinking, tools string
 	if w.progress.Thinking.summary != "" {
-		summary := w.tr(i18n.Msg.ThinkingSummary) + "\n" + telegram.TailForTelegram(w.progress.Thinking.summary, w.thinkingPreviewLimit())
-		sections = append(sections, summary)
-		detailBudget = max(0, detailBudget-utf16Length(summary)-2)
+		thinking = w.tr(i18n.Msg.ThinkingSummary) + "\n" + telegram.TailForTelegram(w.progress.Thinking.summary, w.thinkingPreviewLimit())
+		detailBudget = max(0, detailBudget-utf16Length(thinking)-len(groupBreak))
 	}
 	verbose := w.b != nil && w.b.cfg.ProgressMode == "verbose"
 	active := sortedProgressTools(w.progress.ActiveTools)
@@ -5630,16 +5636,25 @@ func (w *worker) renderProgress() string {
 				lines = appendProgressToolDetail(lines, w.tr(tool.DetailKind), tool.Detail, &detailBudget)
 			}
 		}
-		sections = append(sections, strings.Join(lines, "\n"))
+		tools = strings.Join(lines, "\n")
 	}
-	text := strings.Join(sections, "\n\n")
-	if todo := w.progress.Todo; todo.total != 0 {
-		section := "\n\n" + w.tr(i18n.Msg.TodoProgress, todo.closed, todo.total) + todo.active
-		if cost := utf16Length(section); utf16Length(text)+cost <= maxProgressUnits {
-			text += section
-			detailBudget = max(0, detailBudget-cost)
+	if w.progress.Todo.total != 0 {
+		available := maxProgressUnits - utf16Length(text.String()) - len(separator)
+		for _, section := range [...]string{thinking, tools} {
+			if section != "" {
+				available -= utf16Length(section) + len(groupBreak)
+			}
+		}
+		section := w.renderTodoProgress(available)
+		if section != "" {
+			detailBudget = max(0, detailBudget-len(separator)-utf16Length(section))
+			appendSection(section)
 		}
 	}
+	startGroup()
+	appendSection(thinking)
+	startGroup()
+	appendSection(tools)
 	if verbose && len(w.progress.RecentTools) > 0 {
 		rows := make([]string, 0, len(w.progress.RecentTools))
 		rowUnits := 0
@@ -5657,13 +5672,13 @@ func (w *worker) renderProgress() string {
 			rowUnits += utf16Length(row) + 1
 		}
 		header := w.tr(i18n.Msg.RecentTools)
-		available := maxProgressUnits - utf16Length(text) - 2 - utf16Length(header)
+		available := maxProgressUnits - utf16Length(text.String()) - len(separator) - utf16Length(header)
 		omitted := w.progress.EarlierTools
 		first := 0
 		omission := ""
 		for {
 			if omitted > 0 {
-				omission = "\n" + w.tr(i18n.Msg.EarlierOmitted, omitted)
+				omission = " " + w.tr(i18n.Msg.EarlierOmitted, omitted)
 			}
 			if rowUnits+utf16Length(omission) <= available || first == len(rows) {
 				break
@@ -5674,16 +5689,23 @@ func (w *worker) renderProgress() string {
 			omitted++
 		}
 		if first < len(rows) {
-			text += "\n\n" + header + omission + "\n" + strings.Join(rows[first:], "\n")
+			appendSection(header)
+			text.WriteString(omission)
+			for _, row := range rows[first:] {
+				appendSection(row)
+			}
 		}
 	}
 	if w.stream.Len() != 0 {
-		available := min(maxPreviewUnits, maxProgressUnits-utf16Length(text)-utf16Length(w.tr(i18n.Msg.Output)))
+		startGroup()
+		header := w.tr(i18n.Msg.Output)
+		available := min(maxPreviewUnits, maxProgressUnits-utf16Length(text.String())-len(separator)-utf16Length(header))
 		if available > 0 {
-			text += w.tr(i18n.Msg.Output) + telegram.TailForTelegram(w.stream.String(), available)
+			appendSection(header)
+			text.WriteString(telegram.TailForTelegram(w.stream.String(), available))
 		}
 	}
-	return text
+	return text.String()
 }
 
 func (w *worker) newProgressStopToken() string {

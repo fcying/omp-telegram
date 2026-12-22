@@ -216,7 +216,7 @@ OMP 19.8.8 仅通过原生 `goal` 内置命令提供目标替换和预算变更.
 
 Loop 和 Goal 都要等原生交互结束后才能结算, 包括最终状态采样期间到达的交互. 工具创建的目标必须仍属原任务的会话 epoch. 在途的自动研究查询不能接管该目标的 Stop 请求.
 
-实时进度消费 `todo_updated` 及原生 TODO 工具结果. `summary` 和 `verbose` 默认都保留计数并显示第一条进行中任务的限长字面正文. 设置 `telegram.show_todo = false` 后, `summary` 仅保留计数. 工具详情仍仅在 `verbose` 下显示. 详细状态从 `todoPhases` 读取计数, 不显示任务文本. 目标统计是可选字段, 剩余 token 最小为零, 无效统计不改变操作校验.
+实时进度消费 `todo_updated` 及原生 TODO 工具结果. `summary` 和 `verbose` 按完整快照计数, 最多保留 `telegram.todo_max_items` 条限长字面正文 (默认 5 条). 进行中和待办依次显示, 组内保持原顺序; 已结束项按观察到的结束顺序倒排. OMP 不提供单项时间戳或稳定 ID. 同一阶段内正文相同的任务按完整快照中的出现次序区分, 未结束的任务也参与编号. 同名任务互换位置无法识别. 当前任务仅为仍处于已结束状态的条目保留指纹和首次观察到结束的更新序号, 包括未显示的条目. 同一批次先按原列表倒序排列, 再应用条数上限. 预算不足时从末尾整条省略. 设置 `telegram.show_todo = false` 后, `summary` 仅保留计数. 工具详情仍仅在 `verbose` 下显示. 详细状态从 `todoPhases` 读取计数, 不显示任务文本. 目标统计是可选字段, 剩余 token 最小为零, 无效统计不改变操作校验.
 
 在 inbox 序列化之前清除回复中回传的进度和计划预览, 包括手动引用, 保留新消息和附件. 依据 bot 的标记, 近期聊天及消息 ID 和持久进度记录识别预览. 来源无法识别的外部引用仍作为普通引用上下文处理. 预览索引只保存身份, 不保存正文. 受理前或外部回合中的无归属计划审批不能借用待提交任务的用户身份.
 
@@ -433,9 +433,13 @@ Telegram 文字发送选项最多允许一个 markup 对象: `Keyboard` 新增�
 
 旧式定向提示及收尾回执通过 `tg://user?id=...` 链接显式 mention 目标用户. Selective 定向不能依赖原始 reply target: Favorite 可从 bot 消息启动任务, reply fallback 也可能移除该 target. 紧凑原生文字问题不需要定向 mention, 因为私聊身份已与 owner 匹配.
 
+选择菜单标题, Ask 预览标签和选择回执标题与下方内容之间只换行一次. 如果代码围栏前已有换行符, 就用它作分隔, 不再追加换行. 保留原文和代码内部的段落及空行.
+
 ### 尽力而为的 progress
 
 [`worker.renderProgress`](../internal/bridge/bridge.go) 使用可编辑的工具/状态内存 preview, 包含当前 assistant 正文的有界尾部. 每 1.5 秒 worker tick 在三秒初始延迟后判断是否创建. `off` 关闭 progress Send/Edit 和 typing, 不关闭已完成的 assistant 消息. `typing-only` 关闭 progress Send/Edit, 但保留 typing action. `summary` 显示状态, 活动工具及正文预览; `verbose` 增加有界原始参数, 最新 partial/final result 和最多 `telegram.progress_recent_tools` 条近期工具结果 (默认 5, 范围 1..100), 另计省略的更早调用数. 渲染超出 preview 预算时丢弃最旧行, 保留最新可见后缀. Retry/compaction 有明确状态. 只有匹配 `tool_execution_end` 才完成工具; host callback 可修正名称/参数但不能虚构完成. 不向此气泡追加原始 reasoning 或整帧.
+
+`renderProgress` 把状态栏, 任务状态和 TODO 放在第一组, 后面依次是思考摘要, 工具活动和正文预览. 仅在非空组之间留一个空行, 分隔符计入 UTF-16 预算. 活动工具和近期工具同组, 省略数量放在近期工具标题旁. Bridge 只为区块标签添加粗体标记, 思考摘要保留 OMP 原文的 Markdown 强调格式.
 
 开启 `telegram.show_thinking` 后, `summary` 和 `verbose` 从每次 assistant 快照中重建以 `message.content[contentIndex]` 结尾的连续 `thinking` 块. 逐块检查 `summary: true` 或 `titles: true`, 只按原顺序显示明确标记的非空摘要或标题. 块内和块间都去掉空行, 非空行之间只保留一个换行符. 按 `telegram.thinking_max_length` 保留末尾内容 (默认 1000 个 UTF-16 单位, 含分隔符; 加载配置时要求正整数, 超过 2200 时按 2200 处理). 从最新一行往前保留完整行, 遇到放不下的行即停止. 仅最新一行本身超限时按 Unicode 码点边界截取末尾. 不使用 delta 或签名兜底. 预览仅驻留内存, 与 assistant 正文流、日志和持久化 outbox 隔离, 在正文、工具、重试及消息边界清空.
 
@@ -458,6 +462,8 @@ Stop callback 确认和键盘清理在 actor 外的有界 UI 通道执行, 受 w
 Progress 关闭或被抑制时, 采样仍可服务中间状态栏. 已完成中间消息可用已确认且包含输出的 usage, 配合同 scope/model/provider 的正窗口容量计算 context, 即使样本仍处于 streaming 或 compacting. 这不声明 idle; 最终 context 仍要求明确的 idle 证据. 未读取, 不可用或读取失败的字段始终省略, 不延迟正文投递, 不增加查询. 最终 metadata 可以更新最新正式消息的状态栏, 不修改正文.
 
 选择 `status` 时, 正式 assistant 消息显示 **💬**, 仅 root 确认成功后将最新首片状态栏改为 **✅**. 一条 `message_end` 完成不代表 root 已结束. 取消, 结果不确定的任务和仍在继续的研究轮次不标成功. 研究轮次重置时仅保留最新状态栏 outbox ID 和有界 metrics, 不复制历史正文. 只要 intermediate 或 final 选择了字段, 正文分片就预留 512 UTF-16 单位的状态栏预算, 包括初始无状态栏的消息, 保证后续可附加状态栏而不改写或重发正文.
+
+首次发送和后续编辑都分别渲染状态栏与正文的 Markdown, 仅在有状态栏时用一个换行符连接, 避免正文开头的表格分隔行把状态栏误当成表头. 正文分片时在状态栏预算之外预留这个换行符.
 
 [`assistant_delivery.go`](../internal/bridge/assistant_delivery.go) 在 root 仍为 submitted 时, 通过 `AppendAssistantReplies` 立即排入每条完成的 assistant `message_end`, 包括模型 stop 正文. Outbox 将首片状态栏与不可变正文分开保存, 保留 bot 消息顺序. 只有该 inbox 首条持久文本回复引用原始请求; 后续消息及分片不设置回复目标. 投递不等待最终 metadata. 只有缺少 `message_end` 的 terminal-only 文字可继续 staged 并等待最终采样. 内存仅保留当前未提交文字, 最多一条 staged 正文及位置/资源计数, 不保存另一份已完成正文历史. `message_end` 不结束 root, 不派发下一个 prompt. 不使用问题检测器或自动审批.
 

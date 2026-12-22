@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"omp-telegram/internal/i18n"
-	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
 )
 
@@ -56,18 +55,18 @@ func (w *worker) boundedAssistantRepliesWithHeader(text, header string) ([]strin
 	notice := w.tr(i18n.Msg.ReplyTruncated)
 	byteBudget := maxFinalReplyBytes - assistantStatusReserveBytes - len(notice)
 	if header != "" {
-		byteBudget = max(0, byteBudget-len(header)-2)
+		byteBudget = max(0, byteBudget-len(header)-1)
 	}
 	const partBudget = maxFinalReplyMessages - 2
 	truncated := len(text) > byteBudget
 	if truncated {
 		text = truncateUTF8(text, byteBudget)
 	}
-	// Reserve header space while splitting the body, rather than splitting a
-	// combined string: a fitting code block must not push the header out alone.
+	// Keep the header separate until delivery. Reserve one newline so a
+	// fitting code block cannot push the header out alone.
 	limit := telegram.MaxMessageUTF16
 	if header != "" || len(w.b.cfg.StatusBar.Fields("intermediate")) != 0 || len(w.b.cfg.StatusBar.Fields("final")) != 0 {
-		limit -= assistantHeaderUnits + 2
+		limit -= assistantHeaderUnits + 1
 	}
 	parts, overflow := splitTaskTextLimit(text, partBudget, max(1, limit))
 	truncated = truncated || overflow
@@ -83,9 +82,6 @@ func (w *worker) boundedAssistantRepliesWithHeader(text, header string) ([]strin
 		size -= len(parts[last])
 		parts = parts[:last]
 		truncated = true
-	}
-	if len(parts) != 0 && header != "" {
-		parts[0] = header + "\n\n" + parts[0]
 	}
 	if truncated {
 		parts = append(parts, notice)
@@ -204,9 +200,6 @@ func (w *worker) queueAssistantTextWithHeader(text string, enforceInputBudget bo
 			var err error
 			var firstID int64
 			if assistantReplyHasBody(parts, truncated) {
-				if header != "" {
-					parts[0] = parts[0][len(header)+2:]
-				}
 				bodyParts := len(parts)
 				if truncated {
 					bodyParts--
@@ -382,13 +375,6 @@ func completedExternalText(m message) string {
 	return assistantText(m)
 }
 
-func assistantOutputText(output store.Output) string {
-	if output.Header == "" {
-		return output.Text
-	}
-	return output.Header + "\n\n" + output.Text
-}
-
 func (b *Bridge) deliverAssistantHeader(ctx context.Context) error {
 	output, err := b.db.NextAssistantHeader()
 	if errors.Is(err, sql.ErrNoRows) {
@@ -397,7 +383,7 @@ func (b *Bridge) deliverAssistantHeader(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	err = b.tg.Edit(ctx, output.Chat, output.MessageID, assistantOutputText(output), finalActionKeyboard(output.FinalActions))
+	err = b.tg.EditWithHeader(ctx, output.Chat, output.MessageID, output.Header, output.Text, finalActionKeyboard(output.FinalActions))
 	if ctx.Err() != nil {
 		return b.db.FinishFinalActionEdit(output.ID, output.FinalActions)
 	}
