@@ -318,7 +318,7 @@ func (w *worker) retireResearch(notice string) {
 }
 
 func (w *worker) goalBlocksResearch() bool {
-	return w.steerFence.goal != nil || w.goalCommand != nil && w.goalCommand.op != "get"
+	return w.steerFence.goal != nil || w.steerFence.run != nil || w.goalCommand != nil && w.goalCommand.op != "get"
 }
 
 // routeResearchOff handles explicit off directly only when the connected catalog is settled.

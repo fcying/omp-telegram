@@ -941,6 +941,62 @@ func TestDocumentAlbumAggregatesWithoutCaption(t *testing.T) {
 	}
 }
 
+func TestResearchRestoreFencesPreviouslyQueuedAlbum(t *testing.T) {
+	for _, scenario := range []string{"preserve", "plan reset", "split album"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, _, _ := researchWorker(t, "autoresearch")
+			researchRoot(t, w, 100, "/autoresearch active research")
+			r := persistTestFollowup(t, w, "split-restore")
+			data := testPNG(t)
+			fake := http.DefaultTransport.(*fakeHTTP)
+			fake.mu.Lock()
+			fake.files = map[string][]byte{"preexisting": data}
+			fake.mu.Unlock()
+			first := followupTestIncoming(t, w, r, 101, "")
+			first.msg.ReplyToMessage, first.msg.Quote = nil, nil
+			first.msg.MediaGroupID = "preexisting"
+			first.msg.Photo = []telegram.PhotoSize{{FileID: "preexisting", Width: 8, Height: 8, FileSize: int64(len(data))}}
+			w.handle(first)
+			key := albumKey{group: first.msg.MediaGroupID, user: r.User}
+			album := w.albums[key]
+			if album == nil {
+				t.Fatal("ordinary album was not queued during research")
+			}
+			if scenario == "plan reset" {
+				requireStoreOK(t, w.b.db.TrackPlan(w.binding, true))
+			}
+			nativeInput(t, w, 102, "/autoresearch off", false)
+			if scenario == "split album" {
+				next := followupTestIncoming(t, w, r, 103, "")
+				next.msg.MediaGroupID, next.msg.Photo = first.msg.MediaGroupID, first.msg.Photo
+				w.handle(next)
+				request, err := w.b.db.FollowupRequest(r.Token)
+				requireStoreOK(t, err)
+				if request.State != "delivered" || queueState(t, w, 103) != "cancelled" {
+					t.Fatal("restore consumed a follow-up for an incomplete album")
+				}
+			}
+			w.sealAlbum(albumEvent{key: key, version: album.version})
+			if w.mediaPreparationSeq != 0 {
+				t.Fatal("album timer started downloads before identity validation")
+			}
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			if scenario != "preserve" {
+				if w.mediaPreparationSeq != 0 || len(w.queue) != 0 || queueState(t, w, 101) != "cancelled" {
+					t.Fatal("blocked or incomplete album survived restore")
+				}
+				return
+			}
+			result := followupTestMediaResult(t, w)
+			requireStoreOK(t, result.err)
+			w.preparedMedia(result)
+			if len(w.queue) != 1 || w.queue[0].id != 101 || w.queue[0].preparing || len(w.queue[0].images) != 1 {
+				t.Fatal("restore did not resume the already admitted album in its original slot")
+			}
+		})
+	}
+}
+
 func TestAlbumTimerHonorsHardMaxWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := testWorker(t, &worker{b: testBridge(t, &Bridge{cfg: config.Config{QueueCapacity: 1}}), ctx: ctx, cancel: cancel})

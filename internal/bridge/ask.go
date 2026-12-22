@@ -30,6 +30,7 @@ type askRequest struct {
 	questions          []askQuestion
 	answers            []askAnswer
 	form               *askForm
+	plan               *planApproval
 	formData           map[string]any
 	question           int
 	epoch              uint64
@@ -84,6 +85,7 @@ type askDisplay struct {
 	request            *askRequest
 	epoch              uint64
 	messageID, inputID int64
+	previewID          int64
 	token              string
 	inlineInput        bool
 	inputInline        bool
@@ -105,15 +107,12 @@ func (w *worker) askRuntimeScope(a *askRequest) bool {
 	return catalog.Epoch == a.catalogEpoch && catalog.SessionID == a.session
 }
 
-func (w *worker) admitUI(e rpcEvent, client *omp.Client) bool {
-	if e.ID == "" {
+// Claim the native ID independently of whether the request can own the UI.
+func (w *worker) registerUI(id, session string) bool {
+	if id == "" || session != w.sessionID {
 		return false
 	}
-	catalog := client.CommandCatalog()
-	if catalog.SessionID != w.sessionID {
-		return false
-	}
-	if _, seen := w.uiSeen[e.ID]; seen {
+	if _, seen := w.uiSeen[id]; seen {
 		return false
 	}
 	if len(w.uiSeen) >= maxUIReceipts {
@@ -123,9 +122,14 @@ func (w *worker) admitUI(e rpcEvent, client *omp.Client) bool {
 	if w.uiSeen == nil {
 		w.uiSeen = make(map[string]struct{})
 	}
-	w.uiSeen[e.ID] = struct{}{}
+	w.uiSeen[id] = struct{}{}
 	// Even cancellation can resume native work during the session snapshot.
-	if w.exportingSession != "" {
+	return w.exportingSession == ""
+}
+
+func (w *worker) admitUI(e rpcEvent, client *omp.Client) bool {
+	catalog := client.CommandCatalog()
+	if !w.registerUI(e.ID, catalog.SessionID) {
 		return false
 	}
 	busy := w.uiStopped || w.ask != nil
@@ -166,6 +170,10 @@ func (w *worker) beginAsk(e rpcEvent) {
 		questions: e.Questions, catalogEpoch: catalog.Epoch, placeholder: e.Placeholder, prefill: e.Prefill}
 	if a.user == 0 || e.Secret {
 		w.sendAskResponse(a, map[string]any{"cancelled": true})
+		return
+	}
+	if e.Method == "select" {
+		w.startPlanReview(a, e)
 		return
 	}
 	if e.Method == "form" {
@@ -320,9 +328,18 @@ func (w *worker) endAsk(sendCancel bool) {
 	}
 }
 
+func (w *worker) stopCanWaitForName() bool {
+	return w.controlOp == controlName && (w.steerFence.goal != nil || w.loopRunning() || w.ask != nil)
+}
+
 // Stop revokes input immediately; its existing owner-specific path stops OMP.
 func (w *worker) pauseAsk() {
-	if w.controlInProgress() && w.nativeControl == nil && w.research.control == nil {
+	// Stop can preempt a status read on these owners. Revoke the UI before
+	// returning to the actor, even if the abort must wait for the RPC lane.
+	if w.steerFence.goal != nil || w.loopRunning() || w.ask != nil {
+		w.cancelStatusForControl()
+	}
+	if w.controlInProgress() && !w.stopCanWaitForName() && w.nativeControl == nil && w.research.control == nil {
 		return
 	}
 	w.uiStopped = true
@@ -333,6 +350,11 @@ func (w *worker) pauseAsk() {
 }
 
 func (w *worker) cancelAskInteraction(a *askRequest) {
+	if a.plan != nil {
+		w.invalidateAskInteraction(a)
+		w.closePlanControls(a, "")
+		return
+	}
 	receipt := ""
 	if (a.method == "ask" || a.form != nil) && a.cancelledText == "" && a.question < len(a.questions) && (a.messageID != 0 || a.cancel != nil) {
 		question := a.displayQuestion()
@@ -549,6 +571,9 @@ func (w *worker) renderAsk(a *askRequest) {
 
 func (w *worker) askOperationFinished(result operationResult) bool {
 	switch result.kind {
+	case "plan_read":
+		w.planReadFinished(result.meta.(planRead))
+		return true
 	case "ask_receipt":
 		if result.err != nil {
 			w.queueKeyboardCleanup(result.meta.(int64))
@@ -578,6 +603,10 @@ func (w *worker) askOperationFinished(result operationResult) bool {
 		display := result.meta.(askDisplay)
 		a := display.request
 		if w.ask != a || !w.askScope(a) || a.epoch != display.epoch {
+			if a.plan != nil {
+				w.closePlanControls(a, "")
+				return true
+			}
 			w.closeAskInput(a, display.inputID, display.inlineInput || display.inputInline)
 			if a.cancelledEpoch != 0 && a.cancelledEpoch == display.epoch {
 				a.cancelledEpoch = 0
@@ -591,10 +620,17 @@ func (w *worker) askOperationFinished(result operationResult) bool {
 		}
 		a.cancel = nil
 		a.messageID, a.inputID, a.inputInline = display.messageID, display.inputID, display.inputInline
-		if result.err != nil {
+		if result.err != nil || a.plan != nil && !w.planScope(a) {
+			failure := i18n.Msg.AskDisplayFailed
+			if a.plan != nil {
+				failure = i18n.Msg.PlanPreviewFailed
+			}
 			w.endAsk(true)
-			w.say(w.tr(i18n.Msg.AskDisplayFailed))
+			w.say(w.tr(failure))
 			return true
+		}
+		if a.plan != nil {
+			a.plan.previewID = display.previewID
 		}
 		w.confirms[display.token] = confirmation{action: "ask", user: a.user, generation: a.generation,
 			epoch: a.epoch, messageID: a.messageID, uiClientID: a.client.ID()}
@@ -615,6 +651,9 @@ func (w *worker) askCallback(ctx context.Context, q *telegram.CallbackQuery, tok
 		(q.Message.MessageID != a.messageID && (!a.inputInline || q.Message.MessageID != a.inputID)) || q.Message.Chat.ID != w.key.chat || q.Message.MessageThreadID != w.key.thread {
 		_ = w.b.tg.AnswerCallback(ctx, q.ID, w.tr(i18n.Msg.ActionExpired))
 		return callbackDone
+	}
+	if a.plan != nil {
+		return w.planCallback(ctx, q, a, action)
 	}
 	_ = w.b.tg.AnswerCallback(ctx, q.ID, w.tr(i18n.Msg.Received))
 	question := a.questions[a.question]

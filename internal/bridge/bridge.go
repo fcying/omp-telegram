@@ -67,6 +67,7 @@ type Bridge struct {
 	languageMu           sync.Mutex
 	interfaceLanguage    atomic.Uint32
 	providerUsage        providerUsageCache
+	previews             previewMessages
 	sub2api              sub2apiBridge
 	quickActionsOnce     sync.Once
 	quickActionsInstance string
@@ -214,6 +215,8 @@ type confirmation struct {
 	pickerOptions                   []resumePickerOption
 	pinnedSessions                  map[string]struct{}
 	models                          []omp.ModelRole
+	thinkingModel                   omp.Model
+	thinkingAdvertised              bool
 	bindings                        []store.BindingListEntry
 	bindingsOld                     bool
 	deleteBot                       int64
@@ -245,6 +248,7 @@ const (
 type taskState struct {
 	active, activeReplyTo int64
 	owner                 int64
+	rootEpoch             uint64
 	awaitingContinuation  bool
 	busy                  bool
 	askCancelReceipt      bool
@@ -302,6 +306,7 @@ type worker struct {
 	sessionRuntimeStarting atomic.Bool
 	launchArgs             []string
 	configuredThinking     string
+	plan                   planGuard
 	modelFallbackNoticeID  uint64
 	binding                store.Binding
 	startIntent            *store.StartIntent
@@ -378,6 +383,7 @@ type worker struct {
 	albumSuppressed        map[albumKey]time.Time
 	background             sync.WaitGroup
 	controlOp              controlOperation
+	nameStopDeadline       time.Time
 	statusReleaseClientID  uint64
 	sessionOp              sessionOperation
 	lastActivity           time.Time
@@ -432,6 +438,7 @@ type worker struct {
 
 type terminalAssistant struct {
 	StopReason                 string
+	SchemaFailed               bool
 	ErrorMessage               string
 	ErrorClassificationMessage string
 	ErrorStatus                int
@@ -477,6 +484,7 @@ type progressState struct {
 	EarlierTools int
 	Retrying     bool
 	Thinking     thinkingPreview
+	Todo         todoProgress
 	NativeStatus string
 }
 
@@ -563,6 +571,8 @@ type rpcEvent struct {
 	ThinkingLevel         string          `json:"thinkingLevel"`
 	Configured            *string         `json:"configured"`
 	Title                 string          `json:"title"`
+	Approval              bool            `json:"approval"`
+	PlanFilePath          string          `json:"planFilePath"`
 	Message               json.RawMessage `json:"message"`
 	Text                  string          `json:"text"`
 	Options               []string        `json:"options"`
@@ -595,6 +605,7 @@ type message struct {
 	Usage                      *messageUsage   `json:"usage"`
 	Content                    json.RawMessage `json:"content"`
 	StopReason                 string          `json:"stopReason"`
+	StopDetails                json.RawMessage `json:"stopDetails"`
 	ErrorMessage               string          `json:"errorMessage"`
 	ErrorClassificationMessage string          `json:"errorClassificationMessage"`
 	ErrorStatus                int             `json:"errorStatus"`
@@ -647,10 +658,12 @@ var botCommands = []bridgeCommand{
 	{Command: "model", Usage: "[provider/model]", Description: i18n.Msg.ChooseCycleRoleModelProviderModel, Detail: i18n.Msg.HelpModel},
 	{Command: "thinking", Description: i18n.Msg.ChooseThinkingLevelSession, Detail: i18n.Msg.HelpThinking},
 	{Command: "fast", Usage: "[on|ultra|off]", Description: i18n.Msg.ToggleNativeFastMode, Detail: i18n.Msg.HelpFast},
-	{Command: "goal", Usage: "[objective|status|resume|off|drop]", Description: i18n.Msg.GoalCommand, Detail: i18n.Msg.HelpGoal},
+	{Command: "goal", Usage: "[objective|set|show|status|pause|resume|budget|off|drop]", Description: i18n.Msg.GoalCommand, Detail: i18n.Msg.HelpGoal},
+	{Command: "guided_goal", Usage: "[brief]", Description: i18n.Msg.GuidedGoalCommand},
+	{Command: "loop", Usage: "<count|duration> <prompt> | off", Description: i18n.Msg.LoopCommand, Detail: i18n.Msg.HelpLoop},
 	{Command: "move", Usage: "<path>", Description: i18n.Msg.MoveCurrentSessionWorkspace, Detail: i18n.Msg.HelpMove},
 	{Command: "compact", Description: i18n.Msg.CompactContextWhileIdle, Detail: i18n.Msg.HelpCompact},
-	{Command: "handoff", Usage: "[instructions]", Description: i18n.Msg.RunNativeHandoffHandoffInstructions, Detail: i18n.Msg.HelpHandoff},
+	{Command: "handoff", Usage: "[--local|instructions]", Description: i18n.Msg.RunNativeHandoffHandoffInstructions, Detail: i18n.Msg.HelpHandoff},
 	{Command: "migrate", Usage: "[recover (old|<id>|<file>)]", Description: i18n.Msg.MigrateContextMigrateRecoverOldSessionIdSessionFile, Detail: i18n.Msg.HelpMigrate},
 	{Command: "lang", Usage: "[en|zh]", Description: i18n.Msg.Language.CommandDescription, Detail: i18n.Msg.HelpLang},
 	{Command: "help", Usage: "[command]", Description: i18n.Msg.CommandHelp, Detail: i18n.Msg.HelpHelp},
@@ -793,6 +806,7 @@ func Run(ctx context.Context, cfg config.Config, db *store.Store, logs *logging.
 				if m == nil || !cfg.Authorized(user, m.Chat.ID) {
 					err = db.AcceptIgnored(u.UpdateID)
 				} else {
+					b.sanitizeInboxUpdate(&u)
 					var raw []byte
 					raw, err = json.Marshal(u)
 					if err == nil {
@@ -1436,6 +1450,9 @@ func (w *worker) beginTask(q queued) {
 	w.providerUsage.target = 0
 	w.uiSelection = nativeSelectionReceipt{}
 	w.taskState = taskState{active: q.id, activeReplyTo: q.replyTo, owner: q.user, busy: true, activeInputKind: q.kind}
+	if w.client != nil {
+		w.rootEpoch = w.client.CommandCatalog().Epoch
+	}
 	w.activeAttachmentDir = q.directory
 	w.rootRequestID = ""
 	w.turn++
@@ -1443,10 +1460,11 @@ func (w *worker) beginTask(q queued) {
 }
 
 func (w *worker) clearTask() {
+	w.plan.refresh = w.plan.tracked && w.taskActive()
 	if w.pendingSubmission != nil && w.pendingSubmission.q.id == w.active {
 		w.pendingSubmission = nil
 	}
-	if w.steerFence.goal != nil {
+	if w.steerFence.goal != nil || w.steerFence.run != nil {
 		w.clearSteerFence()
 	}
 	w.cancelDeferredSteers()
@@ -1476,6 +1494,7 @@ func (w *worker) beginControlOperation(kind controlOperation) { w.controlOp = ki
 
 func (w *worker) endControlOperation() {
 	w.controlOp = controlNone
+	w.nameStopDeadline = time.Time{}
 	w.modelMenuID = 0
 }
 
@@ -1569,6 +1588,10 @@ func (w *worker) releaseIdleRuntime(now time.Time) {
 	if w.statusReleaseClientID != 0 || w.b.cfg.IdleTimeout <= 0 || !w.canReleaseRuntime() || w.lastActivity.IsZero() || now.Sub(w.lastActivity) < w.b.cfg.IdleTimeout || !w.sessionDurable() {
 		return
 	}
+	if w.plan.supported || w.plan.tracked {
+		w.checkPlanState(now, true)
+		return
+	}
 	w.releaseRuntimeWithReason(true, "idle")
 }
 
@@ -1618,6 +1641,7 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 }
 
 func (w *worker) runtimeStopped() {
+	w.plan = planGuard{}
 	w.rpcEventsConsumed = 0
 	w.rpcLastAgentStart = 0
 	w.externalAssistant = ""
@@ -1625,7 +1649,7 @@ func (w *worker) runtimeStopped() {
 	w.externalTurn = false
 	w.pendingSubmission = nil
 	w.cancelGoalCommand()
-	w.cancelStatusForGoalStop()
+	w.cancelStatusForControl()
 	w.cancelHostRequests()
 	w.cancelAutoSessionName()
 	w.autoSessionNameFence = nil
@@ -1726,6 +1750,10 @@ func (w *worker) releaseRuntimeWithReason(releaseSlot bool, reason string) {
 	w.cancelSteerProbe()
 	w.sessionRuntimeStarting.Store(false)
 	w.sessionRuntimeActive.Store(false)
+	// A control-only restore has no live logical binding to retain the claim.
+	if !w.binding.Running && !w.migrationLocked() {
+		w.releaseSession()
+	}
 }
 
 func (w *worker) releaseRuntime(releaseSlot bool) {
@@ -1754,13 +1782,17 @@ func (w *worker) ensureRuntime() (*omp.Client, error) {
 	if w.migrationLocked() {
 		return nil, newMessageError(i18n.Msg.SessionMigrationUnresolvedUseMigrateRecoverRecoverExplicitly)
 	}
+	// A closed binding may have a temporary research-control client only.
+	if !w.binding.Running {
+		return nil, newMessageError(i18n.Msg.NoInstanceRunningConversationStartNewNameProjectPath)
+	}
 	if client, ok := w.runtimeClient(); ok {
 		return client, nil
 	}
 	if w.runtime == runtimeStarting {
 		return nil, newMessageError(i18n.Msg.OMPStartingTryAgainAfterReady)
 	}
-	if !w.binding.Running || w.binding.Session == "" || !filepath.IsAbs(w.binding.Session) || !filepath.IsAbs(w.binding.Workspace) {
+	if w.binding.Session == "" || !filepath.IsAbs(w.binding.Session) || !filepath.IsAbs(w.binding.Workspace) {
 		return nil, newMessageError(i18n.Msg.NoInstanceRunningConversationStartNewNameProjectPath)
 	}
 	w.beginRuntimeResume()
@@ -1850,6 +1882,7 @@ func (w *worker) run() {
 		defer w.beginConsumerPhase("tick", "on_tick").end()
 		now := time.Now()
 		w.goalStopTimedOut(now)
+		w.nameStopTimedOut(now)
 		w.expireStartIntent(now)
 		w.typing()
 		w.flushPreview()
@@ -2089,7 +2122,7 @@ func (w *worker) operationFinished(result operationResult) {
 		w.researchSettlementFinished(result)
 		return
 	}
-	if result.kind == "goal_state" || result.kind == "goal_drop" {
+	if result.kind == "goal_state" || result.kind == "goal_drop" || result.kind == "goal_control" {
 		w.goalCommandFinished(result)
 		return
 	}
@@ -2128,6 +2161,8 @@ func (w *worker) operationFinished(result operationResult) {
 		return
 	}
 	switch result.kind {
+	case "idle_plan":
+		w.idlePlanFinished(result)
 	case "goal_start":
 		w.goalStarted(result)
 	case "goal_pause":
@@ -2143,8 +2178,13 @@ func (w *worker) operationFinished(result operationResult) {
 			if err := json.Unmarshal(result.data, &response); err != nil {
 				uncertain = true
 			} else {
+				local, _ := result.meta.(bool)
+				if local && response == nil {
+					w.say(w.tr(i18n.Msg.HandoffLocalEmpty))
+					return
+				}
 				cancelled = response == nil
-				uncertain = cancelled
+				uncertain = cancelled || local && response.SavedPath == ""
 			}
 		}
 		if uncertain {
@@ -2244,7 +2284,7 @@ func (w *worker) operationFinished(result operationResult) {
 		}
 		w.statusCancel = nil
 		w.endControlOperation()
-		var state statusState
+		var state detailedStatusState
 		valid := result.err == nil && !result.cancelled && json.Unmarshal(result.data, &state) == nil
 		if mode, ok := result.meta.(*statusModeResult); ok && mode != nil && mode.sessionID != "" {
 			catalog := w.client.CommandCatalog()
@@ -2262,12 +2302,23 @@ func (w *worker) operationFinished(result operationResult) {
 		}
 		if state.SessionID == w.binding.SessionID {
 			state.ConfiguredThinking = w.configuredThinking
+			if state.PlanModeEnabled.Present {
+				w.plan.supported = true
+			}
+			if state.PlanModeEnabled.Value != nil && !w.taskActive() {
+				w.trackPlan(*state.PlanModeEnabled.Value)
+			}
+		}
+		// A temporary /status process also needs positive evidence that Plan is off.
+		if w.plan.supported && (state.SessionID != w.binding.SessionID || state.PlanModeEnabled.Value == nil || *state.PlanModeEnabled.Value) {
+			w.statusReleaseClientID = 0
 		}
 		research := w.researchStatus()
 		w.releaseStatusRuntime(result, true)
 		home, _ := os.UserHomeDir()
 		w.say(formatRuntimeStatus(w.b.language(), state, w.binding.Workspace, w.sessionID, home, len(w.queue), time.Since(w.lastActivity), w.runtime == runtimeConnected) + w.statusArgsPreset() + research)
 	case "name":
+		w.nameStopDeadline = time.Time{}
 		if w.controlOp == controlName {
 			w.endControlOperation()
 		}
@@ -2417,7 +2468,7 @@ func (w *worker) failed() {
 		return
 	}
 	goal := w.steerFence.goal
-	if goal == nil {
+	if !w.managedRun() {
 		w.flushReplyStatus()
 	}
 	if w.ctx.Err() != nil {
@@ -2445,15 +2496,14 @@ func (w *worker) failed() {
 		w.retireResearch(w.tr(i18n.Msg.OmpExitedDuringAutoresearchTaskOutcomeUncertainWillNot))
 		return
 	}
+	if w.managedRun() && w.replyStatus.pending != nil {
+		// Teardown commits the confirmed reply without clearing the queue.
+		w.releaseRuntimeWithReason(true, "failure")
+		w.endControlOperation()
+		w.completeSessionOperation()
+		return
+	}
 	if goal != nil {
-		if w.replyStatus.pending != nil {
-			// Teardown commits the confirmed reply without clearing the
-			// independent queue or reporting the confirmed goal as uncertain.
-			w.releaseRuntimeWithReason(true, "failure")
-			w.endControlOperation()
-			w.completeSessionOperation()
-			return
-		}
 		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		return
 	}
@@ -2514,7 +2564,7 @@ func (w *worker) stop() {
 	if !w.consumeFinalAction() {
 		return
 	}
-	if w.goalCommand != nil && !w.goalCommand.dropping {
+	if w.goalCommand != nil && !w.goalCommand.mutating() {
 		w.cancelGoalCommand()
 	}
 	w.cancelDeferredSteers()
@@ -2554,14 +2604,14 @@ func (w *worker) stop() {
 		w.disableResearch(0)
 		return
 	}
-	if w.steerFence.goal != nil {
+	if w.steerFence.goal != nil || w.loopRunning() {
 		w.requestAbort(w.tr(i18n.Msg.AbortRequestedQueuedPromptsCleared))
 		return
 	}
 	if w.handleResearchStop() {
 		return
 	}
-	if w.steerFence.active {
+	if w.steerFence.active && w.steerFence.run == nil {
 		w.stopSteeredRoot()
 		return
 	}
@@ -2569,7 +2619,7 @@ func (w *worker) stop() {
 }
 
 func (w *worker) stopActiveTask() {
-	if w.goalCommand != nil && !w.goalCommand.dropping {
+	if w.goalCommand != nil && !w.goalCommand.mutating() {
 		w.cancelGoalCommand()
 	}
 	w.cancelDeferredSteers()
@@ -2580,18 +2630,26 @@ func (w *worker) stopActiveTask() {
 		w.stopNativeControl(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
 		return
 	}
-	if w.steerFence.goal != nil {
+	if w.steerFence.goal != nil || w.loopRunning() {
 		w.requestAbort(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
 		return
 	}
 	if w.handleResearchStop() {
 		return
 	}
-	if w.steerFence.active {
+	if w.steerFence.active && w.steerFence.run == nil {
 		w.stopSteeredRoot()
 		return
 	}
 	w.requestAbort(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
+}
+
+// A naming RPC can hold the mutation lane. Bound the wait for Stop even
+// when there is no Goal owner with its own ACK cutoff and deadline.
+func (w *worker) nameStopTimedOut(now time.Time) {
+	if !w.nameStopDeadline.IsZero() && !now.Before(w.nameStopDeadline) {
+		w.retireTaskRuntime(w.tr(i18n.Msg.AbortOutcomeUncertainActiveTaskWillNotReplayedAutomatically))
+	}
 }
 
 func (w *worker) requestAbort(notice string) {
@@ -2600,12 +2658,8 @@ func (w *worker) requestAbort(notice string) {
 		return
 	}
 	goal := w.steerFence.goal
-	if goal != nil {
-		w.cancelStatusForGoalStop()
-	}
-	// A goal Stop may wait for naming on the RPC lane, but its deadline
-	// starts now. The name result must not release controlAbort.
-	if w.controlInProgress() && (goal == nil || w.controlOp != controlName) {
+	// Let a submitted name change finish on its lane without losing Stop.
+	if w.controlInProgress() && !w.stopCanWaitForName() {
 		w.say(w.tr(i18n.Msg.SessionOperationStillLoading))
 		return
 	}
@@ -2613,6 +2667,9 @@ func (w *worker) requestAbort(notice string) {
 	if !connected {
 		w.say(w.tr(i18n.Msg.AbortRequestFailed))
 		return
+	}
+	if goal == nil && w.controlOp == controlName {
+		w.nameStopDeadline = time.Now().Add(idleProbeTimeout)
 	}
 	revokedHostRequests := len(w.hostRequests) != 0
 	w.cancelPendingHostRequests()
@@ -2686,7 +2743,7 @@ func (w *worker) startOrderedOperation(kind string, client *omp.Client, call fun
 }
 
 func (w *worker) enqueueRPCOperation(kind string, client *omp.Client, request rpcOperation, active int64, message string, metadata ...any) {
-	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state" || kind == "busy_state"
+	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state" || kind == "busy_state" || kind == "idle_plan"
 	var operationMeta any
 	if len(metadata) != 0 {
 		operationMeta = metadata[0]
@@ -2722,7 +2779,7 @@ func (w *worker) enqueueRPCOperation(kind string, client *omp.Client, request rp
 	if len(metadata) > 0 {
 		request.meta = metadata[0]
 	}
-	if kind == "reply_usage" {
+	if kind == "reply_usage" || kind == "idle_plan" {
 		// Metadata refresh must not keep an otherwise idle runtime alive.
 		w.resetIdleProbe()
 	} else {
@@ -3221,7 +3278,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	defer w.beginConsumerPhase("runtime", "initialize_runtime").end()
 	w.initMedia()
 	ctx, cancel := context.WithTimeout(w.ctx, 15*time.Second)
-	info, e := c.SessionInfo(ctx)
+	info, e := c.StartupInfo(ctx)
 	cancel()
 	if e != nil {
 		w.logRuntimeEvent(slog.LevelError, "runtime_identity_invalid", "failure", "runtime session identity unavailable", "")
@@ -3265,7 +3322,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	}
 	if w.argsResuming {
 		ctx, cancel = context.WithTimeout(w.ctx, 30*time.Second)
-		_, e = c.SetModelRole(ctx, "default")
+		_, info.Thinking, e = c.SetModelRole(ctx, "default")
 		cancel()
 		if e != nil {
 			w.closeFailedStart()
@@ -3273,7 +3330,7 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		}
 	}
 	ctx, cancel = context.WithTimeout(w.ctx, 3*time.Second)
-	configuredThinking, thinkingErr := c.ConfiguredThinking(ctx)
+	configuredThinking, thinkingErr := c.ResolveThinking(ctx, info.Thinking)
 	cancel()
 	if thinkingErr != nil {
 		if c.Stopping() {
@@ -3292,8 +3349,8 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	binding := store.Binding{Bot: w.b.bot.ID, Chat: w.key.chat, Thread: w.key.thread, Workspace: info.CWD, Session: info.File, SessionID: info.ID, Generation: nextGeneration, LastUsedAt: old.LastUsedAt, Running: true}
 	binding.AutoSessionNamePending = !resume && !w.restoring && w.b.cfg.AutoSessionName
 
-	w.b.sessionMu.Lock()
 	if w.runtimeResuming {
+		w.b.sessionMu.Lock()
 		binding = old
 		if continuation {
 			// Keep the binding on the continuation omp actually opened.
@@ -3301,16 +3358,21 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 			binding.SessionID = info.ID
 			e = w.b.db.Save(binding)
 		}
+		w.b.sessionMu.Unlock()
 	} else {
-		e = w.b.commitStartWithArgs(w.key, binding, launch.index)
+		e = w.b.commitStartWithArgs(w.key, binding, launch.index, old)
 	}
-	w.b.sessionMu.Unlock()
 	if e != nil {
 		w.b.storeLog.Error("session binding persistence failed", "event", "binding_write_failed", "reason", "commit_start", "error_kind", "persistence")
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.FailedSaveSessionBindingInstanceClosed)
 	}
 	w.binding = binding
+	planReady := w.initRuntimePlan(info.PlanSnapshot, resume)
+	if !planReady {
+		w.closeFailedStart()
+		return w.tr(i18n.Msg.FailedReadSessionState)
+	}
 	w.configuredThinking = configuredThinking
 	w.startIntent = nil
 	w.lastPreview = ""
@@ -3379,6 +3441,7 @@ func (w *worker) announceDefaultModelFallback(client *omp.Client) {
 	w.say(w.tr(i18n.Msg.Session.DefaultModelFallback))
 }
 func (w *worker) handle(in incoming) {
+	w.plan.announced = false
 	phase := "input"
 	if in.callback != nil {
 		phase = "callback"
@@ -3429,7 +3492,7 @@ func (w *worker) handle(in incoming) {
 	}
 	w.cancelAutoSessionName()
 	w.cancelArgsApply(true)
-	if w.steerFence.goal == nil || w.replyStatus.pending == nil {
+	if !w.managedRun() || w.replyStatus.pending == nil {
 		w.flushReplyStatus()
 	}
 	w.statusReleaseClientID = 0
@@ -3462,6 +3525,11 @@ func (w *worker) handle(in incoming) {
 			w.collectAlbum(in)
 			return
 		}
+		if w.researchRestorePending() {
+			w.mark(in.id, store.InboxCancelled)
+			w.say(w.tr(i18n.Msg.SessionOperationStillLoading))
+			return
+		}
 		if _, err := w.ensureRuntime(); err != nil {
 			if w.ctx.Err() != nil {
 				return
@@ -3475,6 +3543,10 @@ func (w *worker) handle(in incoming) {
 			if w.mark(in.id, "cancelled") {
 				w.log.Warn("task queue rejected", "event", "queue_rejected", "inbox_id", in.id, "reason", "worker_queue_full")
 			}
+			return
+		}
+		if w.plan.reset {
+			w.rejectPlanInput(in.id)
 			return
 		}
 		w.queueMedia(in)
@@ -3513,6 +3585,9 @@ func (w *worker) handleSlash(in incoming, text string) {
 		w.mark(in.id, store.InboxCancelled)
 		return
 	}
+	if cmd == "/guided-goal" {
+		cmd = "/guided_goal"
+	}
 	if !knownBridgeCommand(cmd) {
 		w.routeSlashInput(in, text, false)
 		return
@@ -3520,6 +3595,14 @@ func (w *worker) handleSlash(in incoming, text string) {
 	arg := slashCommandArguments(tail)
 	if cmd == "/goal" {
 		w.handleGoalCommand(in, arg)
+		return
+	}
+	if cmd == "/guided_goal" {
+		w.beginGoalOperation(in, "guided", strings.TrimSpace("/guided-goal "+arg))
+		return
+	}
+	if cmd == "/loop" {
+		w.handleLoop(in, arg)
 		return
 	}
 	if cmd == "/fast" {
@@ -3548,7 +3631,17 @@ func (w *worker) handleSlash(in incoming, text string) {
 			w.mark(in.id, "done")
 			return
 		}
-		w.enqueuePrompt(in, arg)
+		if managedCommand(arg, w.b.bot.Username) {
+			w.mark(in.id, store.InboxCancelled)
+			w.say(w.tr(i18n.Msg.ManagedDirect))
+			return
+		}
+		if planChoice(arg, w.b.bot.Username) != "" {
+			// Quoting a message must not turn a mode switch into model text.
+			w.enqueuePreparedPrompt(in, arg, arg)
+		} else {
+			w.enqueuePrompt(in, arg)
+		}
 		return
 	}
 	if !w.mark(in.id, "submitted") {
@@ -3690,6 +3783,15 @@ func (w *worker) handleSlash(in incoming, text string) {
 	}
 }
 func (w *worker) handoff(instructions string) {
+	local := instructions == "--local"
+	if !local {
+		for _, word := range strings.FieldsFunc(instructions, slashCommandWhitespace) {
+			if word == "--local" || strings.HasPrefix(word, "--local=") {
+				w.say(w.commandUsage("handoff"))
+				return
+			}
+		}
+	}
 	if w.sessionControlBusy() || len(w.queue) != 0 {
 		w.say(w.tr(i18n.Msg.WaitCurrentTaskQueueFinishBeforeHandoff))
 		return
@@ -3703,14 +3805,16 @@ func (w *worker) handoff(instructions string) {
 		return
 	}
 	var fields map[string]any
-	if instructions != "" {
+	if local {
+		fields = map[string]any{"local": true}
+	} else if instructions != "" {
 		fields = map[string]any{"customInstructions": instructions}
 	}
 	w.beginSessionOperation(sessionOperationHandoff)
 	w.touchActivity()
 	w.startOperation("handoff", client, func(ctx context.Context) (json.RawMessage, error) {
 		return client.Call(ctx, "handoff", fields)
-	}, 0, "")
+	}, 0, "", local)
 	w.say(w.tr(i18n.Msg.HandoffRequested))
 }
 func (w *worker) status() {
@@ -3772,7 +3876,7 @@ func (w *worker) status() {
 	}
 }
 
-func (w *worker) cancelStatusForGoalStop() {
+func (w *worker) cancelStatusForControl() {
 	if w.statusCancel == nil {
 		return
 	}
@@ -3815,6 +3919,9 @@ func (w *worker) dispatch() {
 	defer w.beginConsumerPhase("dispatch", "dispatch").end()
 	defer w.dispatchAutoSessionName()
 	w.dispatchDeferredSteers()
+	if w.plan.refresh && !w.taskActive() && !w.sessionControlBusy() && w.client != nil {
+		w.checkPlanState(time.Now(), false)
+	}
 	if !w.canDispatch() {
 		return
 	}
@@ -3824,10 +3931,20 @@ func (w *worker) dispatch() {
 		w.say(w.errorText(err))
 		return
 	}
+	if w.plan.reset {
+		// Lazy resume may have discovered the reset after admission. Never
+		// keep these inputs for replay after the user has chosen a mode.
+		w.clearQueue()
+		return
+	}
 	if w.queue[0].preparing {
 		return
 	}
 	if !w.nativeCommandDispatchReady(client) {
+		return
+	}
+	if w.plan.refresh && w.queue[0].nativeName == "autoresearch" {
+		// Starting admission would invalidate the pending Plan snapshot.
 		return
 	}
 	if !w.researchDispatchReady(client) {
@@ -3838,6 +3955,28 @@ func (w *worker) dispatch() {
 	}
 	w.invalidateResearchAdmission()
 	q := w.queue[0]
+	planning := w.planCommand(q) && client.CommandCatalog().HasBuiltinCommand("plan")
+	choice := w.queuePlanChoice(q)
+	if planning && w.research.enabled || w.plan.tracked && q.nativeName == "autoresearch" && !w.research.enabled {
+		if choice != "" {
+			w.clearQueue()
+		} else {
+			w.cancelQueuedTask(q.id)
+		}
+		w.say(w.tr(i18n.Msg.PlanConflict))
+		return
+	}
+	// Preserve queue order, but don't let a local prompt ACK release later
+	// work. OMP also acknowledges commands that refused the mode change.
+	if choice != "" {
+		tracked := w.trackPlan(true)
+		if !tracked {
+			return
+		}
+		w.removeQueued(q.id)
+		w.beginNativeControl(incoming{id: q.id}, choice)
+		return
+	}
 	inline, fits := promptInlineCount(q.text, q.images, client.FrameLimit())
 	w.queue[0] = queued{}
 	w.queue = w.queue[1:]
@@ -3853,12 +3992,24 @@ func (w *worker) dispatch() {
 		clear(q.images[inline:])
 		q.images = q.images[:inline]
 	}
+	if planning {
+		tracked := w.trackPlan(true)
+		if !tracked {
+			w.mark(q.id, store.InboxCancelled)
+			w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
+			return
+		}
+	}
 	if !w.submit(q) {
 		w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
 		return
 	}
 	w.pendingSubmission = &pendingSubmission{q: q}
 	w.beginRootSubmission(q)
+	w.sendRootPrompt(client, q, nil, 0)
+}
+
+func (w *worker) sendRootPrompt(client *omp.Client, q queued, admission *goalCommand, through uint64) {
 	fields := map[string]any{"message": q.text}
 	if len(q.images) > 0 {
 		fields["images"] = q.images
@@ -3870,6 +4021,11 @@ func (w *worker) dispatch() {
 		kind = "native_prompt"
 	}
 	w.startOrderedOperation(kind, client, func(ctx context.Context) (json.RawMessage, uint64, error) {
+		if admission != nil {
+			return client.CallGuarded(ctx, requestID, "prompt", fields, func() error {
+				return admission.checkSubmission(client, through)
+			})
+		}
 		return client.CallWithIDAndEventBoundary(ctx, requestID, "prompt", fields)
 	}, q.id, "")
 }
@@ -3886,6 +4042,10 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 			w.failPendingSubmission()
 			return
 		}
+	}
+	if w.steerFence.run != nil && result.err != nil {
+		w.nativeRunSubmissionFailed(result.err, p)
+		return
 	}
 	if w.steerFence.active && result.err != nil {
 		w.retireTaskRuntime(w.tr(i18n.Msg.Task.SubmissionUncertain))
@@ -3913,8 +4073,12 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 		return
 	}
 	if p != nil {
+		client := w.client
 		for _, raw := range p.held {
 			w.processEvent(raw, w.rpcEventsConsumed < result.events)
+			if w.client != client {
+				return
+			}
 		}
 		// A correlated local result or a post-ACK terminal event can finish
 		// the root before the actor handles the acknowledgment itself.
@@ -3939,6 +4103,10 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 		AgentInvoked *bool `json:"agentInvoked"`
 	}
 	if json.Unmarshal(result.data, &response) == nil && response.AgentInvoked != nil && !*response.AgentInvoked {
+		if w.steerFence.run != nil {
+			w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
+			return
+		}
 		if result.kind == "native_prompt" {
 			w.finishLocalCommandSubmission()
 			return
@@ -4170,12 +4338,20 @@ func (w *worker) enqueueReviewPrompt(in incoming, review string) {
 }
 
 func (w *worker) enqueuePreparedPrompt(in incoming, prompt, displayText string) {
+	if w.plan.reset {
+		w.rejectPlanInput(in.id)
+		return
+	}
 	if _, err := w.ensureRuntime(); err != nil {
 		if w.ctx.Err() != nil {
 			return
 		}
 		w.say(w.errorText(err))
 		w.mark(in.id, "done")
+		return
+	}
+	if w.plan.reset {
+		w.rejectPlanInput(in.id)
 		return
 	}
 	if w.pendingInputFull() {
@@ -4800,12 +4976,14 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	if e.Type == "agent_start" {
 		w.rpcLastAgentStart = w.rpcEventsConsumed
 	}
-	if goal := w.steerFence.goal; goal != nil && !w.goalOwnsEvent(goal, e) {
-		return
+	if goal := w.steerFence.goal; goal != nil && (!beforeAck || e.Type == "prompt_result") {
+		owned := w.goalOwnsEvent(goal, e)
+		if !owned {
+			return
+		}
 	}
-	if c := w.goalCommand; c != nil && c.dropping && c.dropEvent == 0 && e.Type == "goal_updated" &&
-		e.Goal != nil && e.Goal.ID == c.dropID && e.Goal.Status == "dropped" {
-		c.dropEvent = w.rpcEventsConsumed
+	if c := w.goalCommand; c != nil && e.Type == "goal_updated" {
+		c.observeGoalUpdate(e.Goal, w.rpcEventsConsumed)
 	}
 	if w.captureSub2apiRequest(e) {
 		return
@@ -4819,6 +4997,10 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	// Only uncorrelated turn events use the wire boundary. Native command
 	// output and request-correlated prompt_result can precede the ACK.
 	if beforeAck || w.externalTurn {
+		rejected := w.rejectForeignPlan(e)
+		if rejected {
+			return
+		}
 		handled := w.externalTurnEvent(e, beforeAck)
 		if handled {
 			return
@@ -4826,6 +5008,16 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	}
 	if w.replyStatusEvent(e) {
 		return
+	}
+	if run := w.steerFence.run; run != nil {
+		if !w.goalSessionCurrent(run.session, run.epoch) {
+			w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
+			return
+		}
+		if run.op == "loop" && !run.started && w.controlOp != controlAbort && w.rootDropped(e) {
+			w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
+			return
+		}
 	}
 	if assistantContinuationEvent(e) && !w.flushStagedAssistant() {
 		return
@@ -4856,11 +5048,7 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	case "command_output":
 		w.nativeCommandOutput(e.Text)
 	case "thinking_level_changed":
-		if e.Configured != nil {
-			w.configuredThinking = *e.Configured
-		} else {
-			w.configuredThinking = e.ThinkingLevel
-		}
+		w.configuredThinking = configuredThinkingEvent(e)
 	case "available_commands_update":
 		w.commandCatalogUpdated()
 	case "session_info_update":
@@ -4893,8 +5081,18 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		w.recordProgressToolPayload(e.ToolCallID, e.Type, raw)
 	case "tool_execution_end":
 		w.finishBatchTool(e, raw)
+		if e.ToolName == "goal" && !e.IsError && w.progress.ActiveTools[e.ToolCallID].Name == "goal" {
+			w.adoptToolGoal(raw)
+		}
+		if e.ToolName == "todo" && !e.IsError {
+			w.updateTodoProgress(e.Type, raw)
+		}
 		w.recordProgressToolPayload(e.ToolCallID, e.Type, raw)
 		w.endProgressTool(e.ToolCallID, e.IsError)
+	case "todo_updated", "todo_auto_clear":
+		if !beforeAck && !w.externalTurn {
+			w.updateTodoProgress(e.Type, raw)
+		}
 	case "message_start":
 		w.uiSelection = nativeSelectionReceipt{}
 	case "message_update":
@@ -4930,6 +5128,9 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			w.research.notices = 0
 		}
 		w.newSteeredRun()
+		if run := w.steerFence.run; run != nil {
+			run.started = true
+		}
 		if goal := w.steerFence.goal; goal != nil {
 			goal.started = true
 		}
@@ -4956,14 +5157,26 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		}
 		var m message
 		if json.Unmarshal(e.Message, &m) == nil {
-			w.recordHostBatch(m)
-			if !w.acceptAssistantMessage(m, true, false) {
+			if m.Role == "toolResult" {
+				w.updateTodoProgress(e.Type, e.Message)
+			}
+			if !m.schemaFailed() {
+				w.recordHostBatch(m)
+			}
+			accepted := w.acceptAssistantMessage(m, true, false)
+			if !accepted {
 				return
 			}
 			w.assistantDelivery.messages++
 		}
 	case "agent_end":
 		if !w.reconcileAssistantMessages(e) {
+			return
+		}
+		// Native schema recovery pauses the run, not the Telegram task. Do
+		// not start settlement or close a research round between attempts.
+		if e.IsTerminal != nil && !*e.IsTerminal && w.lastAssistant != nil && w.lastAssistant.SchemaFailed {
+			w.awaitTaskContinuation()
 			return
 		}
 		if w.research.root {
@@ -4974,7 +5187,7 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			}
 			return
 		}
-		if w.steerFence.goal != nil {
+		if w.steerFence.goal != nil || w.loopRunning() {
 			if e.IsTerminal != nil && !*e.IsTerminal && !w.queueYieldedAssistantTail(e) {
 				return
 			}
@@ -5014,6 +5227,10 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		}
 		if w.steerFence.active {
 			if e.AgentInvoked != nil && !*e.AgentInvoked {
+				if w.steerFence.run != nil {
+					w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
+					return
+				}
 				w.deferSteeredTerminal(e)
 			}
 			return
@@ -5034,7 +5251,14 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			}
 			w.finishTerminal(e)
 		}
+	case "loop_updated":
+		if w.loopRunning() && w.steerFence.terminalSeen {
+			w.refreshLoopProbe()
+		}
 	case "session_settled":
+		if w.loopRunning() {
+			w.refreshLoopProbe()
+		}
 		w.invalidateResearchSettlement()
 		w.probeResearchSettlement()
 		if w.steerFence.goal != nil && w.steerFence.probeCancel != nil {
@@ -5266,7 +5490,7 @@ func (w *worker) updateThinkingPreview(e rpcEvent) {
 }
 
 // Rebuild the current run from the full snapshot, not incremental deltas.
-// Each block must independently identify its text as a provider summary.
+// Each block must independently identify a provider summary or status titles.
 func visibleThinkingSummary(raw json.RawMessage, index *int, limit int) string {
 	if index == nil || *index < 0 {
 		return ""
@@ -5276,6 +5500,7 @@ func visibleThinkingSummary(raw json.RawMessage, index *int, limit int) string {
 		Content []struct {
 			Type     string
 			Summary  bool
+			Titles   bool
 			Thinking string
 		}
 	}
@@ -5290,7 +5515,7 @@ func visibleThinkingSummary(raw json.RawMessage, index *int, limit int) string {
 		if block.Type != "thinking" {
 			break
 		}
-		if !block.Summary {
+		if !block.Summary && !block.Titles {
 			continue
 		}
 		// Keep one newline between nonempty lines, including across blocks.
@@ -5408,6 +5633,13 @@ func (w *worker) renderProgress() string {
 		sections = append(sections, strings.Join(lines, "\n"))
 	}
 	text := strings.Join(sections, "\n\n")
+	if todo := w.progress.Todo; todo.total != 0 {
+		section := "\n\n" + w.tr(i18n.Msg.TodoProgress, todo.closed, todo.total) + todo.active
+		if cost := utf16Length(section); utf16Length(text)+cost <= maxProgressUnits {
+			text += section
+			detailBudget = max(0, detailBudget-cost)
+		}
+	}
 	if verbose && len(w.progress.RecentTools) > 0 {
 		rows := make([]string, 0, len(w.progress.RecentTools))
 		rowUnits := 0
@@ -5663,6 +5895,7 @@ func (w *worker) flushPreview() {
 			message, err = w.b.tg.Send(ctx, w.key.chat, w.key.thread, text, telegram.SendOptions{ReplyToMessageID: replyTo, Keyboard: keyboard})
 			if err == nil {
 				id = message.MessageID
+				w.b.previews.remember(w.key.chat, id)
 			}
 		} else {
 			err = w.b.tg.Edit(ctx, w.key.chat, id, text, keyboard)
@@ -6473,6 +6706,10 @@ func (w *worker) applyUI(e rpcEvent, client *omp.Client) {
 		c := confirmation{action: "ui", uiID: e.ID, uiClientID: client.ID(), method: e.Method, options: e.Options}
 		previous := w.uiSelection
 		w.uiSelection = nativeSelectionReceipt{}
+		planHandled := w.beginPlanApproval(e)
+		if planHandled {
+			return
+		}
 		if e.Method == "confirm" {
 			w.confirm(c, e.Title+"\n"+msg, []string{w.tr(i18n.Msg.Confirm), w.tr(i18n.Msg.Cancel)})
 			return

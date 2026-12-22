@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,22 +13,24 @@ import (
 )
 
 type modelSettings struct {
-	Model              omp.Model `json:"model"`
-	ThinkingLevel      string    `json:"thinkingLevel"`
-	ConfiguredThinking string    `json:"configuredThinking"`
-	IsStreaming        bool      `json:"isStreaming"`
-	IsCompacting       bool      `json:"isCompacting"`
+	Model              omp.Model            `json:"model"`
+	ThinkingLevel      string               `json:"thinkingLevel"`
+	ConfiguredThinking omp.ThinkingSelector `json:"configuredThinkingLevel"`
+	ThinkingLevels     json.RawMessage      `json:"thinkingLevels"`
+	IsStreaming        bool                 `json:"isStreaming"`
+	IsCompacting       bool                 `json:"isCompacting"`
 }
 
 type modelOperationRequest struct {
-	action    string
-	user      int64
-	messageID int64
-	role      string
-	provider  string
-	modelID   string
-	requested string
-	current   omp.Model
+	action             string
+	user               int64
+	messageID          int64
+	role               string
+	provider           string
+	modelID            string
+	requested          string
+	current            omp.Model
+	thinkingAdvertised bool
 }
 
 type modelSelectionResult struct {
@@ -42,10 +45,24 @@ type thinkingSelectionResult struct {
 	ThinkingUnavailable bool   `json:"thinkingUnavailable"`
 }
 
-func modelSelectionWithThinking(ctx context.Context, client *omp.Client, model omp.Model) (json.RawMessage, error) {
+func modelSelectionWithThinking(ctx context.Context, client *omp.Client, model omp.Model, verified *omp.ThinkingSelector) (json.RawMessage, error) {
 	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	configured, err := client.ConfiguredThinking(queryCtx)
+	// Role selection already verified the new model via get_state. A direct
+	// set_model returns only the model; never reuse its pre-switch selector.
+	if verified == nil {
+		raw, err := client.Call(queryCtx, "get_state", nil)
+		var state struct {
+			omp.ThinkingSnapshot
+			Model omp.Model `json:"model"`
+		}
+		if err != nil || json.Unmarshal(raw, &state) != nil || state.Model != model {
+			return json.Marshal(modelSelectionResult{Model: model, ThinkingUnavailable: true})
+		}
+		selector := state.ThinkingSelector()
+		verified = &selector
+	}
+	configured, err := client.ResolveThinking(queryCtx, *verified)
 	// The mutation is already confirmed; this optional read cannot undo it.
 	return json.Marshal(modelSelectionResult{Model: model, ConfiguredThinking: configured, ThinkingUnavailable: err != nil})
 }
@@ -137,11 +154,11 @@ func (w *worker) modelOperationFinished(result operationResult) {
 			w.startModelRoles(client, request)
 		case "model_select":
 			w.startOperation("model_set_role", client, func(ctx context.Context) (json.RawMessage, error) {
-				model, err := client.SetModelRole(ctx, request.role)
+				model, thinking, err := client.SetModelRole(ctx, request.role)
 				if err != nil {
 					return nil, err
 				}
-				return modelSelectionWithThinking(ctx, client, model)
+				return modelSelectionWithThinking(ctx, client, model, &thinking)
 			}, 0, "", request)
 		case "model_switch":
 			w.startOperation("model_set_model", client, func(ctx context.Context) (json.RawMessage, error) {
@@ -153,11 +170,20 @@ func (w *worker) modelOperationFinished(result operationResult) {
 				if err := json.Unmarshal(raw, &model); err != nil {
 					return nil, err
 				}
-				return modelSelectionWithThinking(ctx, client, model)
+				return modelSelectionWithThinking(ctx, client, model, nil)
 			}, 0, "", request)
 		case "thinking_picker":
 			w.showThinkingPickerReady(request.user, state)
 		case "thinking_select":
+			// A menu can outlive a model switch or a change to the effort ceiling.
+			// Never downgrade an advertised menu to the legacy fallback on click.
+			levels := state.thinkingOptions()
+			if state.Model != request.current || (request.thinkingAdvertised && state.ThinkingLevels == nil) ||
+				!slices.Contains(levels, request.requested) {
+				w.endControlOperation()
+				w.finishMenuOrSay(request.messageID, w.tr(i18n.Msg.ThinkingSelectionUnavailableOpenThinkingChooseAgain))
+				return
+			}
 			w.startOperation("model_set_thinking", client, func(ctx context.Context) (json.RawMessage, error) {
 				return client.Call(ctx, "set_thinking_level", map[string]any{"level": request.requested})
 			}, 0, "", request)
@@ -207,21 +233,23 @@ func (w *worker) modelOperationFinished(result operationResult) {
 			if err != nil {
 				return nil, err
 			}
-			var state modelSettings
+			var state struct {
+				omp.ThinkingSnapshot
+				ThinkingLevel string `json:"thinkingLevel"`
+			}
 			if err := json.Unmarshal(raw, &state); err != nil {
 				return nil, err
 			}
 			queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			configured, queryErr := client.ConfiguredThinking(queryCtx)
-			// The effective level is verified; the optional query cannot undo it.
+			configured, err := client.ResolveThinking(queryCtx, state.ThinkingSelector())
 			return json.Marshal(thinkingSelectionResult{
-				ThinkingLevel: state.ThinkingLevel, ConfiguredThinking: configured, ThinkingUnavailable: queryErr != nil,
+				ThinkingLevel: state.ThinkingLevel, ConfiguredThinking: configured, ThinkingUnavailable: err != nil,
 			})
 		}, 0, "", request)
 	case "model_verify_thinking":
 		var state thinkingSelectionResult
-		if json.Unmarshal(result.data, &state) != nil || state.ThinkingLevel == "" {
+		if json.Unmarshal(result.data, &state) != nil || !state.validResult() {
 			w.endControlOperation()
 			w.releaseRuntimeWithReason(true, "failure")
 			w.finishMenuOrSay(request.messageID, w.tr(i18n.Msg.OMPDidNotReportResultingThinkingLevelChangeCould))
@@ -230,9 +258,11 @@ func (w *worker) modelOperationFinished(result operationResult) {
 		w.endControlOperation()
 		w.touchBinding()
 		w.configuredThinking = state.ConfiguredThinking
-		text := w.tr(i18n.Msg.ThinkingLevel, menuText(state.ThinkingLevel, 32))
-		if state.ThinkingLevel != request.requested {
-			text = w.tr(i18n.Msg.ThinkingLevelOMPAdjustedRequestedLevel, menuText(state.ThinkingLevel, 32), request.requested)
+		text := w.tr(i18n.Msg.ThinkingLevel, state.ThinkingLevel)
+		if state.ConfiguredThinking == "auto" {
+			text = w.tr(i18n.Msg.ThinkingConfiguredEffective, state.ConfiguredThinking, w.effectiveThinkingText(state.ThinkingLevel))
+		} else if state.ThinkingLevel != request.requested && (request.requested != "auto" || state.ConfiguredThinking != "") {
+			text = w.tr(i18n.Msg.ThinkingLevelOMPAdjustedRequestedLevel, state.ThinkingLevel, request.requested)
 		}
 		stopping := client.Stopping()
 		if state.ThinkingUnavailable {
@@ -385,10 +415,65 @@ func (w *worker) switchModel(provider, id string) {
 	w.beginModelState(modelOperationRequest{action: "model_switch", provider: provider, modelID: id})
 }
 
+// Older runtimes did not advertise model-specific selectors.
 var thinkingLevels = [...]string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+
+func validEffectiveThinking(level string) bool {
+	return level != "auto" && omp.ValidThinkingSelector(level)
+}
+
+// Unlike get_state, the event omits configured when it equals thinkingLevel.
+func configuredThinkingEvent(e rpcEvent) string {
+	if e.Configured != nil {
+		if omp.ValidThinkingSelector(*e.Configured) {
+			return *e.Configured
+		}
+	} else if validEffectiveThinking(e.ThinkingLevel) {
+		return e.ThinkingLevel
+	}
+	return ""
+}
+
+func (s thinkingSelectionResult) validResult() bool {
+	// A sparse effort ladder can leave auto without a provisional level.
+	return validEffectiveThinking(s.ThinkingLevel) || (s.ThinkingLevel == "" && s.ConfiguredThinking == "auto")
+}
+
+func (w *worker) effectiveThinkingText(level string) string {
+	if level == "" {
+		return w.tr(i18n.Msg.Unavailable)
+	}
+	return level
+}
+
+func (s modelSettings) thinkingOptions() []string {
+	if s.ConfiguredThinking.Invalid() {
+		return nil
+	}
+	if s.ThinkingLevels == nil {
+		if !validEffectiveThinking(s.ThinkingLevel) {
+			return nil
+		}
+		return thinkingLevels[:]
+	}
+	// Only a missing field means legacy. An explicit [] means no dial, and
+	// malformed lists (including null) must not enable unsupported selectors.
+	var levels []string
+	if json.Unmarshal(s.ThinkingLevels, &levels) != nil || !omp.ValidThinkingSelectors(levels) {
+		return nil
+	}
+	if s.ThinkingLevel != "" && !validEffectiveThinking(s.ThinkingLevel) {
+		return nil
+	}
+	return levels
+}
 
 func (w *worker) thinkingLevelLabel(level string) string {
 	switch level {
+	case "auto":
+		return w.tr(i18n.Msg.ThinkingAuto)
+	case "persistent":
+		return w.tr(i18n.Msg.ThinkingPersistent)
 	case "off":
 		return w.tr(i18n.Msg.Off)
 	case "minimal":
@@ -413,30 +498,47 @@ func (w *worker) showThinkingPicker(user int64) {
 }
 
 func (w *worker) showThinkingPickerReady(user int64, state modelSettings) {
-	if state.ThinkingLevel == "" {
-		w.endControlOperation()
-		w.say(w.tr(i18n.Msg.OMPDidNotReportThinkingLevelSession))
+	w.endControlOperation()
+	levels := state.thinkingOptions()
+	if levels == nil {
+		if state.ThinkingLevels == nil && state.ThinkingLevel == "" {
+			w.say(w.tr(i18n.Msg.OMPDidNotReportThinkingLevelSession))
+		} else {
+			w.say(w.tr(i18n.Msg.FailedReadModelSettings))
+		}
 		return
 	}
-	labels := make([]string, 0, len(thinkingLevels)+1)
-	for _, level := range thinkingLevels {
+	if len(levels) == 0 {
+		w.configuredThinking = ""
+		w.say(w.tr(i18n.Msg.NoThinkingLevels))
+		return
+	}
+	// The title shows the effective level. Only star a configured choice,
+	// never the provisional level selected by auto.
+	w.configuredThinking = state.ConfiguredThinking.Or(w.configuredThinking)
+	current := w.configuredThinking
+	labels := make([]string, 0, len(levels)+1)
+	for _, level := range levels {
 		label := w.thinkingLevelLabel(level)
-		if level == state.ThinkingLevel {
+		if level == current {
 			label = "* " + label
 		}
 		labels = append(labels, label)
 	}
 	labels = append(labels, w.tr(i18n.Msg.Cancel))
-	w.endControlOperation()
-	w.confirm(confirmation{action: "thinking", method: "select", user: user, options: thinkingLevels[:]},
-		w.tr(i18n.Msg.ChooseThinkingLevelCurrentEffectiveLevelOMPMayAdjust, menuText(state.ThinkingLevel, 32)), labels)
+	w.confirm(confirmation{
+		action: "thinking", method: "select", user: user, options: levels,
+		thinkingModel: state.Model, thinkingAdvertised: state.ThinkingLevels != nil,
+	}, w.tr(i18n.Msg.ChooseThinkingLevelCurrentEffectiveLevelOMPMayAdjust, w.effectiveThinkingText(state.ThinkingLevel)), labels)
 }
 
 func (w *worker) selectThinking(c confirmation, index int) {
-	if index < 0 || index >= len(c.options) {
+	if index < 0 || index >= len(c.options) || !omp.ValidThinkingSelector(c.options[index]) {
 		w.finishMenu(c.messageID, w.tr(i18n.Msg.ThinkingSelectionUnavailableOpenThinkingChooseAgain))
 		return
 	}
-	requested := c.options[index]
-	w.beginModelState(modelOperationRequest{action: "thinking_select", messageID: c.messageID, requested: requested})
+	w.beginModelState(modelOperationRequest{
+		action: "thinking_select", messageID: c.messageID, requested: c.options[index],
+		current: c.thinkingModel, thinkingAdvertised: c.thinkingAdvertised,
+	})
 }

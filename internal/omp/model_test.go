@@ -63,7 +63,7 @@ func fixtureModelCommand(command map[string]any) bool {
 		if mode == "mismatch" {
 			id = "wrong"
 		}
-		reply(map[string]any{"model": Model{Provider: "fixture", ID: id}})
+		reply(map[string]any{"model": Model{Provider: "fixture", ID: id}, "thinkingLevel": "high", "configuredThinkingLevel": "auto"})
 		return true
 	}
 	if command["type"] != "prompt" || command["message"] != "/model @slow" {
@@ -235,9 +235,9 @@ func TestSetModelRoleVerifiesStateAndPreservesUnrelatedOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	model, err := client.SetModelRole(context.Background(), "slow")
-	if err != nil || model != (Model{Provider: "fixture", ID: "family/deep"}) {
-		t.Fatalf("model = %#v, error = %v", model, err)
+	model, thinking, err := client.SetModelRole(context.Background(), "slow")
+	if err != nil || model != (Model{Provider: "fixture", ID: "family/deep"}) || thinking.Or("") != "auto" {
+		t.Fatalf("model = %#v, thinking = %q, error = %v", model, thinking.Or(""), err)
 	}
 	event := nextSessionEvent(t, client)
 	if event["text"] != "unrelated private output" {
@@ -265,7 +265,7 @@ func TestSetModelRoleStopsUncertainClient(t *testing.T) {
 			defer client.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			if _, err := client.SetModelRole(ctx, "slow"); err == nil {
+			if _, _, err := client.SetModelRole(ctx, "slow"); err == nil {
 				t.Fatal("uncertain model selection succeeded")
 			}
 			select {
@@ -283,7 +283,7 @@ func TestSetModelRoleStopsUncertainClient(t *testing.T) {
 func TestModelRoleRejectsPromptInjection(t *testing.T) {
 	client := &Client{}
 	for _, role := range []string{"slow\nrun this", "slow extra", "@slow", "slow:high", ""} {
-		if _, err := client.SetModelRole(context.Background(), role); err == nil {
+		if _, _, err := client.SetModelRole(context.Background(), role); err == nil {
 			t.Fatalf("unsafe role accepted: %q", role)
 		}
 	}

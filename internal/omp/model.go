@@ -254,19 +254,21 @@ func parseModelOutput(text string) (Model, bool) {
 }
 
 // SetModelRole delegates model and thinking-level resolution to the native local
-// command. Callers must exclude prompts and other model mutations until it ends.
-func (c *Client) SetModelRole(ctx context.Context, role string) (Model, error) {
+// command. Return the selector from the model verification snapshot. Callers
+// must exclude prompts and other model mutations until it ends.
+func (c *Client) SetModelRole(ctx context.Context, role string) (Model, ThinkingSelector, error) {
 	var model Model
+	var thinking ThinkingSelector
 	if !validRole(role) {
-		return model, errors.New("omp: invalid model role")
+		return model, thinking, errors.New("omp: invalid model role")
 	}
 	if err := ctx.Err(); err != nil {
-		return model, err
+		return model, thinking, err
 	}
 	c.mu.Lock()
 	if c.metadataBusy || c.metadataUnavailable {
 		c.mu.Unlock()
-		return model, errors.New("omp: native model role command unavailable")
+		return model, thinking, errors.New("omp: native model role command unavailable")
 	}
 	query := &metadataQuery{modelRole: true, output: make(chan string, 1)}
 	c.metadataBusy = true
@@ -287,37 +289,38 @@ func (c *Client) SetModelRole(ctx context.Context, role string) (Model, error) {
 	}()
 	raw, err := c.Call(ctx, "prompt", map[string]any{"message": "/model @" + role})
 	if err != nil {
-		return model, err
+		return model, thinking, err
 	}
 	var ack struct {
 		AgentInvoked *bool `json:"agentInvoked"`
 	}
 	if json.Unmarshal(raw, &ack) != nil || ack.AgentInvoked == nil || *ack.AgentInvoked {
-		return model, errors.New("omp: model role command was not local")
+		return model, thinking, errors.New("omp: model role command was not local")
 	}
 	var text string
 	select {
 	case text = <-query.output:
 	default:
-		return model, errors.New("omp: native model role success output missing")
+		return model, thinking, errors.New("omp: native model role success output missing")
 	}
 	selected, ok := parseModelOutput(text)
 	if !ok {
-		return model, errors.New("omp: invalid native model identity")
+		return model, thinking, errors.New("omp: invalid native model identity")
 	}
 	raw, err = c.Call(ctx, "get_state", nil)
 	if err != nil {
-		return model, err
+		return model, thinking, err
 	}
 	var state struct {
+		ThinkingSnapshot
 		Model Model `json:"model"`
 	}
 	if json.Unmarshal(raw, &state) != nil || state.Model != selected {
-		return model, errors.New("omp: native model role state mismatch")
+		return model, thinking, errors.New("omp: native model role state mismatch")
 	}
 	if err := ctx.Err(); err != nil {
-		return model, err
+		return model, thinking, err
 	}
 	completed = true
-	return state.Model, nil
+	return state.Model, state.ThinkingSelector(), nil
 }

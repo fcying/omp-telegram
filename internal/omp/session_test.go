@@ -27,7 +27,27 @@ func fixtureSessionCommand(command map[string]any) bool {
 		emit(map[string]any{"type": "response", "id": command["id"], "command": command["type"], "success": true, "data": data})
 	}
 	if command["type"] == "get_state" {
-		reply(map[string]any{"sessionId": "native-id", "sessionFile": file, "systemPrompt": "sensitive state"})
+		state := map[string]any{"sessionId": "native-id", "sessionFile": file, "systemPrompt": "sensitive state"}
+		switch os.Getenv("OMP_TEST_SESSION_MODE") {
+		case "configured":
+			state["configuredThinkingLevel"], state["thinkingLevel"] = "auto", "high"
+			state["planModeEnabled"] = false
+		case "plan-string":
+			state["planModeEnabled"], state["configuredThinkingLevel"] = "false", "auto"
+		case "plan-number":
+			state["planModeEnabled"], state["configuredThinkingLevel"] = 0, "auto"
+		case "thinking", "both":
+			state["configuredThinkingLevel"], state["thinkingLevels"] = map[string]any{"level": "private"}, true
+			state["planModeEnabled"] = true
+			if os.Getenv("OMP_TEST_SESSION_MODE") == "both" {
+				state["planModeEnabled"] = map[string]any{"enabled": false}
+			}
+		case "bad-id":
+			state["sessionId"], state["planModeEnabled"] = 123, "off"
+		case "bad-file":
+			state["sessionFile"], state["planModeEnabled"] = "relative.jsonl", "on"
+		}
+		reply(state)
 		return true
 	}
 	if command["type"] != "prompt" || command["message"] != "/session info" {
@@ -44,7 +64,10 @@ func fixtureSessionCommand(command map[string]any) bool {
 	emit(map[string]any{"type": "agent_start"})
 	emit(map[string]any{"type": "command_output", "text": "unrelated command"})
 	text := "Session: native-id\nTitle: fixture\nCWD: " + filepath.Dir(file)
-	if mode == "extended" {
+	if mode == "untitled" {
+		text = "Session: native-id\nCWD: " + filepath.Dir(file)
+	}
+	if mode == "extended" || mode == "untitled" {
 		text += "\nFast: on\nUltrafast: off"
 	}
 	if mode == "malformed" {
@@ -103,11 +126,76 @@ func TestSessionInfoPreservesUnrelatedEvents(t *testing.T) {
 	}
 }
 
+func TestSessionInfoCarriesStartupSettings(t *testing.T) {
+	t.Setenv("OMP_TEST_THINKING_MODE", "unknown-ack")
+	client, _ := sessionFixture(t, "configured")
+	info, err := client.StartupInfo(context.Background())
+	if err != nil || info.PlanModeEnabled == nil || *info.PlanModeEnabled {
+		t.Fatalf("explicit plan mode off missing from session: %v", err)
+	}
+	if got, err := client.ResolveThinking(context.Background(), info.Thinking); err != nil || got != "auto" {
+		t.Fatalf("startup selector = %q, error = %v", got, err)
+	}
+}
+
+func TestSessionInfoIsolatesOptionalSettings(t *testing.T) {
+	for _, mode := range []string{"plan-string", "plan-number", "thinking", "both"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OMP_TEST_THINKING_MODE", "exit")
+			client, file := sessionFixture(t, mode)
+			want := SessionInfo{ID: "native-id", File: file, CWD: filepath.Dir(file)}
+			info, err := client.StartupInfo(t.Context())
+			if err != nil || info.SessionInfo != want || !info.PlanModePresent {
+				t.Fatalf("startup lost identity or Plan capability: %v", err)
+			}
+			if mode == "thinking" {
+				if info.PlanModeEnabled == nil || !*info.PlanModeEnabled {
+					t.Fatal("invalid thinking hid a confirmed Plan mode")
+				}
+			} else if info.PlanModeEnabled != nil {
+				t.Fatal("unreadable Plan mode treated as a confirmed choice")
+			}
+			level, err := client.ResolveThinking(t.Context(), info.Thinking)
+			if mode == "thinking" || mode == "both" {
+				if err == nil || level != "" || !info.Thinking.Invalid() || client.Stopping() {
+					t.Fatal("invalid thinking escaped validation or triggered /effort")
+				}
+			} else if err != nil || level != "auto" {
+				t.Fatal("invalid Plan mode hid configured thinking")
+			}
+			identity, err := client.SessionInfo(t.Context())
+			if err != nil || identity != want {
+				t.Fatalf("identity-only query failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionInfoStillRequiresValidIdentity(t *testing.T) {
+	for _, mode := range []string{"bad-id", "bad-file"} {
+		t.Run(mode, func(t *testing.T) {
+			client, _ := sessionFixture(t, mode)
+			startup, err := client.StartupInfo(t.Context())
+			if err == nil || startup.SessionInfo != (SessionInfo{}) {
+				t.Fatal("startup accepted invalid identity")
+			}
+			identity, err := client.SessionInfo(t.Context())
+			if err == nil || identity != (SessionInfo{}) {
+				t.Fatal("identity-only query accepted invalid identity")
+			}
+		})
+	}
+}
+
 func TestSessionInfoAcceptsAdditionalNativeStatus(t *testing.T) {
-	client, file := sessionFixture(t, "extended")
-	info, err := client.SessionInfo(context.Background())
-	if err != nil || info.ID != "native-id" || info.File != file || info.CWD != filepath.Dir(file) {
-		t.Fatalf("session metadata unavailable with native status: %#v, %v", info, err)
+	for _, mode := range []string{"extended", "untitled"} {
+		t.Run(mode, func(t *testing.T) {
+			client, file := sessionFixture(t, mode)
+			info, err := client.SessionInfo(context.Background())
+			if err != nil || info.ID != "native-id" || info.File != file || info.CWD != filepath.Dir(file) {
+				t.Fatalf("session metadata unavailable with native status: %#v, %v", info, err)
+			}
+		})
 	}
 }
 

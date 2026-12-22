@@ -36,7 +36,7 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		t.Fatal("explicit OMP binary is not an executable regular file")
 	}
-	for _, scenario := range []string{"fields", "guidance", "stop"} {
+	for _, scenario := range []string{"fields", "guidance", "stop", "plan-idle"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())
 			requireStoreOK(t, err)
@@ -53,7 +53,13 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			t.Cleanup(cancel)
 			harness := &realOMPProvider{changed: make(chan struct{}, 1), errors: make(chan string, 1)}
 			provider := &realOMPAskProvider{harness: harness, guidance: scenario == "guidance", ctx: ctx, continuePostTool: make(chan struct{})}
-			server := httptest.NewServer(http.HandlerFunc(provider.serve))
+			handler := provider.serve
+			if scenario == "plan-idle" {
+				harness.root = make(chan struct{})
+				close(harness.root)
+				handler = harness.serve
+			}
+			server := httptest.NewServer(http.HandlerFunc(handler))
 			t.Cleanup(server.Close)
 			models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local Ask smoke model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
 			requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
@@ -61,6 +67,9 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
 			args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"),
 				"--no-title", "--tools", "ask", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-ui"}
+			if scenario == "plan-idle" {
+				args = []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"), "--no-title", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules"}
+			}
 			db, err := store.Open(filepath.Join(root, "data"))
 			requireStoreOK(t, err)
 			oldTransport := http.DefaultTransport
@@ -86,6 +95,56 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			until(func() bool { return w.nativeCatalog.cancel == nil })
 			if w.client == nil {
 				t.Fatal("native Ask runtime failed to start")
+			}
+			if scenario == "plan-idle" {
+				client := w.client
+				// OMP can defer journal creation until the first assistant turn.
+				// A fresh unsaved session is never eligible for idle release.
+				nativeInput(t, w, 99, "smoke root", false)
+				until(func() bool { return queueState(t, w, 99) == "done" && !w.taskActive() })
+				if !w.sessionDurable() || !w.plan.supported || !client.CommandCatalog().HasBuiltinCommand("plan") {
+					t.Fatal("expected a durable session with native Plan support")
+				}
+				// The isolated session store is outside the workspace, like OMP's
+				// default layout. Even a valid session-local plan must stay private.
+				local := filepath.Join(strings.TrimSuffix(w.binding.Session, ".jsonl"), "local")
+				requireStoreOK(t, os.MkdirAll(local, 0700))
+				requireStoreOK(t, os.WriteFile(filepath.Join(local, "PLAN.md"), []byte("private plan"), 0600))
+				if planSessionLocal(w.binding.Workspace, w.binding.Session) || readSessionPlan(ctx, w.binding.Workspace, w.binding.Session, w.sessionID, "PLAN.md") != nil {
+					t.Fatal("external native session storage allowed Plan disclosure")
+				}
+				w.b.cfg.IdleTimeout = time.Minute
+				for i, verb := range []string{"on", "off"} {
+					id := int64(100 + i*10)
+					nativeInput(t, w, id, "/plan "+verb, false)
+					until(func() bool {
+						return queueState(t, w, id) == "done" && !w.taskActive() && !w.rpcOperationActive && !client.BufferedOutput()
+					})
+					w.lastActivity = time.Now().Add(-2 * time.Minute)
+					w.releaseIdleRuntime(time.Now())
+					until(func() bool { return !w.rpcOperationActive })
+					if verb == "on" && (w.client != client || !w.plan.tracked || !w.plan.checked.Equal(w.lastActivity)) {
+						t.Fatalf("Plan was not pinned: connected=%t tracked=%t checked=%t idle=%t", w.client == client, w.plan.tracked, w.plan.checked.Equal(w.lastActivity), w.canReleaseRuntime())
+					}
+					if verb == "on" {
+						w.releaseRuntime(true)
+						nativeInput(t, w, 101, "must not execute after restart", false)
+						until(func() bool { return w.nativeCatalog.cancel == nil })
+						if w.client == nil || w.client == client || queueState(t, w, 101) != "cancelled" || !w.plan.reset {
+							t.Fatal("lost Plan mode failed to block the triggering task")
+						}
+						client = w.client
+						nativeInput(t, w, 102, "/plan on", false)
+						until(func() bool { return !w.controlInProgress() && !client.BufferedOutput() })
+						if w.plan.reset || !w.plan.tracked || queueState(t, w, 102) != "done" || harness.count() != 1 {
+							t.Fatal("explicit Plan re-entry failed or replayed a cancelled prompt")
+						}
+					}
+				}
+				if w.client != nil || harness.count() != 1 {
+					t.Fatal("Plan off did not restore idle release without a model call")
+				}
+				return
 			}
 			nativeInput(t, w, 100, "native ask smoke", false)
 			until(func() bool {

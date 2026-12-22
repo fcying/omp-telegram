@@ -123,6 +123,22 @@ func TestProgressMode(t *testing.T) {
 	}
 }
 
+func TestShowTodoDefaultsOn(t *testing.T) {
+	path, source := configFixture(t)
+	cfg, err := loadSource(t, path, source)
+	if err != nil || !cfg.ShowTodo || cfg.ShowThinking || cfg.ProgressMode != "summary" || len(cfg.UnknownFields) != 0 {
+		t.Fatalf("omitted show_todo = %t, thinking = %t, mode = %q, unknown = %v, err = %v", cfg.ShowTodo, cfg.ShowThinking, cfg.ProgressMode, cfg.UnknownFields, err)
+	}
+	cfg, err = loadSource(t, path, setTOMLField(source, "telegram", "show_todo", "false"))
+	if err != nil || cfg.ShowTodo || cfg.ShowThinking || len(cfg.UnknownFields) != 0 {
+		t.Fatalf("explicit show_todo = %t, thinking = %t, unknown = %v, err = %v", cfg.ShowTodo, cfg.ShowThinking, cfg.UnknownFields, err)
+	}
+	cfg, err = loadSource(t, path, setTOMLField(source, "telegram", "show_todo", "true"))
+	if err != nil || !cfg.ShowTodo || cfg.ShowThinking || len(cfg.UnknownFields) != 0 {
+		t.Fatalf("explicit show_todo = %t, thinking = %t, unknown = %v, err = %v", cfg.ShowTodo, cfg.ShowThinking, cfg.UnknownFields, err)
+	}
+}
+
 func TestShowThinkingOptIn(t *testing.T) {
 	path, source := configFixture(t)
 	cfg, err := loadSource(t, path, source)
@@ -1036,6 +1052,9 @@ func TestBundledConfigFallback(t *testing.T) {
 	}
 	if c.ProgressMode != "verbose" {
 		t.Fatalf("bundled config ignored progress mode environment: %q", c.ProgressMode)
+	}
+	if !c.ShowTodo || c.ShowThinking {
+		t.Fatalf("bundled config lost TODO defaults: show_todo=%t show_thinking=%t", c.ShowTodo, c.ShowThinking)
 	}
 	if _, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN"); ok {
 		t.Fatal("bundled config did not apply its explicit bot token deny")

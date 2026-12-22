@@ -9,9 +9,39 @@ import (
 	"strings"
 )
 
-// SessionInfo is the native session identity and its actual runtime directory.
+// SessionInfo contains only stable identity fields used for recovery and migration.
 type SessionInfo struct {
 	ID, File, CWD string
+}
+
+// OptionalBool accepts only JSON booleans. A present but unreadable flag is
+// not evidence that the feature is disabled or unsupported.
+type OptionalBool struct {
+	Present bool
+	Value   *bool
+}
+
+func (b *OptionalBool) UnmarshalJSON(raw []byte) error {
+	*b = OptionalBool{Present: true}
+	// The JSON decoder supplies one complete, validated value.
+	if raw[0] == 't' || raw[0] == 'f' {
+		value := raw[0] == 't'
+		b.Value = &value
+	}
+	return nil
+}
+
+// PlanSnapshot preserves capability separately from a confirmed mode.
+type PlanSnapshot struct {
+	PlanModePresent bool
+	PlanModeEnabled *bool
+}
+
+// StartupInfo samples mutable settings alongside the native identity.
+type StartupInfo struct {
+	SessionInfo
+	PlanSnapshot
+	Thinking ThinkingSelector
 }
 
 type metadataQuery struct {
@@ -27,7 +57,16 @@ type metadataQuery struct {
 // An interrupted prompt makes further metadata queries unsafe: native command
 // output has no correlation ID, so late output must remain an ordinary event.
 func (c *Client) SessionInfo(ctx context.Context) (SessionInfo, error) {
-	var info SessionInfo
+	startup, err := c.sessionInfo(ctx, false)
+	return startup.SessionInfo, err
+}
+
+func (c *Client) StartupInfo(ctx context.Context) (StartupInfo, error) {
+	return c.sessionInfo(ctx, true)
+}
+
+func (c *Client) sessionInfo(ctx context.Context, withSettings bool) (StartupInfo, error) {
+	var info StartupInfo
 	if err := ctx.Err(); err != nil {
 		return info, err
 	}
@@ -52,11 +91,23 @@ func (c *Client) SessionInfo(ctx context.Context) (SessionInfo, error) {
 	if err != nil {
 		return info, err
 	}
-	var state struct {
+	type identity struct {
 		ID   string `json:"sessionId"`
 		File string `json:"sessionFile"`
 	}
-	if json.Unmarshal(raw, &state) != nil || state.ID == "" || strings.ContainsAny(state.ID, "\r\n\x00") || !filepath.IsAbs(state.File) {
+	var state struct {
+		identity
+		ThinkingSnapshot
+		PlanModeEnabled OptionalBool `json:"planModeEnabled"`
+	}
+	// Identity-only callers skip all settings. Startup projects only tolerant
+	// setting decoders alongside the required fields in the same pass.
+	var target any = &state.identity
+	if withSettings {
+		target = &state
+	}
+	err = json.Unmarshal(raw, target)
+	if err != nil || state.ID == "" || strings.ContainsAny(state.ID, "\r\n\x00") || !filepath.IsAbs(state.File) {
 		return info, errors.New("omp: invalid session metadata")
 	}
 	// New native sessions may not have a history file until their first persisted entry.
@@ -83,11 +134,17 @@ func (c *Client) SessionInfo(ctx context.Context) (SessionInfo, error) {
 	default:
 		return info, errors.New("omp: session metadata output missing")
 	}
-	lines := strings.Split(text, "\n")
-	if len(lines) < 3 || lines[0] != "Session: "+state.ID || !strings.HasPrefix(lines[1], "Title: ") || !strings.HasPrefix(lines[2], "CWD: ") || strings.ContainsAny(text, "\r\x00") {
+	header, rest, _ := strings.Cut(text, "\n")
+	// OMP 19.8.8 omits Title for unnamed sessions. Do not scan arbitrary
+	// output for a later CWD: it must immediately follow the identity lines.
+	if strings.HasPrefix(rest, "Title: ") {
+		_, rest, _ = strings.Cut(rest, "\n")
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	cwd, found := strings.CutPrefix(line, "CWD: ")
+	if header != "Session: "+state.ID || !found || strings.ContainsAny(text, "\r\x00") {
 		return info, errors.New("omp: invalid session metadata output")
 	}
-	cwd := strings.TrimPrefix(lines[2], "CWD: ")
 	if !filepath.IsAbs(cwd) {
 		return info, errors.New("omp: invalid session working directory")
 	}
@@ -99,7 +156,14 @@ func (c *Client) SessionInfo(ctx context.Context) (SessionInfo, error) {
 		return info, err
 	}
 	completed = true
-	return SessionInfo{ID: state.ID, File: state.File, CWD: cwd}, nil
+	return StartupInfo{
+		SessionInfo: SessionInfo{ID: state.ID, File: state.File, CWD: cwd},
+		Thinking:    state.ThinkingSelector(),
+		PlanSnapshot: PlanSnapshot{
+			PlanModePresent: state.PlanModeEnabled.Present,
+			PlanModeEnabled: state.PlanModeEnabled.Value,
+		},
+	}, nil
 }
 
 func (c *Client) captureMetadata(frame json.RawMessage) bool {

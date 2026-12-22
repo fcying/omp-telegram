@@ -210,6 +210,35 @@ func TestFollowupInvalidRepliesNeverReachOrdinaryRouting(t *testing.T) {
 	}
 }
 
+func TestFollowupManagedReplyPreservesClaimAndLoopPreflight(t *testing.T) {
+	w, _ := goalFixture(t, "running")
+	r := persistTestFollowup(t, w, "managed-reply")
+	nativeInput(t, w, 100, "/loop 2 original", false)
+	state := waitOperation(t, w)
+	for i, text := range []string{"/loop off", "/goal:pause", "/guided-goal task", "/guided_goal@fixture_bot task", "\uFEFF/LOOP 1 task"} {
+		in := followupTestIncoming(t, w, r, int64(101+i), text)
+		w.handle(in)
+		if queueState(t, w, in.id) != "cancelled" || latestLanguageOutput(t, w) != w.tr(i18n.Msg.ManagedDirect) || len(w.queue) != 0 || len(w.steers) != 0 {
+			t.Fatalf("managed reply was not rejected at admission: %q", text)
+		}
+		got, err := w.b.db.FollowupRequest(r.Token)
+		requireStoreOK(t, err)
+		if _, open := w.followupInputs[r.Token]; !open || got.State != "delivered" || got.InboxID != 0 {
+			t.Fatalf("managed reply %q consumed the pending request: %+v", text, got)
+		}
+	}
+	w.operationReturned(state)
+	if w.active != 100 || !w.loopRunning() || queueState(t, w, 100) != "submitted" {
+		t.Fatal("managed reply displaced the original loop preflight")
+	}
+	w.handle(followupTestIncoming(t, w, r, 110, "after the loop"))
+	got, err := w.b.db.FollowupRequest(r.Token)
+	requireStoreOK(t, err)
+	if got.State != "consumed" || got.InboxID != 110 || len(w.queue) != 1 || w.queue[0].id != 110 {
+		t.Fatal("valid retry did not claim exactly one independent task")
+	}
+}
+
 func TestFollowupKnownCommandsKeepPrecedenceAndStripOnlyBridgeQuote(t *testing.T) {
 	w, fake, command := setupWorkspaceWorker(t)
 	w.b.cfg.QueueCapacity = 2
@@ -962,6 +991,131 @@ func TestFollowupAttachmentKeepsCaptionAndIndependentQueue(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestConnectedResearchOffKeepsFollowupQueue(t *testing.T) {
+	w, _, trace := researchWorker(t, "autoresearch")
+	r := persistTestFollowup(t, w, "connected-off")
+	client := w.client
+	nativeInput(t, w, 100, "/autoresearch off", false)
+	w.handle(followupTestIncoming(t, w, r, 101, "ordinary reply"))
+	if len(w.queue) != 1 || w.queue[0].id != 101 {
+		t.Fatal("identity check on an existing runtime rejected an ordinary follow-up")
+	}
+	nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+	if w.client != client || queueState(t, w, 100) != "done" || researchTraceCount(trace, "prompt", "ordinary reply") != 1 {
+		t.Fatal("connected off did not preserve the follow-up on its original runtime")
+	}
+}
+
+func TestResearchRestoreProtectsFollowupAndMedia(t *testing.T) {
+	for _, kind := range []string{"followup text", "followup photo", "followup album", "photo", "album"} {
+		t.Run(kind, func(t *testing.T) {
+			w, _, trace := researchWorker(t, "autoresearch")
+			r := persistTestFollowup(t, w, "restore-pending")
+			w.releaseRuntime(true)
+			nativeInput(t, w, 100, "/autoresearch off", false)
+			// Deliver before applying the asynchronous identity result.
+			in := followupTestIncoming(t, w, r, 101, "blocked reply")
+			if kind != "followup text" {
+				in.msg.Text = ""
+				in.msg.Photo = []telegram.PhotoSize{{FileID: "must-not-download"}}
+			}
+			if !strings.HasPrefix(kind, "followup") {
+				in.msg.ReplyToMessage, in.msg.Quote = nil, nil
+			}
+			if strings.HasSuffix(kind, "album") {
+				in.msg.MediaGroupID = "restore-album"
+			}
+			w.handle(in)
+			w.dispatch()
+			request, err := w.b.db.FollowupRequest(r.Token)
+			requireStoreOK(t, err)
+			if queueState(t, w, 101) != "cancelled" || request.State != "delivered" || len(w.albums) != 0 ||
+				len(w.queue) != 0 || w.mediaPreparationSeq != 0 || !strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.SessionOperationStillLoading)) {
+				t.Fatal("unverified restore consumed the request, started media work or failed to ask for retry")
+			}
+			nativeInput(t, w, 102, "ordinary queued text", false)
+			nativeUntil(t, w, func() bool { return !w.researchRestorePending() })
+			if in.msg.MediaGroupID != "" {
+				late := followupTestIncoming(t, w, r, 103, "")
+				late.msg.ReplyToMessage, late.msg.Quote = nil, nil
+				late.msg.MediaGroupID, late.msg.Photo = in.msg.MediaGroupID, in.msg.Photo
+				w.handle(late)
+				if queueState(t, w, 103) != "cancelled" || len(w.albums) != 0 {
+					t.Fatal("a late album fragment bypassed the restore rejection")
+				}
+			}
+			// Identity is verified but off is still in progress. This reply may
+			// now be consumed and queued behind the ordinary text, not steered.
+			w.handle(followupTestIncoming(t, w, r, 104, "retried reply"))
+			request, err = w.b.db.FollowupRequest(r.Token)
+			requireStoreOK(t, err)
+			if request.State != "consumed" || request.InboxID != 104 || len(w.queue) != 2 || w.queue[0].id != 102 || w.queue[1].id != 104 {
+				t.Fatal("verified restore did not preserve ordinary FIFO and allow an explicit retry")
+			}
+			nativeUntil(t, w, func() bool { return queueState(t, w, 104) == "done" })
+			if queueState(t, w, 102) != "done" || researchTraceCount(trace, "prompt", "retried reply") != 1 || researchTraceCount(trace, "prompt", "blocked reply") != 0 {
+				t.Fatal("off replayed blocked work or lost the accepted queue")
+			}
+		})
+	}
+}
+
+func TestPlanChoicePendingRejectsAlbumsAndFollowups(t *testing.T) {
+	for _, kind := range []string{"text", "photo", "album", "followup album"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "off")
+			w, _, command := setupWorkspaceWorker(t)
+			w.b.cfg.QueueCapacity = 4
+			queueReady(t, w, command)
+			requireStoreOK(t, w.b.db.TrackPlan(w.binding, true))
+			w.releaseRuntime(true)
+			w.restoreBinding()
+			r := persistTestFollowup(t, w, "plan-choice")
+			nativeInput(t, w, 100, "/plan off", false)
+			// Hold the control result until after input admission, as in the actor.
+			if !w.plan.reset || !w.controlInProgress() {
+				t.Fatal("expected a pending Plan choice")
+			}
+			member := func(id int64) {
+				in := followupTestIncoming(t, w, r, id, "blocked task")
+				if kind != "text" {
+					in.msg.Text = ""
+					in.msg.Photo = []telegram.PhotoSize{{FileID: "not-downloaded"}}
+				}
+				if kind == "album" || kind == "followup album" {
+					in.msg.MediaGroupID = "plan-album"
+					if kind == "album" || id != 101 {
+						in.msg.ReplyToMessage, in.msg.Quote = nil, nil
+					}
+				}
+				w.handle(in)
+				w.dispatch()
+				if queueState(t, w, id) != "cancelled" || len(w.albums) != 0 || len(w.queue) != 0 {
+					t.Fatal("blocked input entered the queue or started preparation")
+				}
+			}
+			member(101)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			if w.plan.reset || queueState(t, w, 100) != "done" {
+				t.Fatal("explicit choice did not complete")
+			}
+			if kind == "album" || kind == "followup album" {
+				member(102) // A late fragment must not create a new task.
+			}
+			request, err := w.b.db.FollowupRequest(r.Token)
+			requireStoreOK(t, err)
+			if request.State != "delivered" {
+				t.Fatal("blocked input consumed the follow-up request")
+			}
+			retry := followupTestIncoming(t, w, r, 103, "explicit retry")
+			w.handle(retry)
+			if len(w.queue) != 1 || w.queue[0].id != 103 {
+				t.Fatal("explicit retry did not preserve follow-up ownership")
+			}
+		})
 	}
 }
 

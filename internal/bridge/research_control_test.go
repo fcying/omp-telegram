@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/telegram"
 )
 
@@ -731,6 +732,69 @@ func TestAutoresearchOffRetryPreservesOrdinaryTaskAndUnpausesQueue(t *testing.T)
 		w.client != client || researchTraceCount(trace, "prompt", "wait") != 1 ||
 		researchTraceCount(trace, "prompt", "ordinary work after retry") != 1 {
 		t.Fatal("off retry lost the ordinary reply or replayed submitted work")
+	}
+}
+
+func TestAutoresearchOffClosedBindingKeepsPlanForExplicitResume(t *testing.T) {
+	for _, outcome := range []string{"success", "identity failure", "off failure", "stop"} {
+		t.Run(outcome, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
+			w, command, trace := researchWorker(t, "autoresearch")
+			command("/close")
+			closed := w.binding
+			if closed.Running || w.client != nil {
+				t.Fatal("expected a closed saved session")
+			}
+			switch outcome {
+			case "identity failure":
+				t.Setenv("OMP_TELEGRAM_FIXTURE_RESUME_MODEL", "identity")
+			case "off failure":
+				t.Setenv("OMP_TELEGRAM_FIXTURE_NATIVE_COMMANDS", "autoresearch-off-error")
+			}
+			nativeInput(t, w, 100, "/autoresearch off", false)
+			if !w.researchRestorePending() {
+				t.Fatal("off did not attempt to confirm disable on the saved session")
+			}
+			if outcome == "stop" {
+				nativeInput(t, w, 101, "/stop", false)
+			} else {
+				nativeUntil(t, w, func() bool { return !w.researchRestorePending() })
+				if w.plan.supported || w.plan.tracked || w.plan.reset {
+					t.Fatal("a temporary off process initialized Plan for a closed binding")
+				}
+				nativeInput(t, w, 101, "during temporary off", false)
+				if len(w.queue) != 0 {
+					t.Fatal("a closed binding admitted work on the temporary process")
+				}
+			}
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.rpcOperationActive })
+			want := "uncertain"
+			if outcome == "success" {
+				want = "done"
+				if researchTraceCount(trace, "prompt", "/autoresearch off") != 1 {
+					t.Fatal("closed session did not execute off exactly once")
+				}
+			}
+			if queueState(t, w, 100) != want || w.client != nil || len(w.b.slots) != 0 || w.b.sessionInUse(closed.SessionID) || w.sessionID != "" {
+				t.Fatal("off reported the wrong outcome or retained a temporary runtime or claim")
+			}
+			nativeInput(t, w, 102, "after temporary off", false)
+			persisted, err := w.b.db.Binding(closed.Bot, closed.Chat, closed.Thread)
+			requireStoreOK(t, err)
+			notice := w.tr(i18n.Msg.PlanReset)
+			if !sameBindingIdentity(w.binding, closed) || !sameBindingIdentity(persisted, closed) || w.client != nil ||
+				strings.Contains(nativeOutputs(t, w), notice) || researchTraceCount(trace, "prompt", "after temporary off") != 0 {
+				t.Fatal("off reopened the binding, published its notice or admitted later work")
+			}
+			t.Setenv("OMP_TELEGRAM_FIXTURE_RESUME_MODEL", "")
+			t.Setenv("OMP_TELEGRAM_FIXTURE_NATIVE_COMMANDS", "autoresearch")
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "off")
+			nativeInput(t, w, 103, "/resume "+closed.SessionID, false)
+			nativeCatalogReady(t, w)
+			if !w.plan.reset || strings.Count(nativeOutputs(t, w), notice) != 1 {
+				t.Fatal("explicit resume did not recover the original pending Plan choice exactly once")
+			}
+		})
 	}
 }
 

@@ -225,10 +225,14 @@ func TestReleasedStatusPreservesRuntimeForIncomingPrompt(t *testing.T) {
 }
 
 func TestReleasedStatusRetainsUnsettledOrUnknownRuntime(t *testing.T) {
-	for _, state := range []string{"pending", "unknown"} {
+	for _, state := range []string{"pending", "unknown", "unknown Plan"} {
 		t.Run(state, func(t *testing.T) {
 			w, _, command, before := releasedIdleWorker(t)
-			t.Setenv("OMP_TELEGRAM_FIXTURE_ABORT_STATE", state)
+			if state == "unknown Plan" {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "unknown-type")
+			} else {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_ABORT_STATE", state)
+			}
 			command("/status")
 			if w.client == nil || w.runtime != runtimeConnected || !sameBindingIdentity(w.binding, before) {
 				t.Fatal("status discarded native work or unconfirmed settlement")

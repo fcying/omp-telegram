@@ -53,16 +53,17 @@ func (s *migrationStartup) run(ctx context.Context, start func(context.Context) 
 }
 
 type migrationResult struct {
-	finalAction *finalActionDispatch
-	id          string
-	attempt     uint64
-	clientID    uint64
-	stage       string
-	info        omp.SessionInfo
-	settings    omp.MigrationSettings
-	request     omp.MigrationRequest
-	client      *omp.Client
-	err         error
+	finalAction  *finalActionDispatch
+	id           string
+	attempt      uint64
+	clientID     uint64
+	stage        string
+	info         omp.SessionInfo
+	planSnapshot omp.PlanSnapshot
+	settings     omp.MigrationSettings
+	request      omp.MigrationRequest
+	client       *omp.Client
+	err          error
 }
 
 func (w *worker) migrationLocked() bool { return w.migration != nil || w.migrationRun != nil }
@@ -386,10 +387,8 @@ func (w *worker) migrationFinished(result migrationResult) {
 			return
 		}
 		w.verifyMigrationCandidate()
-	case "verify":
-		w.commitMigration(result.info)
-	case "recover-verify":
-		w.commitMigration(result.info)
+	case "verify", "recover-verify":
+		w.commitMigration(result.info, result.planSnapshot)
 	}
 }
 
@@ -451,14 +450,14 @@ func (w *worker) verifyMigrationCandidate() {
 		for {
 			err := client.VerifyMigration(ctx, request, target, migrationSettings(m))
 			if err == nil {
-				info, err := client.SessionInfo(ctx)
+				info, err := client.StartupInfo(ctx)
 				if err == nil && (!strings.EqualFold(info.ID, target.ID) || !sameSessionFile(info.File, target.File) || !sameWorkspace(info.CWD, target.CWD)) {
 					err = errMigrationLease
 				}
 				if err == nil {
 					_, err = client.Call(ctx, "set_host_tools", map[string]any{"tools": telegramSendTools})
 				}
-				return migrationResult{info: info, err: err}
+				return migrationResult{info: info.SessionInfo, planSnapshot: info.PlanSnapshot, err: err}
 			}
 			if !errors.Is(err, omp.ErrMigrationMarkerNotReady) && !errors.Is(err, omp.ErrMigrationNotSettled) {
 				return migrationResult{err: err}
@@ -472,7 +471,7 @@ func (w *worker) verifyMigrationCandidate() {
 	})
 }
 
-func (w *worker) commitMigration(info omp.SessionInfo) {
+func (w *worker) commitMigration(info omp.SessionInfo, planSnapshot omp.PlanSnapshot) {
 	m := *w.migration
 	run := w.migrationRun
 	if run == nil || run.ctx.Err() != nil || w.client == nil || w.client.ID() != w.migrationClientID || w.client.Stopping() {
@@ -510,6 +509,12 @@ func (w *worker) commitMigration(info omp.SessionInfo) {
 	w.migrationClientID = 0
 	if run.recovery && run.inboxID != m.InboxID {
 		w.mark(run.inboxID, store.InboxDone)
+	}
+	// The migration is already committed. On a guard failure retire the
+	// runtime without trying to fail or roll back the resolved migration.
+	if !w.initRuntimePlan(planSnapshot, run.old) {
+		w.releaseRuntimeWithReason(true, "failure")
+		return
 	}
 	w.touchActivity()
 	w.refreshCommandCatalog(w.client)
@@ -678,11 +683,11 @@ func (w *worker) startMigrationRecoveryRuntime(expected omp.SessionInfo) {
 				<-w.b.slots
 				return migrationResult{err: ctx.Err()}
 			}
-			info, err := client.SessionInfo(ctx)
+			info, err := client.StartupInfo(ctx)
 			if err == nil && (!strings.EqualFold(info.ID, expected.ID) || !sameSessionFile(info.File, expected.File) || !sameWorkspace(info.CWD, expected.CWD)) {
 				err = errMigrationLease
 			}
-			return migrationResult{client: client, info: info, err: err}
+			return migrationResult{client: client, info: info.SessionInfo, planSnapshot: info.PlanSnapshot, err: err}
 		})
 	})
 }
@@ -717,10 +722,10 @@ func (w *worker) migrationRecoveryStarted(result migrationResult) {
 		w.verifyMigrationCandidate()
 		return
 	}
-	client, info := result.client, result.info
+	client := result.client
 	w.startMigrationJob("recover-verify", 30*time.Second, func(ctx context.Context) migrationResult {
 		_, err := client.Call(ctx, "set_host_tools", map[string]any{"tools": telegramSendTools})
-		return migrationResult{info: info, err: err}
+		return migrationResult{info: result.info, planSnapshot: result.planSnapshot, err: err}
 	})
 }
 

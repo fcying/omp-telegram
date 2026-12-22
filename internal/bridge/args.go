@@ -167,16 +167,28 @@ func (b *Bridge) selectArgsPreset(key target, index int) error {
 	return nil
 }
 
-func (b *Bridge) commitStartWithArgs(key target, binding store.Binding, index int) error {
+func (b *Bridge) commitStartWithArgs(key target, binding store.Binding, index int, old store.Binding) error {
+	// The requested ID may be a prefix, but carrying Plan requires the full
+	// saved identity and file, not a fork or a copy from another preset.
+	check, err := b.db.CheckStartPlan(binding, func(previous store.Binding) bool {
+		return previous.Generation == old.Generation && previous.Session == old.Session && previous.SessionID == old.SessionID &&
+			validSessionID(old.SessionID) && validSessionID(binding.SessionID) &&
+			sessionFileHeaderMatches(binding.Session, binding.SessionID) && sessionFileContinuesFrom(binding.Session, old.Session, old.SessionID)
+	})
+	if err != nil {
+		return err
+	}
+	b.sessionMu.Lock()
+	defer b.sessionMu.Unlock()
 	if !b.cfg.OMPArgsPerTopic {
-		return b.db.CommitStart(binding)
+		return b.db.CommitCheckedStart(check, 0, "")
 	}
 	b.argsMu.Lock()
 	defer b.argsMu.Unlock()
 	if b.topicArgsIndices[key] != 0 {
-		return b.db.CommitStart(binding)
+		return b.db.CommitCheckedStart(check, 0, "")
 	}
-	if err := b.db.CommitStartWithArgsPreset(binding, index, b.argsFingerprint); err != nil {
+	if err := b.db.CommitCheckedStart(check, index, b.argsFingerprint); err != nil {
 		return err
 	}
 	b.topicArgsIndices[key] = index

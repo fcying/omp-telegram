@@ -133,7 +133,7 @@ func OpenRenderedSession(ctx context.Context, cfg Config, sessionID string, exac
 	}
 	source, err := OpenSessionSource(ctx, path)
 	if err == nil {
-		err = verifyRenderedSession(ctx, source.File, sessionID, cwd, exactID)
+		err = VerifySessionHeader(ctx, source.File, sessionID, cwd, exactID)
 		if err == nil {
 			return source, nil
 		}
@@ -174,7 +174,9 @@ func parseRenderedSessionPath(diagnostics []byte) (string, bool) {
 	return filepath.Clean(path), true
 }
 
-func verifyRenderedSession(ctx context.Context, file *os.File, requestedID, expectedCWD string, exactID bool) error {
+// VerifySessionHeader checks the first session record on an already open file.
+// Titles can precede it, but a mismatched session must never be skipped.
+func VerifySessionHeader(ctx context.Context, file *os.File, requestedID, expectedCWD string, exactID bool) error {
 	// Read the header without advancing the descriptor used for the snapshot.
 	decoder := json.NewDecoder(io.NewSectionReader(file, 0, maxSessionHeaderBytes))
 	for range maxSessionHeaderLines {

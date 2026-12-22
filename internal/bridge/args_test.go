@@ -1077,6 +1077,82 @@ func TestResumePickerRejectsChangedPresetWithoutReplacingRuntime(t *testing.T) {
 	}
 }
 
+func TestExplicitResumePlanRequiresVerifiedContinuation(t *testing.T) {
+	const child = "abcd1111-1111-4111-8111-111111111111"
+	const middle = "abcd2222-2222-4222-8222-222222222222"
+	for _, tc := range []struct {
+		name  string
+		carry bool
+	}{
+		{"continuation", true},
+		{"already notified chain", true},
+		{"ordinary fork", false},
+		{"copied parent", false},
+		{"same ID copy", false},
+		{"parent prefix", false},
+		{"wrong child header", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
+			w, _, trace := nativeWorker(t, "enabled")
+			nativeCatalogReady(t, w)
+			before := w.binding
+			root := filepath.Dir(before.Session)
+			id, parent := child, before.SessionID
+			if tc.name == "copied parent" || tc.name == "same ID copy" {
+				root = t.TempDir()
+				t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", root)
+				writeFixtureSessionFile(t, before.SessionID, before.Workspace)
+			}
+			switch tc.name {
+			case "already notified chain":
+				writeSessionHeader(t, root, middle+".jsonl", middle, before.SessionID)
+				parent = middle
+				w.releaseRuntime(true)
+				w.restoreBinding()
+			case "parent prefix":
+				// The parent really is the saved file, but only a prefix of
+				// the saved full ID survives in its header.
+				parent = before.SessionID[:8]
+				writeSessionHeader(t, root, filepath.Base(before.Session), parent, "")
+				requireStoreOK(t, os.Link(before.Session, filepath.Join(root, parent+".jsonl")))
+			case "same ID copy":
+				id = before.SessionID
+			}
+			if id == child {
+				header := map[string]string{"type": "session", "cwd": before.Workspace, "id": child, "parentSession": parent}
+				if tc.name != "ordinary fork" {
+					header["continuationOf"] = parent
+				}
+				if tc.name == "wrong child header" {
+					header["id"] = middle
+				}
+				raw, err := json.Marshal(header)
+				requireStoreOK(t, err)
+				requireStoreOK(t, os.WriteFile(filepath.Join(root, child+".jsonl"), raw, 0600))
+			}
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "off")
+			nativeInput(t, w, 100, "/resume "+id, false)
+			nativeCatalogReady(t, w)
+			if w.binding.Generation != before.Generation+1 || w.binding.Session != filepath.Join(root, id+".jsonl") {
+				t.Fatalf("explicit resume did not publish the selected file: %+v", w.binding)
+			}
+			if w.plan.reset != tc.carry {
+				t.Fatalf("Plan reset pending=%v, want %v", w.plan.reset, tc.carry)
+			}
+			if tc.carry {
+				if strings.Count(nativeOutputs(t, w), w.tr(i18n.Msg.PlanReset)) != 1 {
+					t.Fatal("continuation lost or duplicated the Plan reset notice")
+				}
+				nativeInput(t, w, 101, "blocked after continuation", false)
+				if queueState(t, w, 101) != "cancelled" || researchTraceCount(trace, "prompt", "blocked after continuation") != 0 {
+					t.Fatal("continuation submitted work before an explicit Plan choice")
+				}
+			}
+		})
+	}
+}
+
 func TestResumeStartUsesValidatedArgsSnapshotAfterGlobalSwitch(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "argv.jsonl")
 	t.Setenv("OMP_TELEGRAM_FIXTURE_ARGV_TRACE", tracePath)

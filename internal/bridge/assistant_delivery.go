@@ -110,6 +110,12 @@ func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalO
 	}
 	w.replyStatus.metrics.observe(m)
 	w.recordAssistantTerminal(m)
+	// OMP emits message_end before deciding whether to retry. No text or
+	// tool calls from a rejected schema attempt are a completed result.
+	if w.lastAssistant.SchemaFailed {
+		w.stream.Reset()
+		return true
+	}
 	text := assistantText(m)
 	if text != "" {
 		w.askCancelReceipt = false
@@ -124,9 +130,20 @@ func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalO
 	return w.queueAssistantText(text, enforceInputBudget)
 }
 
+func (m message) schemaFailed() bool {
+	if m.StopReason != "error" || len(m.StopDetails) == 0 {
+		return false
+	}
+	var details struct{ Type, Category string }
+	err := json.Unmarshal(m.StopDetails, &details)
+	const reason = "schema_enforcement_failed"
+	return err == nil && (details.Type == reason || details.Category == reason)
+}
+
 func (w *worker) recordAssistantTerminal(m message) {
 	w.lastAssistant = &terminalAssistant{
 		StopReason:                 m.StopReason,
+		SchemaFailed:               m.schemaFailed(),
 		ErrorMessage:               m.ErrorMessage,
 		ErrorClassificationMessage: m.ErrorClassificationMessage,
 		ErrorStatus:                m.ErrorStatus,

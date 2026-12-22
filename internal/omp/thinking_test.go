@@ -66,6 +66,50 @@ func fixtureThinkingCommand(command map[string]any) bool {
 	return true
 }
 
+func TestThinkingSnapshotExplicitEmptyLevelsOverrideSelectorAndFallback(t *testing.T) {
+	t.Setenv("OMP_TEST_THINKING_MODE", "auto")
+	client := fixtureClient(t)
+	for _, tc := range []struct{ raw, resolved, displayed string }{
+		{`{"configuredThinkingLevel":"auto","thinkingLevels":[]}`, "", ""},
+		{`{"thinkingLevels":[
+		],"configuredThinkingLevel":"off"}`, "", ""},
+		{`{"thinkingLevels":[],"thinkingLevel":"medium"}`, "", ""},
+		{`{"thinkingLevels":["low","high"],"configuredThinkingLevel":"auto"}`, "auto", "auto"},
+		{`{"thinkingLevels":null,"configuredThinkingLevel":"off"}`, "off", "off"},
+		{`{"configuredThinkingLevel":"low"}`, "low", "low"},
+		{`{"thinkingLevel":"medium"}`, "auto", "high"},
+	} {
+		var state ThinkingSnapshot
+		if err := json.Unmarshal([]byte(tc.raw), &state); err != nil {
+			t.Fatal(err)
+		}
+		selector := state.ThinkingSelector()
+		got, err := client.ResolveThinking(context.Background(), selector)
+		if err != nil || got != tc.resolved || selector.Or("high") != tc.displayed {
+			t.Errorf("%s: resolved %q, displayed %q, error %v", tc.raw, got, selector.Or("high"), err)
+		}
+	}
+}
+
+func TestResolveThinkingOnlyFallsBackForAbsentSelector(t *testing.T) {
+	t.Setenv("OMP_TEST_THINKING_MODE", "auto")
+	client := fixtureClient(t)
+	for _, raw := range []string{`null`, `""`, `"inherit"`, `"sensitive"`, `true`, `{}`} {
+		var selector ThinkingSelector
+		if err := json.Unmarshal([]byte(raw), &selector); err != nil {
+			t.Fatal(err)
+		}
+		got, err := client.ResolveThinking(context.Background(), selector)
+		if err == nil || strings.Contains(err.Error(), "sensitive") || got != "" || selector.Or("high") != "" {
+			t.Fatalf("malformed selector used a fallback or leaked data: %q, %v", got, err)
+		}
+	}
+	var missing ThinkingSelector
+	if got, err := client.ResolveThinking(context.Background(), missing); err != nil || got != "auto" || missing.Or("high") != "high" {
+		t.Fatalf("missing selector lost its legacy fallback: %q, %v", got, err)
+	}
+}
+
 func TestConfiguredThinkingPreservesAutoAndUnrelatedEvents(t *testing.T) {
 	for _, mode := range []string{"auto", "duplicate", "default", "nonreasoning", "no-model"} {
 		t.Run(mode, func(t *testing.T) {
@@ -159,7 +203,7 @@ func TestConfiguredThinkingRepeatedInvalidOutputLeavesModelRoleUsable(t *testing
 					t.Fatal("unrelated command output lost")
 				}
 			}
-			model, err := client.SetModelRole(ctx, "slow")
+			model, _, err := client.SetModelRole(ctx, "slow")
 			if err != nil || model != (Model{Provider: "fixture", ID: "family/deep"}) {
 				t.Fatalf("repeated effort output failures prevented model role switch: %#v, %v", model, err)
 			}
@@ -241,7 +285,7 @@ func TestConfiguredThinkingCancellationAndMetadataExclusion(t *testing.T) {
 	if _, err := client.SessionInfo(context.Background()); err == nil {
 		t.Fatal("concurrent session query accepted")
 	}
-	if _, err := client.SetModelRole(context.Background(), "slow"); err == nil {
+	if _, _, err := client.SetModelRole(context.Background(), "slow"); err == nil {
 		t.Fatal("concurrent model mutation accepted")
 	}
 	cancel()
@@ -272,8 +316,8 @@ func TestConfiguredThinkingPreCanceledContextLeavesMetadataUsable(t *testing.T) 
 }
 
 func TestParseThinkingOutput(t *testing.T) {
-	for _, selector := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"} {
-		got, ok := parseThinkingOutput("Thinking: " + selector + "\nAvailable: off, low, high, auto")
+	for _, selector := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent", "auto"} {
+		got, ok := parseThinkingOutput("Thinking: " + selector + "\nAvailable: off, auto, minimal, low, medium, high, xhigh, max, persistent")
 		if !ok || got != selector {
 			t.Fatalf("safe selector %q parsed as %q, %t", selector, got, ok)
 		}
@@ -282,6 +326,7 @@ func TestParseThinkingOutput(t *testing.T) {
 		"", "Thinking: auto", "Thinking: auto\nAvailable: ",
 		"Thinking: AUTO\nAvailable: auto", "Thinking: auto \nAvailable: auto",
 		"Thinking: unknown\nAvailable: auto", "Thinking: auto\nAvailable: unknown",
+		"Thinking: inherit\nAvailable: auto", "Thinking: auto\nAvailable: auto, inherit",
 		"Thinking: auto\nAvailable: auto, auto", "Thinking: auto\nAvailable: auto\nextra",
 		"Thinking: auto\r\nAvailable: auto", "Thinking: auto\nAvailable: auto\x00",
 		"Thinking: auto\nAvailable: " + strings.Repeat("auto, ", 1000),

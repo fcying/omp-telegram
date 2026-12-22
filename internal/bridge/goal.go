@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +15,8 @@ import (
 
 type goalRoot struct {
 	session, op, objective, id   string
-	epoch                        uint64
+	previousID, budget           string
+	epoch, activatedAt           uint64
 	activated, accepted, started bool
 	foreignRun                   bool
 	completedAt                  uint64
@@ -31,18 +33,37 @@ type goalCommand struct {
 	session, op, text      string
 	epoch, catalogRevision uint64
 	cancel                 context.CancelFunc
-	dropID                 string
-	dropEvent              uint64
-	dropping               bool
+	target                 *nativeGoal
+	updateEvent            uint64
 }
 
 type nativeGoal struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	Objective string `json:"objective"`
+	ID          string  `json:"id"`
+	Status      string  `json:"status"`
+	Objective   string  `json:"objective"`
+	TokenBudget *uint64 `json:"tokenBudget,omitempty"`
+	inactive    bool
+	exiting     bool
 }
 
-func readGoalState(raw json.RawMessage) (session string, goal *nativeGoal, supported bool) {
+func (g *nativeGoal) budgetText() string {
+	if g.TokenBudget == nil {
+		return "off"
+	}
+	return strconv.FormatUint(*g.TokenBudget, 10)
+}
+
+func (g *nativeGoal) active() bool {
+	return g != nil && !g.inactive && !g.exiting && (g.Status == "active" || g.Status == "budget-limited")
+}
+
+type goalMode[T any] struct {
+	Goal    *T     `json:"goal"`
+	Enabled *bool  `json:"enabled"`
+	Mode    string `json:"mode"`
+}
+
+func readGoalMode[T any](raw json.RawMessage) (session string, mode *goalMode[T], supported bool) {
 	var state struct {
 		Session string          `json:"sessionId"`
 		Goal    json.RawMessage `json:"goal"`
@@ -50,32 +71,122 @@ func readGoalState(raw json.RawMessage) (session string, goal *nativeGoal, suppo
 	if json.Unmarshal(raw, &state) != nil || len(state.Goal) == 0 {
 		return "", nil, false
 	}
-	var mode *struct {
-		Goal *nativeGoal `json:"goal"`
-	}
 	if json.Unmarshal(state.Goal, &mode) != nil {
 		return "", nil, false
 	}
-	if mode != nil {
-		return state.Session, mode.Goal, mode.Goal != nil && mode.Goal.Status != ""
+	return state.Session, mode, mode == nil || mode.Goal != nil
+}
+
+func readGoalState(raw json.RawMessage) (session string, goal *nativeGoal, supported bool) {
+	session, mode, supported := readGoalMode[nativeGoal](raw)
+	if !supported || mode == nil {
+		return session, nil, supported
 	}
-	return state.Session, nil, true
+	if mode.Goal.Status == "" {
+		return session, nil, false
+	}
+	mode.Goal.inactive = mode.Enabled != nil && !*mode.Enabled
+	mode.Goal.exiting = mode.Mode == "exiting"
+	return session, mode.Goal, true
+}
+
+// Keep best-effort accounting separate from nativeGoal: malformed counters
+// must neither hide a readable objective nor weaken mutation/ACK validation.
+type goalDisplay struct {
+	ID              string          `json:"id"`
+	Status          string          `json:"status"`
+	Objective       string          `json:"objective"`
+	TokenBudget     json.RawMessage `json:"tokenBudget"`
+	TokensUsed      json.RawMessage `json:"tokensUsed"`
+	TimeUsedSeconds json.RawMessage `json:"timeUsedSeconds"`
+}
+
+func goalCounter(raw json.RawMessage) (int64, bool) {
+	// OMP accounts in whole tokens and seconds. Stay within JS safe integers.
+	n, err := strconv.ParseUint(string(raw), 10, 53)
+	return int64(n), err == nil
+}
+
+func (w *worker) goalStatusText(raw json.RawMessage, session string) (string, bool) {
+	id, mode, supported := readGoalMode[goalDisplay](raw)
+	if !supported || id != session {
+		return "", false
+	}
+	if mode == nil {
+		return w.tr(i18n.Msg.GoalNone), true
+	}
+	g := mode.Goal
+	if g.Status == "" {
+		return "", false
+	}
+	language := w.b.language()
+	lines := make([]string, 0, 5)
+	lines = append(lines, i18n.Text(language, i18n.Msg.GoalStatus, menuText(g.Status, 40), menuText(g.Objective, 700)))
+	used, hasUsage := goalCounter(g.TokensUsed)
+	if hasUsage {
+		lines = append(lines, i18n.Text(language, i18n.Msg.GoalTokensUsed, used))
+	}
+	if len(g.TokenBudget) == 0 || string(g.TokenBudget) == "null" {
+		lines = append(lines, i18n.Text(language, i18n.Msg.GoalBudget, "off"))
+	} else if budget, ok := goalCounter(g.TokenBudget); ok && budget > 0 {
+		lines = append(lines, i18n.Text(language, i18n.Msg.GoalBudget, strconv.FormatInt(budget, 10)))
+		if hasUsage {
+			lines = append(lines, i18n.Text(language, i18n.Msg.GoalTokensRemaining, max(0, budget-used)))
+		}
+	}
+	if seconds, ok := goalCounter(g.TimeUsedSeconds); ok {
+		lines = append(lines, i18n.Text(language, i18n.Msg.GoalTimeUsed, doctorSeconds(seconds)))
+	}
+	return strings.Join(lines, "\n"), true
 }
 
 func goalOperation(arg string) string {
-	switch strings.ToLower(arg) {
-	case "", "status":
-		return "get"
-	case "off", "drop":
-		return "drop"
-	case "resume":
-		return "resume"
-	default:
-		return "create"
+	op, _ := parseGoalArguments(arg)
+	return op
+}
+
+// A recognized verb with bad arguments is never a new objective. Split only
+// the verb: newlines and repeated spaces inside an objective are significant.
+func parseGoalArguments(arg string) (op, text string) {
+	arg = strings.TrimFunc(arg, slashCommandWhitespace)
+	verb := arg
+	if i := strings.IndexFunc(arg, slashCommandWhitespace); i >= 0 {
+		verb, text = arg[:i], strings.TrimLeftFunc(arg[i:], slashCommandWhitespace)
 	}
+	verb = strings.ToLower(verb)
+	switch verb {
+	case "", "status", "show":
+		op = "get"
+	case "off", "drop":
+		op = "drop"
+	case "resume", "pause":
+		op = verb
+	case "set":
+		if text == "" {
+			return "invalid", ""
+		}
+		return "set", text
+	case "budget":
+		if strings.EqualFold(text, "off") {
+			return "budget", "off"
+		}
+		// OMP requires a positive JavaScript safe integer, not e.g. 12k or 1e6.
+		n, err := strconv.ParseUint(text, 10, 53)
+		if err != nil || n == 0 {
+			return "invalid", ""
+		}
+		return "budget", strconv.FormatUint(n, 10)
+	default:
+		return "create", arg
+	}
+	if text != "" {
+		return "invalid", ""
+	}
+	return op, ""
 }
 
 var errGoalResearchEnabled = errors.New("autoresearch enabled during goal preflight")
+var errGoalPreflightChanged = errors.New("goal preflight superseded before submission")
 var errGoalScopeChanged = errors.New("native goal session changed before submission")
 var errGoalPauseStale = errors.New("native goal settlement changed before pause")
 
@@ -92,7 +203,7 @@ func (w *worker) pendingNativeUI() bool {
 }
 
 func (w *worker) invalidateGoalSettlementForUI() {
-	if w.steerFence.goal == nil || !w.pendingNativeUI() {
+	if !w.managedRun() || !w.pendingNativeUI() {
 		return
 	}
 	if request := w.replyStatus.pending; request != nil {
@@ -111,7 +222,16 @@ func (w *worker) goalMutationBlocked() bool {
 }
 
 func (w *worker) handleGoalCommand(in incoming, arg string) {
-	op := goalOperation(arg)
+	op, text := parseGoalArguments(arg)
+	if op == "invalid" {
+		w.mark(in.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalUsage))
+		return
+	}
+	w.beginGoalOperation(in, op, text)
+}
+
+func (w *worker) beginGoalOperation(in incoming, op, arg string) {
 	blocked := w.controlInProgress() || w.sessionOperationActive()
 	if op != "get" {
 		blocked = blocked || w.goalMutationBlocked()
@@ -129,6 +249,10 @@ func (w *worker) handleGoalCommand(in incoming, arg string) {
 	if err != nil {
 		w.mark(in.id, store.InboxCancelled)
 		w.say(w.errorText(err))
+		return
+	}
+	if w.plan.reset && op != "get" {
+		w.rejectPlanInput(in.id)
 		return
 	}
 	queryCtx, cancel := context.WithCancel(w.ctx)
@@ -165,6 +289,33 @@ func (w *worker) handleGoalCommand(in incoming, arg string) {
 	}, 0, "", c)
 }
 
+// Pause and drop stay on the control lane. Operations capable of starting
+// turns transfer ownership to a goalRoot before the first write instead.
+func (c *goalCommand) mutating() bool { return c.target != nil }
+
+func (c *goalCommand) observeGoalUpdate(g *nativeGoal, seq uint64) {
+	if !c.mutating() || c.updateEvent != 0 || g == nil || g.ID != c.target.ID || g.Objective != c.target.Objective {
+		return
+	}
+	if c.op == "pause" && g.Status == "paused" || c.op == "drop" && g.Status == "dropped" {
+		c.updateEvent = seq
+	}
+}
+
+func (c *goalCommand) confirmed(result operationResult) bool {
+	var ack struct {
+		Goal json.RawMessage `json:"goal"`
+	}
+	if result.err != nil || result.cancelled || c.updateEvent == 0 || c.updateEvent > result.events || json.Unmarshal(result.data, &ack) != nil {
+		return false
+	}
+	if c.op == "drop" {
+		return string(ack.Goal) == "null"
+	}
+	var g nativeGoal
+	return json.Unmarshal(ack.Goal, &g) == nil && g.ID == c.target.ID && g.Objective == c.target.Objective && g.Status == "paused"
+}
+
 // Pending status and admission requests have not changed native state.
 func (w *worker) cancelGoalCommand() {
 	c := w.goalCommand
@@ -174,7 +325,7 @@ func (w *worker) cancelGoalCommand() {
 	w.goalCommand = nil
 	c.cancel()
 	state := store.InboxCancelled
-	if c.dropping {
+	if c.mutating() {
 		state = store.InboxUncertain
 	}
 	w.mark(c.input.id, state)
@@ -198,14 +349,14 @@ func (w *worker) goalCommandFinished(result operationResult) {
 		}
 	}
 	w.goalCommand = nil
-	if c.dropping && errors.Is(result.err, errGoalScopeChanged) {
+	if c.mutating() && errors.Is(result.err, errGoalScopeChanged) {
 		w.mark(c.input.id, store.InboxCancelled)
 		w.releaseRuntimeWithReason(true, "failure")
 		w.say(w.tr(i18n.Msg.GoalScopeChanged))
 		return
 	}
 	if client == nil || client.ID() != result.clientID || w.binding.Generation != result.generation || !w.goalSessionCurrent(c.session, c.epoch) {
-		if c.dropping {
+		if c.mutating() {
 			w.mark(c.input.id, store.InboxUncertain)
 			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		} else {
@@ -213,21 +364,25 @@ func (w *worker) goalCommandFinished(result operationResult) {
 		}
 		return
 	}
-	if c.dropping {
-		var ack struct {
-			Goal json.RawMessage `json:"goal"`
-		}
+	if c.mutating() {
 		switch {
+		case errors.Is(result.err, errGoalPreflightChanged):
+			w.mark(c.input.id, store.InboxCancelled)
+			w.say(w.tr(i18n.Msg.GoalIdleRequired))
 		case errors.Is(result.err, omp.ErrRequestTooLarge):
 			w.mark(c.input.id, store.InboxCancelled)
 			w.say(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
-		case result.err != nil || result.cancelled || c.dropEvent == 0 || c.dropEvent > result.events || json.Unmarshal(result.data, &ack) != nil || string(ack.Goal) != "null":
+		case !c.confirmed(result):
 			w.mark(c.input.id, store.InboxUncertain)
 			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		default:
 			w.mark(c.input.id, store.InboxDone)
 			w.touchBinding()
-			w.say(w.tr(i18n.Msg.GoalDropped))
+			if c.op == "pause" {
+				w.say(w.tr(i18n.Msg.GoalPaused))
+			} else {
+				w.say(w.tr(i18n.Msg.GoalDropped))
+			}
 		}
 		return
 	}
@@ -236,48 +391,73 @@ func (w *worker) goalCommandFinished(result operationResult) {
 		w.say(w.tr(i18n.Msg.GoalIdleRequired))
 		return
 	}
+	if c.op == "get" {
+		text, supported := w.goalStatusText(result.data, c.session)
+		if result.err != nil || result.cancelled || !supported {
+			w.mark(c.input.id, store.InboxCancelled)
+			w.say(w.tr(i18n.Msg.GoalUnavailable))
+			return
+		}
+		if w.consumeFinalAction() && w.mark(c.input.id, store.InboxDone) {
+			w.say(text)
+		}
+		return
+	}
 	session, goal, supported := readGoalState(result.data)
 	if result.err != nil || result.cancelled || !supported || session != c.session {
 		w.mark(c.input.id, store.InboxCancelled)
 		w.say(w.tr(i18n.Msg.GoalUnavailable))
 		return
 	}
-	if c.op == "get" {
-		if !w.consumeFinalAction() {
-			return
-		}
-		if w.mark(c.input.id, store.InboxDone) {
-			if goal == nil {
-				w.say(w.tr(i18n.Msg.GoalNone))
-			} else {
-				w.say(w.tr(i18n.Msg.GoalStatus, menuText(goal.Status, 40), menuText(goal.Objective, 700)))
-			}
-		}
+	allowed, planning := nativeRunAllowed(result.data, c.op)
+	if planning {
+		w.mark(c.input.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalPlanMode))
 		return
 	}
 	idle, settled, pending := rpcIdleState(result.data)
 	if !idle || !settled || pending || w.goalMutationBlocked() || w.rpcLastAgentStart > result.events ||
-		client.CommandCatalog().Revision != c.catalogRevision {
+		client.CommandCatalog().Revision != c.catalogRevision || !allowed || goal != nil && goal.exiting {
 		w.mark(c.input.id, store.InboxCancelled)
 		w.say(w.tr(i18n.Msg.GoalIdleRequired))
 		return
 	}
-	if c.op == "drop" {
+	if c.op == "loop" || c.op == "guided" {
+		w.startNativeRun(c, goal, result.events)
+		return
+	}
+	w.submitGoalMutation(c, goal, client, result.events)
+}
+
+func (w *worker) submitGoalMutation(c *goalCommand, goal *nativeGoal, client *omp.Client, through uint64) {
+	check := func() error { return c.checkSubmission(client, through) }
+	if goal != nil && (goal.ID == "" || goal.Objective == "") {
+		w.mark(c.input.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalUnavailable))
+		return
+	}
+	if (c.op == "pause" || c.op == "budget") && !goal.active() {
+		w.mark(c.input.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalNotActive))
+		return
+	}
+	if c.op == "drop" || c.op == "pause" {
 		if goal == nil {
 			w.mark(c.input.id, store.InboxCancelled)
 			w.say(w.tr(i18n.Msg.GoalNone))
 			return
 		}
-		if !w.consumeFinalAction() {
+		if !w.consumeFinalAction() || !w.mark(c.input.id, store.InboxSubmitted) {
 			return
 		}
-		if !w.mark(c.input.id, store.InboxSubmitted) {
-			return
-		}
-		c.dropping, c.dropID = true, goal.ID
+		c.target = goal
 		w.goalCommand = c
-		w.startOrderedOperation("goal_drop", client, func(ctx context.Context) (json.RawMessage, uint64, error) {
-			return callGoalInScope(ctx, client, c.session, c.epoch, map[string]any{"op": "drop"})
+		kind := "goal_drop"
+		if c.op == "pause" {
+			kind = "goal_control"
+		}
+		w.startOrderedOperation(kind, client, func(ctx context.Context) (json.RawMessage, uint64, error) {
+			return client.CallGuarded(ctx, client.ReserveRequestID(), "goal", map[string]any{"op": c.op}, check)
 		}, 0, "", c)
 		return
 	}
@@ -286,13 +466,32 @@ func (w *worker) goalCommandFinished(result operationResult) {
 		w.say(w.tr(i18n.Msg.GoalNotPaused))
 		return
 	}
-	if c.op == "create" && goal != nil && goal.Status != "complete" && goal.Status != "dropped" {
+	// Empty/finished goals need only structured create. Never drop first or
+	// resume a paused goal to make it eligible for an in-place replacement.
+	unfinished := goal != nil && goal.Status != "complete" && goal.Status != "dropped"
+	if c.op == "set" && !unfinished {
+		c.op = "create"
+	}
+	if unfinished && (c.op == "create" || c.op == "set" && !goal.active()) {
 		w.mark(c.input.id, store.InboxCancelled)
 		if goal.Status == "paused" {
 			w.say(w.tr(i18n.Msg.GoalAlreadyPaused))
 		} else {
 			w.say(w.tr(i18n.Msg.GoalRejected, menuText(goal.Status, 40)))
 		}
+		return
+	}
+	// v19.8.8 only exposes replacement and re-budgeting via the builtin.
+	// Its replacement objective is dispatched as a prompt (including skills),
+	// not as inert metadata. Do not execute another command in its place.
+	if c.op == "set" && strings.HasPrefix(c.text, "/") {
+		w.mark(c.input.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalUsage))
+		return
+	}
+	if (c.op == "set" || c.op == "budget") && !client.CommandCatalog().HasBuiltinCommand("goal") {
+		w.mark(c.input.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.GoalUnavailable))
 		return
 	}
 	if !w.consumeFinalAction() {
@@ -302,21 +501,53 @@ func (w *worker) goalCommandFinished(result operationResult) {
 	if !w.submit(q) {
 		return
 	}
+	// Until the writer rechecks the snapshot, a wake can still belong to
+	// the idle runtime. Keep its events intact if no mutation is sent.
+	w.pendingSubmission = &pendingSubmission{q: q}
 	w.beginRootSubmission(q)
 	// The admitted owner is goal, even if a previous branch left stale research mode cached.
 	w.research.root = false
-	root := &goalRoot{session: session, epoch: c.epoch, op: c.op, objective: c.text}
-	if c.op == "resume" {
+	root := &goalRoot{session: c.session, epoch: c.epoch, op: c.op, objective: c.text}
+	switch c.op {
+	case "resume", "budget":
 		root.objective, root.id = goal.Objective, goal.ID
+		if c.op == "budget" {
+			root.budget = c.text
+		}
+	case "set":
+		root.previousID = goal.ID
 	}
 	w.steerFence = steerFence{active: true, goal: root}
+	if c.op == "set" || c.op == "budget" {
+		// Even a local budget ACK can schedule an automatic continuation.
+		// Keep the same owner across admission, all turns and final pause.
+		requestID := client.ReserveRequestID()
+		w.rootRequestID = requestID
+		w.startOrderedOperation("goal_start", client, func(ctx context.Context) (json.RawMessage, uint64, error) {
+			return client.CallGuarded(ctx, requestID, "prompt", map[string]any{"message": "/goal " + c.op + " " + c.text}, check)
+		}, q.id, "")
+		return
+	}
 	fields := map[string]any{"op": c.op}
 	if c.op == "create" {
 		fields["objective"] = c.text
 	}
 	w.startOrderedOperation("goal_start", client, func(ctx context.Context) (json.RawMessage, uint64, error) {
-		return callGoalInScope(ctx, client, session, c.epoch, fields)
+		return client.CallGuarded(ctx, client.ReserveRequestID(), "goal", fields, check)
 	}, q.id, "")
+}
+
+// These mutations target the current goal, not a wire-level goal ID. Refuse
+// an intervening native update, wake or catalog change on the mutation lane.
+func (c *goalCommand) checkSubmission(client *omp.Client, through uint64) error {
+	catalog := client.CommandCatalog()
+	if catalog.SessionID != c.session || catalog.Epoch != c.epoch {
+		return errGoalScopeChanged
+	}
+	if catalog.Revision != c.catalogRevision || client.QueuedEventSequence() != through || client.BufferedOutput() {
+		return errGoalPreflightChanged
+	}
+	return nil
 }
 
 func callGoalInScope(ctx context.Context, client *omp.Client, session string, epoch uint64, fields map[string]any) (json.RawMessage, uint64, error) {
@@ -327,12 +558,77 @@ func callGoalInScope(ctx context.Context, client *omp.Client, session string, ep
 	return client.CallWithEventBoundary(ctx, "goal", fields)
 }
 
+func (g *goalRoot) matchesActivation(native *nativeGoal) bool {
+	if native.ID == "" || native.ID == g.previousID || native.Objective != g.objective || g.id != "" && native.ID != g.id {
+		return false
+	}
+	if g.op == "budget" {
+		return native.active() && native.budgetText() == g.budget
+	}
+	return native.Status == "active" || g.op == "resume" && native.Status == "budget-limited"
+}
+
 func (w *worker) goalSessionCurrent(session string, epoch uint64) bool {
 	if session == "" || w.sessionID != session || w.client == nil {
 		return false
 	}
 	catalog := w.client.CommandCatalog()
 	return catalog.SessionID == session && catalog.Epoch == epoch
+}
+
+// A guided interview can span ordinary prompts. A successful create result
+// provides both the operation and identity, unlike a goal accounting event.
+func (w *worker) adoptToolGoal(raw []byte) {
+	if !w.taskRunning() || w.research.root || w.client == nil || w.steerFence.goal != nil || w.steerFence.run != nil || w.controlOp == controlAbort {
+		return
+	}
+	var event struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Details struct {
+				Op   string      `json:"op"`
+				Goal *nativeGoal `json:"goal"`
+			} `json:"details"`
+		} `json:"result"`
+	}
+	err := json.Unmarshal(raw, &event)
+	g := event.Result.Details.Goal
+	if err != nil || event.Result.IsError || event.Result.Details.Op != "create" || g == nil || g.Status != "active" || g.ID == "" {
+		return
+	}
+	// The reader may already have observed a round trip to another session.
+	// Only the scope of the original prompt can own this tool result.
+	if !w.goalSessionCurrent(w.sessionID, w.rootEpoch) {
+		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+		return
+	}
+	w.steerFence.active = true
+	w.steerFence.goal = &goalRoot{op: "guided", session: w.sessionID, epoch: w.rootEpoch,
+		id: g.ID, objective: g.Objective, activated: true, accepted: true, started: true}
+	w.newSteeredRun()
+
+	// Ordinary prompts allow cancellable mode reads. A stale result must not
+	// start research, block Stop, or retire the newly adopted Goal as research.
+	if c := w.research.control; c != nil && c.phase == "mode" {
+		switch c.intent {
+		case "route":
+			w.cancelResearchControl()
+		case "off":
+			// Only the lookup was sent, not a native disable command.
+			w.endResearchControl(c)
+			w.mark(c.inbox, store.InboxCancelled)
+		case "stop":
+			// Stop was already requested before the tool result arrived.
+			w.endResearchControl(c)
+			w.requestAbort(w.tr(i18n.Msg.AbortRequestedQueuedPromptsCleared))
+		}
+	}
+}
+
+// OMP may issue a terminal ticket without ever starting an agent, even
+// when agentInvoked is true (e.g. the cost gate dropped the prompt).
+func (w *worker) rootDropped(e rpcEvent) bool {
+	return e.Type == "prompt_result" && e.ID != "" && e.ID == w.rootRequestID && (e.Status == "aborted" || e.Status == "error")
 }
 
 // The activation event precedes continuation and its ACK. Turns that happen
@@ -349,24 +645,36 @@ func (w *worker) goalOwnsEvent(goal *goalRoot, e rpcEvent) bool {
 		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		return false
 	}
+	if !goal.started && goal.stopCutoff == nil && w.rootDropped(e) {
+		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+		return false
+	}
 	if e.Type == "goal_updated" {
 		native := e.Goal
 		if native == nil {
 			return false
 		}
-		if !goal.activated && native.ID != "" && native.Objective == goal.objective && (goal.id == "" || native.ID == goal.id) &&
-			(native.Status == "active" || goal.op == "resume" && native.Status == "budget-limited") {
+		if goal.op == "guided" && goal.activated && goal.id == "" {
+			if native.Status != "active" || native.ID == "" {
+				return false
+			}
+			goal.id, goal.objective = native.ID, native.Objective
+		}
+		if !goal.activated && goal.matchesActivation(native) {
 			if goal.foreignRun {
 				// Native can attach goal mode to a streaming run. Its output
 				// cannot safely be attributed to this newly submitted task.
 				w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 				return false
 			}
-			goal.id, goal.activated = native.ID, true
+			goal.id, goal.activated, goal.activatedAt = native.ID, true, w.rpcEventsConsumed
 		}
 		if goal.activated && native.ID != goal.id {
 			w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 			return false
+		}
+		if goal.activated && native.Status == "budget-limited" {
+			goal.steeringClosed = true
 		}
 		if goal.activated && native.Status == "complete" && goal.completedAt == 0 {
 			goal.completedAt = w.rpcEventsConsumed
@@ -379,6 +687,14 @@ func (w *worker) goalOwnsEvent(goal *goalRoot, e rpcEvent) bool {
 	// OMP owns the active session's lifecycle, including extension and background wakes.
 	if goal.activated {
 		switch e.Type {
+		case "prompt_result":
+			// Replacement dispatches the new objective as a first-turn prompt.
+			// A local failure after the native write isn't a successful no-run
+			// goal, and replaying it would replace the objective a second time.
+			if goal.op == "set" && e.ID == w.rootRequestID && e.AgentInvoked != nil && !*e.AgentInvoked && goal.stopCutoff == nil {
+				w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
+				return false
+			}
 		case "agent_start":
 			goal.runEnded = false
 		case "agent_end":
@@ -457,20 +773,48 @@ func (w *worker) goalStopTimedOut(now time.Time) {
 	}
 }
 
+// A builtin refusal also returns a successful local prompt ACK. It is not
+// proof of mutation: require the expected goal_updated in the ACK prefix.
+func (g *goalRoot) acceptedStart(result operationResult) bool {
+	if result.err != nil || result.cancelled || !g.activated || g.activatedAt > result.events {
+		return false
+	}
+	if g.op == "budget" || g.op == "set" {
+		var ack struct {
+			AgentInvoked *bool `json:"agentInvoked"`
+		}
+		if len(result.data) != 0 && json.Unmarshal(result.data, &ack) != nil {
+			return false
+		}
+		if g.op == "budget" {
+			return ack.AgentInvoked != nil && !*ack.AgentInvoked
+		}
+		// The returned first-turn prompt normally has no response data.
+		return ack.AgentInvoked == nil || *ack.AgentInvoked
+	}
+	var ack struct {
+		Goal *nativeGoal `json:"goal"`
+	}
+	return json.Unmarshal(result.data, &ack) == nil && ack.Goal != nil && g.matchesActivation(ack.Goal)
+}
+
 func (w *worker) goalStarted(result operationResult) {
 	goal := w.steerFence.goal
 	if goal == nil {
 		return
 	}
-	if errors.Is(result.err, omp.ErrRequestTooLarge) {
-		w.finishCancelled(w.tr(i18n.Msg.PromptExceedsOmpRPCFrameLimitNoTaskSubmitted))
+	p := w.pendingSubmission
+	w.pendingSubmission = nil
+	if errors.Is(result.err, omp.ErrRequestTooLarge) || errors.Is(result.err, errGoalPreflightChanged) || errors.Is(result.err, errGoalScopeChanged) {
+		w.nativeRunSubmissionFailed(result.err, p)
 		return
 	}
-	if errors.Is(result.err, errGoalScopeChanged) {
-		w.releaseRuntimeWithReason(true, "failure")
-		w.endControlOperation()
-		w.finishCancelled(w.tr(i18n.Msg.GoalScopeChanged))
-		return
+	// For a written goal the activation event, not the ACK, is the boundary.
+	for _, raw := range p.held {
+		w.event(raw)
+		if w.steerFence.goal != goal {
+			return
+		}
 	}
 	if !w.consumeRPCPrefix(w.client, result.events) {
 		if w.steerFence.goal == goal {
@@ -493,19 +837,11 @@ func (w *worker) goalStarted(result operationResult) {
 			return
 		}
 	}
-	var ack struct {
-		Goal *nativeGoal `json:"goal"`
-	}
-	if result.err != nil || result.cancelled || !w.goalSessionCurrent(goal.session, goal.epoch) ||
-		!goal.activated || json.Unmarshal(result.data, &ack) != nil || ack.Goal == nil || ack.Goal.ID != goal.id ||
-		(ack.Goal.Status != "active" && (goal.op != "resume" || ack.Goal.Status != "budget-limited")) {
+	if !w.goalSessionCurrent(goal.session, goal.epoch) || !goal.acceptedStart(result) {
 		w.retireTaskRuntime(w.tr(i18n.Msg.GoalOutcomeUncertain))
 		return
 	}
 	goal.accepted = true
-	if ack.Goal.Status == "budget-limited" {
-		goal.steeringClosed = true
-	}
 	w.touchBinding()
 	// With RPC continuation disabled or abandoned, creation may never start a run.
 	if !goal.started {

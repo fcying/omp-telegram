@@ -332,21 +332,68 @@ func TestMigrationAtomicCommitAndDuplicate(t *testing.T) {
 	}
 }
 
+func TestMigrationTransfersPlanOnlyToRecoveredSource(t *testing.T) {
+	for _, action := range []string{"commit", "recover candidate", "recover old"} {
+		for _, state := range []string{"active", "notified"} {
+			t.Run(action+"/"+state, func(t *testing.T) {
+				s := openTestStore(t, t.TempDir())
+				m := migrationFixture(t, s)
+				requireStoreOK(t, s.TrackPlan(m.Source, true))
+				if state == "notified" {
+					_, err := s.NotifyPlanReset(m.Source, "original reset")
+					requireStoreOK(t, err)
+				}
+				m = prepareVerifiedMigration(t, s, m)
+				target := migrationTarget(m)
+				if action == "recover old" {
+					target.Session, target.SessionID = m.Source.Session, m.Source.SessionID
+				}
+				if action == "commit" {
+					requireStoreOK(t, s.CommitMigration(m, target, "committed"))
+				} else {
+					requireStoreOK(t, s.ResolveMigration(m, target, "recovered"))
+				}
+				pending, enqueued, err := s.EnsurePlanReset(target, "new reset")
+				requireStoreOK(t, err)
+				old := action == "recover old"
+				if pending != old || enqueued != (old && state == "active") {
+					t.Fatalf("after migration: pending=%v enqueued=%v", pending, enqueued)
+				}
+				var marker bool
+				requireStoreOK(t, s.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?)", planKey(target)).Scan(&marker))
+				if marker != old {
+					t.Fatalf("after migration: Plan marker present=%v", marker)
+				}
+			})
+		}
+	}
+}
+
 func TestMigrationNotificationFailureRollsBack(t *testing.T) {
-	for _, resolve := range []bool{false, true} {
-		t.Run(map[bool]string{false: "commit", true: "resolve"}[resolve], func(t *testing.T) {
+	for _, action := range []string{"commit", "resolve", "recover old"} {
+		t.Run(action, func(t *testing.T) {
 			s := openTestStore(t, t.TempDir())
 			m := prepareVerifiedMigration(t, s, migrationFixture(t, s))
+			requireStoreOK(t, s.TrackPlan(m.Source, true))
 			_, err := s.DB.Exec("CREATE TRIGGER reject_notice BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT,'notification failure'); END")
 			requireStoreOK(t, err)
 			publish := s.CommitMigration
-			if resolve {
+			target := migrationTarget(m)
+			if action != "commit" {
 				publish = s.ResolveMigration
 			}
-			if err := publish(m, migrationTarget(m), "完成"); err == nil {
+			if action == "recover old" {
+				target.Session, target.SessionID = m.Source.Session, m.Source.SessionID
+			}
+			if err := publish(m, target, "完成"); err == nil {
 				t.Fatal("notification failure was ignored")
 			}
 			assertMigrationUnchanged(t, s, m)
+			var marker int64
+			requireStoreOK(t, s.DB.QueryRow("SELECT value FROM meta WHERE key=?", planKey(m.Source)).Scan(&marker))
+			if marker != m.Source.Generation {
+				t.Fatalf("failed migration changed Plan generation to %d", marker)
+			}
 			var state InboxState
 			requireStoreOK(t, s.DB.QueryRow("SELECT state FROM inbox WHERE id=100").Scan(&state))
 			if state != InboxSubmitted {
@@ -354,7 +401,7 @@ func TestMigrationNotificationFailureRollsBack(t *testing.T) {
 			}
 			_, err = s.DB.Exec("DROP TRIGGER reject_notice")
 			requireStoreOK(t, err)
-			requireStoreOK(t, publish(m, migrationTarget(m), "完成"))
+			requireStoreOK(t, publish(m, target, "完成"))
 		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 	"omp-telegram/internal/store"
 	"omp-telegram/internal/telegram"
@@ -443,6 +444,51 @@ func TestMigrationWorkflowExplicitRecoveryNeverRepeatsHandoffOrCreation(t *testi
 			migrationWorkflowInbox(t, w, 102, store.InboxDone)
 			if migrationWorkflowTraceCount(trace, "handoff") != 1 || migrationWorkflowTraceCount(trace, "migration_command") != 1 || migrationWorkflowTraceCount(trace, "new_session") != 1 {
 				t.Fatal("explicit recovery repeated handoff or fresh-session initialization")
+			}
+		})
+	}
+}
+
+func TestMigrationRecoveryPlanGuard(t *testing.T) {
+	for _, mode := range []string{"old", "old already notified", "candidate", "candidate Plan enabled"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "off")
+			w, _, trace := migrationWorkflowWorker(t, "held")
+			source, m := migrationWorkflowToVerify(t, w)
+			waitFixtureRPCTrace(t, trace, "migration_waiting", m.CandidateID)
+			requireStoreOK(t, w.b.db.TrackPlan(source, true))
+			notice := w.tr(i18n.Msg.PlanReset)
+			if mode == "old already notified" {
+				_, err := w.b.db.NotifyPlanReset(source, notice)
+				requireStoreOK(t, err)
+			}
+			acceptWorkerInput(t, w, 101, "/stop")
+			old := strings.HasPrefix(mode, "old")
+			enabled := mode == "candidate Plan enabled"
+			argument := m.CandidateID
+			if old {
+				argument = "old"
+			}
+			if enabled {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
+			}
+			acceptWorkerInput(t, w, 102, "/migrate recover "+argument)
+			migrationWorkflowStep(t, w, "recover-start")
+			migrationWorkflowStep(t, w, "recover-verify")
+			if w.migrationLocked() || !w.plan.supported || w.plan.reset != old || w.plan.tracked != enabled {
+				t.Fatalf("wrong Plan guard after recovery: %+v", w.plan)
+			}
+			if old {
+				if strings.Count(nativeOutputs(t, w), notice) != 1 {
+					t.Fatal("recover old lost or duplicated the Plan reset notice")
+				}
+				acceptWorkerInput(t, w, 103, "blocked after recovery")
+				migrationWorkflowInbox(t, w, 103, store.InboxCancelled)
+				if researchTraceCount(trace, "prompt", "blocked after recovery") != 0 {
+					t.Fatal("recover old submitted work before an explicit Plan choice")
+				}
+			} else if strings.Contains(nativeOutputs(t, w), notice) {
+				t.Fatal("candidate inherited the source's Plan reset notice")
 			}
 		})
 	}

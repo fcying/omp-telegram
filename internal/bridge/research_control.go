@@ -22,6 +22,7 @@ type researchControl struct {
 	inbox                          int64
 	input                          incoming
 	queued, accepted, completed    bool
+	coldStart                      bool
 	cancel                         context.CancelFunc
 	ctx                            context.Context
 	deadline                       time.Time
@@ -50,6 +51,13 @@ func (w *worker) newResearchControl(client *omp.Client, intent string, inbox int
 		intent: intent, inbox: inbox, ctx: ctx, cancel: cancel}
 	w.research.control = c
 	return c
+}
+
+// The actor can queue ordinary text while restoring. One-shot inputs and
+// downloads must wait until identity and the saved Plan marker are checked.
+func (w *worker) researchRestorePending() bool {
+	c := w.research.control
+	return c != nil && c.coldStart && c.phase == "identity"
 }
 
 func (w *worker) researchControlScope(c *researchControl) bool {
@@ -180,6 +188,7 @@ func (w *worker) beginResearchDisable(inbox int64) {
 		w.retireResearch(w.tr(i18n.Msg.AutoresearchForciblyInterruptedTaskOutcomeUncertainWillNotReplayed))
 	}
 	w.research.disablePending, w.resumeFailed = true, true
+	_, connected := w.runtimeClient()
 	client, err := w.prepareResearchControlRuntime()
 	if err != nil {
 		w.mark(inbox, store.InboxUncertain)
@@ -187,9 +196,10 @@ func (w *worker) beginResearchDisable(inbox int64) {
 		return
 	}
 	c := w.newResearchControl(client, "off", inbox)
+	c.coldStart = !connected
 	c.text = "/autoresearch off"
 	w.researchControlCall(c, "identity", func(ctx context.Context) (json.RawMessage, error) {
-		info, err := client.SessionInfo(ctx)
+		info, err := client.StartupInfo(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -314,7 +324,7 @@ func (w *worker) researchControlFinished(result operationResult) {
 	client := c.client
 	switch c.phase {
 	case "identity":
-		var info omp.SessionInfo
+		var info omp.StartupInfo
 		if json.Unmarshal(result.data, &info) != nil {
 			w.researchControlFailed(c)
 			return
@@ -325,6 +335,23 @@ func (w *worker) researchControlFinished(result operationResult) {
 			!sameWorkspace(info.CWD, w.binding.Workspace) || !w.claimSessionAt(w.binding.Session, info.File, info.ID) {
 			w.researchControlFailed(c)
 			return
+		}
+		// A closed binding only borrows a process to disable research. Its
+		// Plan marker belongs to the next explicit resume, not this control.
+		if c.coldStart && w.binding.Running {
+			if !w.initRuntimePlan(info.PlanSnapshot, true) {
+				w.researchControlFailed(c)
+				return
+			}
+			if w.plan.reset {
+				// The reset notice is durable. Drop preserved work now so
+				// dispatch neither replays it nor emits a second notice.
+				w.clearQueue()
+			}
+		}
+		if w.binding.Running && !w.plan.reset && len(w.albums) != 0 {
+			// Advance past identity before resuming any already queued albums.
+			defer w.resumeSealedAlbums()
 		}
 		w.announceDefaultModelFallback(client)
 		catalog := client.CommandCatalog()
@@ -346,7 +373,9 @@ func (w *worker) researchControlFinished(result operationResult) {
 			w.researchControlFailed(c)
 			return
 		}
-		w.rememberResearchMode(client, enabled)
+		if w.binding.Running {
+			w.rememberResearchMode(client, enabled)
+		}
 		if c.phase == "postmode" {
 			if c.intent != "local" && enabled {
 				w.researchControlFailed(c)
@@ -460,7 +489,11 @@ func (w *worker) finishResearchControl(c *researchControl, enabled bool) {
 	}
 	w.research.disablePending, w.resumeFailed = false, false
 	w.research.root = false
-	w.touchBinding()
+	if w.binding.Running {
+		w.touchBinding()
+	} else {
+		w.closeRuntime()
+	}
 	if c.intent == "off" {
 		w.uiStopped = false
 		w.mark(c.inbox, store.InboxDone)

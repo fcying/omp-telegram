@@ -331,8 +331,12 @@ func (w *worker) routeFollowupInput(in *incoming) bool {
 		return true
 	}
 	hasAttachment := message.HasAttachment()
-	albumID := albumKey{group: message.MediaGroupID, user: message.From.ID}
-	if hasAttachment && message.MediaGroupID != "" && r.State == "consumed" &&
+	isAlbum := hasAttachment && message.MediaGroupID != ""
+	var albumID albumKey
+	if isAlbum {
+		albumID = albumKey{group: message.MediaGroupID, user: message.From.ID}
+	}
+	if isAlbum && r.State == "consumed" &&
 		w.followupInputScope(r, time.Now()) && reply.MessageID == r.PromptID {
 		album := w.albums[albumID]
 		if album != nil && album.ownerID == r.InboxID {
@@ -352,8 +356,14 @@ func (w *worker) routeFollowupInput(in *incoming) bool {
 		return true
 	}
 	text := strings.TrimSpace(message.Text)
+	// A managed command must be sent directly, not as a reply to this prompt.
+	if !hasAttachment && managedCommand(text, w.b.bot.Username) {
+		w.mark(in.id, store.InboxCancelled)
+		w.say(w.tr(i18n.Msg.ManagedDirect))
+		return true
+	}
 	command, _, foreign := parseSlashInvocation(text, w.b.bot.Username)
-	// Explicit Bridge commands retain their lifecycle and authorization paths;
+	// Other explicit Bridge commands retain their lifecycle and authorization paths;
 	// only the bridge-generated quote is removed, never arbitrary user context.
 	if !hasAttachment && strings.HasPrefix(text, "/") && !foreign && knownBridgeCommand(command) {
 		stripFollowupQuote(in)
@@ -367,6 +377,14 @@ func (w *worker) routeFollowupInput(in *incoming) bool {
 	if w.handleMigrationIncoming(*in) {
 		return true
 	}
+	if isAlbum && w.albumIsSuppressed(albumID) {
+		w.mark(in.id, store.InboxCancelled)
+		return true
+	}
+	if w.researchRestorePending() {
+		w.rejectResearchRestoreInput(in.id, albumID)
+		return true
+	}
 	if _, err := w.ensureRuntime(); err != nil {
 		if w.ctx.Err() == nil {
 			w.say(w.errorText(err))
@@ -374,12 +392,17 @@ func (w *worker) routeFollowupInput(in *incoming) bool {
 		}
 		return true
 	}
-	admissionID := in.id
-	if hasAttachment && message.MediaGroupID != "" {
-		if w.albumIsSuppressed(albumID) {
-			w.mark(in.id, store.InboxCancelled)
-			return true
+	// A reset can be discovered during lazy resume. Leave the follow-up
+	// request usable and reject the entire album before consuming its token.
+	if w.plan.reset {
+		if isAlbum {
+			w.suppressAlbum(albumID)
 		}
+		w.rejectPlanInput(in.id)
+		return true
+	}
+	admissionID := in.id
+	if isAlbum {
 		if album := w.albums[albumID]; album != nil {
 			admissionID = album.ownerID
 		}

@@ -579,7 +579,7 @@ func TestMain(m *testing.M) {
 		var heldSessionName map[string]any
 		goalStateAction := ""
 		if goalMode == "budget" || goalMode == "drop-no-op" {
-			fixtureGoal = map[string]any{"id": "fixture-goal", "status": "paused", "objective": "budgeted task"}
+			fixtureGoal = map[string]any{"id": "fixture-goal", "status": "paused", "objective": "budgeted task", "tokenBudget": 1000, "tokensUsed": 1234, "timeUsedSeconds": 65}
 		}
 		goalUpdate := func(status string) {
 			fixtureGoal["status"] = status
@@ -641,6 +641,9 @@ func TestMain(m *testing.M) {
 				{"name": "status", "source": "builtin", "description": "Native status"},
 				{"name": "move", "source": "builtin", "description": "Move workspace"},
 			}
+		}
+		if nativeMode == "goal" {
+			nativeCommands = append(nativeCommands, map[string]any{"name": "loop", "source": "builtin"}, map[string]any{"name": "guided-goal", "source": "builtin"})
 		}
 		if nativeMode != "fast-missing" {
 			source := "builtin"
@@ -1216,6 +1219,11 @@ func TestMain(m *testing.M) {
 					recordFixtureRPCTrace("auto_name_state_waiting", "")
 					continue
 				}
+				levels := os.Getenv("OMP_TELEGRAM_FIXTURE_THINKING_LEVELS")
+				if levels != "" {
+					resp["data"].(map[string]any)["thinkingLevels"] = json.RawMessage(levels)
+					resp["data"].(map[string]any)["configuredThinkingLevel"] = configuredThinking
+				}
 				resp["data"].(map[string]any)["fixtureUIResponses"] = uiResponses
 				resp["data"].(map[string]any)["fixtureAskDialogEnabled"] = askDialogEnabled
 				if contextUsage != nil {
@@ -1229,7 +1237,14 @@ func TestMain(m *testing.M) {
 				if os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL_EXIT") == "1" {
 					resp["data"].(map[string]any)["goal"] = nil
 				}
+				plan := os.Getenv("OMP_TELEGRAM_FIXTURE_PLAN")
+				if plan == "unknown-type" {
+					resp["data"].(map[string]any)["planModeEnabled"] = "PRIVATE"
+				} else if plan != "" && plan != "missing" {
+					resp["data"].(map[string]any)["planModeEnabled"] = plan == "on"
+				}
 				if goalMode != "" {
+					resp["data"].(map[string]any)["loop"] = nil
 					if goalStateAction == "busy-once" {
 						goalStateAction = ""
 						resp["data"].(map[string]any)["isSettled"] = false
@@ -1270,7 +1285,16 @@ func TestMain(m *testing.M) {
 					continue
 				}
 			case "handoff":
-				if streaming.Load() {
+				if cmd["local"] == true {
+					recordFixtureRPCTrace("local_handoff", "")
+					if cmd["customInstructions"] != nil {
+						resp["success"] = false
+					} else if rootPrompts == 0 {
+						resp["data"] = nil
+					} else {
+						resp["data"] = map[string]any{"savedPath": "private-handoff-path"}
+					}
+				} else if streaming.Load() {
 					resp["success"] = false
 				} else if cmd["customInstructions"] == "hold" {
 					recordFixtureRPCOrder("handoff")
@@ -1432,6 +1456,17 @@ func TestMain(m *testing.M) {
 						sessionName = "Fixture task title"
 						emit(map[string]any{"type": "command_output", "text": "Session renamed to " + sessionName + "."})
 					}
+					emit(resp)
+					continue
+				}
+				if (text == "/plan on" || text == "/plan off") && os.Getenv("OMP_TELEGRAM_FIXTURE_PLAN") != "" {
+					// A refusal has the same local ACK as a successful mode change.
+					resp["data"] = map[string]any{"agentInvoked": false}
+					emit(resp)
+					continue
+				}
+				if text == "/loop off" && nativeMode == "goal" {
+					resp["data"] = map[string]any{"agentInvoked": false}
 					emit(resp)
 					continue
 				}
@@ -3317,10 +3352,12 @@ func TestProgressThinkingVisibility(t *testing.T) {
 	} {
 		w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
 		w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = tc.mode, tc.enabled
-		w.event([]byte(progressSummaryEvent))
-		preview := w.renderProgress()
-		if strings.Contains(preview, "Thinking...") != tc.visible || strings.Contains(preview, "Reviewing files") != tc.visible || strings.Contains(preview, "private") || strings.Contains(preview, "signature") || strings.Contains(preview, "untrusted delta") {
-			t.Fatalf("mode %s, enabled %t: unexpected preview %q", tc.mode, tc.enabled, preview)
+		for _, marker := range []string{"summary", "titles"} {
+			w.event([]byte(strings.Replace(progressSummaryEvent, "summary", marker, 1)))
+			preview := w.renderProgress()
+			if strings.Contains(preview, "Thinking...") != tc.visible || strings.Contains(preview, "Reviewing files") != tc.visible || strings.Contains(preview, "private") || strings.Contains(preview, "signature") || strings.Contains(preview, "untrusted delta") {
+				t.Fatalf("mode %s, enabled %t, %s: unexpected preview %q", tc.mode, tc.enabled, marker, preview)
+			}
 		}
 	}
 }
@@ -3341,6 +3378,9 @@ func TestProgressThinkingOnlyShowsMarkedSummary(t *testing.T) {
 		`{"type":"thinking","thinking":"private","summary":false}`,
 		`{"type":"thinking","thinking":"private"}`,
 		`{"type":"redactedThinking","thinking":"private","summary":true}`,
+		`{"type":"redactedThinking","thinking":"private","titles":true}`,
+		`{"type":"thinking","thinking":"private","titles":false}`,
+		`{"type":"thinking","thinking":"private","titles":"true"}`,
 	} {
 		w.event([]byte(`{"type":"message_update","message":{"role":"assistant","content":[` + block + `]},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"private"}}`))
 		preview := w.renderProgress()
@@ -3357,6 +3397,35 @@ func TestProgressThinkingOnlyShowsMarkedSummary(t *testing.T) {
 	sendRealtimePreview(t, w)
 	if strings.Contains(w.lastPreview, "Thinking") || !strings.Contains(w.lastPreview, "answer") {
 		t.Fatalf("stale thinking preview after answer: %q", w.lastPreview)
+	}
+}
+
+func TestProgressThinkingTitlesShareSummaryBudget(t *testing.T) {
+	w, f, _ := setupWorkspaceWorker(t)
+	w.b.cfg.ProgressMode, w.b.cfg.ShowThinking = "summary", true
+	w.b.cfg.ThinkingMaxLength = 15
+	w.active, w.busy = 10, true
+	w.previewResult = make(chan previewResult, 1)
+	requireStoreOK(t, w.b.db.Accept(10, []byte(`{"update_id":10}`)))
+	requireStoreOK(t, w.b.db.Mark(10, "submitted"))
+	const snapshot = `{"type":"message_update","message":{"role":"assistant","content":[
+		{"type":"thinking","summary":true,"thinking":"Read"},
+		{"type":"thinking","thinking":"private"},
+		{"type":"thinking","titles":true,"thinking":"Check\n\nEdit\n","thinkingSignature":"signature"}]},
+		"assistantMessageEvent":{"type":"thinking_delta","contentIndex":2,"delta":"private"}}`
+	w.event([]byte(snapshot))
+	first := sendRealtimePreview(t, w)
+	if !f.has(11, "Read\nCheck\nEdit") || f.has(11, "private") || f.has(11, "signature") {
+		t.Fatal("title lines were lost or unmarked text entered the progress message")
+	}
+	w.event([]byte(strings.Replace(snapshot, `Edit\n`, `Edit\nTest\n`, 1)))
+	next := sendRealtimePreview(t, w)
+	if next.id != first.id || next.created || w.progress.Thinking.summary != "Check\nEdit\nTest" {
+		t.Fatal("title refresh did not drop just the oldest complete line")
+	}
+	w.event([]byte(`{"type":"auto_retry_start"}`))
+	if strings.Contains(w.renderProgress(), "Check") || w.hasAssistantBody() || len(researchReplies(t, w, 10)) != 0 {
+		t.Fatal("temporary titles survived retry or entered formal delivery")
 	}
 }
 

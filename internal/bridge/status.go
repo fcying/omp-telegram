@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -14,22 +15,90 @@ import (
 
 // Decode only fields that are safe to display, never raw model configuration.
 type statusState struct {
-	// ConfiguredThinking is an actor-owned projection, not native effective state.
-	ConfiguredThinking string `json:"-"`
+	omp.ThinkingSnapshot
+	ConfiguredThinking string `json:"-"` // Actor fallback for legacy snapshots only.
 
-	Model           omp.Model `json:"model"`
-	SessionID       string    `json:"sessionId"`
-	SessionName     string    `json:"sessionName"`
-	FastModeEnabled *bool     `json:"fastModeEnabled"`
-	FastModeActive  *bool     `json:"fastModeActive"`
-	IsStreaming     *bool     `json:"isStreaming"`
-	IsCompacting    *bool     `json:"isCompacting"`
-	TokensPerSecond *float64  `json:"tokensPerSecond"`
+	Model           omp.Model     `json:"model"`
+	SessionID       string        `json:"sessionId"`
+	SessionName     string        `json:"sessionName"`
+	Loop            *loopSnapshot `json:"loop"`
+	FastModeEnabled *bool         `json:"fastModeEnabled"`
+	FastModeActive  *bool         `json:"fastModeActive"`
+	IsStreaming     *bool         `json:"isStreaming"`
+	IsCompacting    *bool         `json:"isCompacting"`
+	TokensPerSecond *float64      `json:"tokensPerSecond"`
 	ContextUsage    *struct {
 		Tokens        *int64   `json:"tokens"`
 		ContextWindow *int64   `json:"contextWindow"`
 		Percent       *float64 `json:"percent"`
 	} `json:"contextUsage"`
+}
+
+// Only /status reads these fields. Recurring bar probes don't need to walk
+// the advisor roster or task lists, and neither view needs their text.
+type detailedStatusState struct {
+	statusState
+	PlanModeEnabled        omp.OptionalBool   `json:"planModeEnabled"`
+	FastModeSupported      omp.OptionalBool   `json:"fastModeSupported"`
+	ExtendedContextEnabled omp.OptionalBool   `json:"extendedContextEnabled"`
+	AdvisorEnabled         omp.OptionalBool   `json:"advisorEnabled"`
+	ComputerActive         omp.OptionalBool   `json:"computerActive"`
+	Advisors               statusAdvisorCount `json:"advisors"`
+	TodoPhases             statusTodoCounts   `json:"todoPhases"`
+}
+
+type statusAdvisorCount struct {
+	count int
+	known bool
+}
+
+func (c *statusAdvisorCount) UnmarshalJSON(raw []byte) error {
+	*c = statusAdvisorCount{}
+	var roster []*struct{}
+	if json.Unmarshal(raw, &roster) != nil || roster == nil {
+		return nil
+	}
+	for _, advisor := range roster {
+		if advisor == nil {
+			return nil
+		}
+	}
+	*c = statusAdvisorCount{count: len(roster), known: true}
+	return nil
+}
+
+type statusTodoCounts struct {
+	phases, closed, total int
+}
+
+func (c *statusTodoCounts) UnmarshalJSON(raw []byte) error {
+	*c = statusTodoCounts{}
+	var phases []struct {
+		Tasks []struct {
+			Status string `json:"status"`
+		} `json:"tasks"`
+	}
+	if json.Unmarshal(raw, &phases) != nil {
+		return nil
+	}
+	next := statusTodoCounts{phases: len(phases)}
+	for _, phase := range phases {
+		if phase.Tasks == nil {
+			return nil
+		}
+		next.total += len(phase.Tasks)
+		for _, task := range phase.Tasks {
+			switch task.Status {
+			case "completed", "abandoned": // OMP's isClosedTodo
+				next.closed++
+			case "pending", "in_progress":
+			default:
+				return nil // Don't report partial counts for an unknown schema.
+			}
+		}
+	}
+	*c = next
+	return nil
 }
 
 type statusModeResult struct {
@@ -51,9 +120,16 @@ func formatStatus(language i18n.Language, s statusState, workspace, sessionID, h
 	if name := menuText(s.SessionName, 160); name != "" {
 		session = i18n.Text(language, i18n.Msg.NamedSessionIdentity, name, session)
 	}
-	return i18n.Text(language, i18n.Msg.DetailedStatus,
+	text := i18n.Text(language, i18n.Msg.DetailedStatus,
 		clipUTF16(statusWorkspace(workspace, home), 1024), session, s.modelText(language), s.thinkingText(language), s.fastText(language), s.contextText(language),
 		statusBoolText(language, s.IsStreaming, i18n.Msg.Yes, i18n.Msg.No), statusBoolText(language, s.IsCompacting, i18n.Msg.Yes, i18n.Msg.No), queued, s.speedText(language))
+	if s.Loop != nil {
+		text += "\n" + i18n.Text(language, i18n.Msg.LoopStatus, menuText(s.Loop.State, 32))
+		if limit := s.Loop.Limit; limit != nil && limit.Kind == "iterations" {
+			text += " - " + i18n.Text(language, i18n.Msg.LoopRemaining, limit.Remaining)
+		}
+	}
+	return text
 }
 
 func (s statusState) modelText(language i18n.Language) string {
@@ -64,7 +140,7 @@ func (s statusState) modelText(language i18n.Language) string {
 }
 
 func (s statusState) thinkingText(language i18n.Language) string {
-	if thinking := menuText(s.ConfiguredThinking, 32); thinking != "" {
+	if thinking := menuText(s.ThinkingSelector().Or(s.ConfiguredThinking), 32); thinking != "" {
 		return thinking
 	}
 	return i18n.Text(language, i18n.Msg.Unavailable)
@@ -96,12 +172,29 @@ func (s statusState) speedText(language i18n.Language) string {
 	return i18n.Text(language, i18n.Msg.Unavailable)
 }
 
-func formatRuntimeStatus(language i18n.Language, s statusState, workspace, sessionID, home string, queued int, idle time.Duration, connected bool) string {
+func formatRuntimeStatus(language i18n.Language, s detailedStatusState, workspace, sessionID, home string, queued int, idle time.Duration, connected bool) string {
+	text := formatStatus(language, s.statusState, workspace, sessionID, home, queued)
+	addFlag := func(label i18n.Message, flag omp.OptionalBool, yes, no i18n.Message) {
+		if flag.Value != nil {
+			text += "\n" + i18n.Text(language, label, statusBoolText(language, flag.Value, yes, no))
+		}
+	}
+	addFlag(i18n.Msg.StatusPlanMode, s.PlanModeEnabled, i18n.Msg.On, i18n.Msg.Off)
+	addFlag(i18n.Msg.StatusFastSupported, s.FastModeSupported, i18n.Msg.Yes, i18n.Msg.No)
+	addFlag(i18n.Msg.StatusExtendedContext, s.ExtendedContextEnabled, i18n.Msg.On, i18n.Msg.Off)
+	addFlag(i18n.Msg.StatusAdvisor, s.AdvisorEnabled, i18n.Msg.On, i18n.Msg.Off)
+	if s.Advisors.known {
+		text += "\n" + i18n.Text(language, i18n.Msg.StatusAdvisorCount, s.Advisors.count)
+	}
+	addFlag(i18n.Msg.StatusComputerActive, s.ComputerActive, i18n.Msg.Yes, i18n.Msg.No)
+	if todo := s.TodoPhases; todo.phases > 0 {
+		text += "\n" + i18n.Text(language, i18n.Msg.StatusTodoCounts, todo.phases, todo.closed, todo.total)
+	}
 	runtime := i18n.Msg.RuntimeReleased
 	if connected {
 		runtime = i18n.Msg.RuntimeConnected
 	}
-	return formatStatus(language, s, workspace, sessionID, home, queued) + i18n.Text(language, i18n.Msg.RuntimeStatus, i18n.Text(language, runtime), statusIdle(language, idle))
+	return text + i18n.Text(language, i18n.Msg.RuntimeStatus, i18n.Text(language, runtime), statusIdle(language, idle))
 }
 
 func (w *worker) releaseStatusRuntime(result operationResult, valid bool) {
@@ -109,7 +202,7 @@ func (w *worker) releaseStatusRuntime(result operationResult, valid bool) {
 	if !ok || mode == nil || !mode.temporary || w.statusReleaseClientID == 0 {
 		return
 	}
-	if !w.canReleaseRuntime() || w.statusReleaseClientID != w.client.ID() {
+	if w.plan.tracked || !w.canReleaseRuntime() || w.statusReleaseClientID != w.client.ID() {
 		w.statusReleaseClientID = 0
 		return
 	}

@@ -302,6 +302,13 @@ func (s *Store) publishMigration(m Migration, target Binding, notice string, rec
 	if _, err := tx.Exec("UPDATE bindings SET workspace=?,session=?,session_id=?,generation=?,last_used_at=?,running=?,interrupted=?,auto_session_name_pending=0 WHERE bot=? AND chat=? AND thread=?", target.Workspace, target.Session, target.SessionID, target.Generation, target.LastUsedAt, target.Running, target.Interrupted, target.Bot, target.Chat, target.Thread); err != nil {
 		return err
 	}
+	if source {
+		if err := carryPlan(tx, current.Source.Generation, target); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec("DELETE FROM meta WHERE key=?", planKey(target)); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM migrations WHERE id=?", current.ID); err != nil {
 		return err
 	}
