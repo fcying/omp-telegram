@@ -838,8 +838,8 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 			t.Fatal("command help exceeds a single Telegram message")
 		}
 		lines := strings.Split(help, "\n")
-		if len(lines) != len(menu)+2 {
-			t.Fatalf("unexpected /help entry count: %d", len(lines)-2)
+		if len(lines) != len(menu)+1 {
+			t.Fatalf("unexpected /help entry count: %d", len(lines)-1)
 		}
 		for index, entry := range menu {
 			if !telegramMenuCommandName(entry.Command) || entry.Description == "" || utf16Length(entry.Description) > 256 {
@@ -850,7 +850,7 @@ func TestBridgeCommandUsageInMenuAndHelp(t *testing.T) {
 			if !hasUsage {
 				prefix += "- "
 			}
-			if lines[index+2] != prefix+entry.Description {
+			if lines[index+1] != prefix+entry.Description {
 				t.Fatalf("menu and help disagree for /%s: %q", entry.Command, entry.Description)
 			}
 			switch entry.Command {

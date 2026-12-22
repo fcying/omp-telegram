@@ -77,7 +77,7 @@ func researchRound(t *testing.T, w *worker, text string) {
 
 func researchReplies(t *testing.T, w *worker, id int64) []string {
 	t.Helper()
-	rows, err := w.b.db.DB.Query("SELECT CASE WHEN header='' THEN text ELSE header||char(10)||char(10)||text END FROM outbox WHERE inbox_id=? ORDER BY id", id)
+	rows, err := w.b.db.DB.Query("SELECT CASE WHEN header='' THEN text ELSE header||char(10)||text END FROM outbox WHERE inbox_id=? ORDER BY id", id)
 	requireStoreOK(t, err)
 	defer rows.Close()
 	var replies []string

@@ -630,11 +630,11 @@ func (w *worker) showResumePage(c confirmation, page int, messageID int64) {
 	if c.action == "export" {
 		heading = w.tr(i18n.Msg.ExportOmpSession)
 	}
-	text.WriteString(heading + w.tr(i18n.Msg.Page, page+1, pages) + "\n\n")
+	text.WriteString(heading + w.tr(i18n.Msg.Page, page+1, pages))
 	if c.action == "export" {
-		text.WriteString(w.tr(i18n.Msg.FormatLine, strings.ToUpper(c.exportFormat)))
+		text.WriteString("\n" + w.tr(i18n.Msg.FormatLine, strings.ToUpper(c.exportFormat)))
 	}
-	text.WriteString(askLiteral(current.text, 3*len(current.text)+16))
+	text.WriteString(current.literalLine())
 	keyboard := &telegram.Keyboard{}
 	add := func(label string, option resumePickerOption) telegram.Button {
 		index := len(c.options)

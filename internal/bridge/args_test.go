@@ -539,7 +539,7 @@ func TestArgsCommandMenuUsesConfiguredLabels(t *testing.T) {
 	command("/args")
 	text, _ := pickerView(t, f)
 	buttons := pickerButtons(t, f)
-	if !strings.Contains(text, "Current OMP argument preset: 1") || !strings.Contains(text, "1. * Plus") || !strings.Contains(text, "2. Pro") || len(buttons) != 3 || buttons[0]["text"] != "* 1" || buttons[1]["text"] != "2" || buttons[2]["text"] != "Cancel" {
+	if strings.Contains(text, "\n\n") || !strings.Contains(text, "Current OMP argument preset: 1") || !strings.Contains(text, "1. * Plus") || !strings.Contains(text, "2. Pro") || len(buttons) != 3 || buttons[0]["text"] != "* 1" || buttons[1]["text"] != "2" || buttons[2]["text"] != "Cancel" {
 		t.Fatalf("labeled preset menu = %q, %v", text, buttons)
 	}
 	if strings.Contains(text, first) || strings.Contains(text, second) {

@@ -380,7 +380,7 @@ func (w *worker) showModelPage(c confirmation, page int) {
 	if len(c.uiPages) > 1 {
 		title += w.tr(i18n.Msg.Page, page+1, len(c.uiPages))
 	}
-	title += "\n\n" + askLiteral(current.text, 3*len(current.text)+16)
+	title += current.literalLine()
 	w.confirm(c, title, buttons)
 }
 

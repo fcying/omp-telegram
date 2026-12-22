@@ -431,7 +431,7 @@ func (w *worker) showArgsMenuPage(c confirmation, page int) {
 	if pages > 1 {
 		title += w.tr(i18n.Msg.Page, page+1, pages)
 	}
-	title += "\n\n" + askLiteral(currentPage.text, 3*len(currentPage.text)+16)
+	title += currentPage.literalLine()
 	w.confirm(c, title, options)
 }
 

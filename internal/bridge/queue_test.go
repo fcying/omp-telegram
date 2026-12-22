@@ -148,7 +148,7 @@ func TestQueueViewerCancelsOnlySelectedPendingTask(t *testing.T) {
 
 	command("/queue")
 	menu := latestQueueMenu(t, f)
-	if !strings.Contains(menu.text, "Running: yes") || !strings.Contains(menu.text, "Pending: 2") {
+	if strings.Contains(menu.text, "\n\n") || !strings.Contains(menu.text, "Running: yes") || !strings.Contains(menu.text, "Pending: 2") {
 		t.Fatalf("queue summary = %q", menu.text)
 	}
 	for _, row := range menu.rows {

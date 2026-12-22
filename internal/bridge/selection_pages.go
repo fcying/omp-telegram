@@ -78,6 +78,11 @@ func selectionPages(options []askOption) []selectionPage {
 	return pages
 }
 
+func (p selectionPage) literalLine() string {
+	// Long backtick runs can triple encoded fence size; this budget never clips.
+	return askLine(askLiteral(p.text, 3*len(p.text)+16))
+}
+
 func (w *worker) selectionPageText(q askQuestion, p selectionPage, page, count int, history, footer string) string {
 	text := ""
 	if history != "" {
@@ -85,8 +90,7 @@ func (w *worker) selectionPageText(q askQuestion, p selectionPage, page, count i
 	}
 	text += w.askQuestionIntro(q)
 	if p.text != "" {
-		// Long backtick runs can triple encoded fence size; this budget never clips.
-		text += "\n**" + w.tr(i18n.Msg.AskOptions) + "**" + askLine(askLiteral(p.text, 3*len(p.text)+16))
+		text += "\n**" + w.tr(i18n.Msg.AskOptions) + "**" + p.literalLine()
 	}
 	if count > 1 {
 		text += askLine(askLiteral(strings.TrimSpace(w.tr(i18n.Msg.Page, page+1, count)), 1500))

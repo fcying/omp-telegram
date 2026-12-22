@@ -21,9 +21,11 @@ allowed_chats = ["${OMP_TELEGRAM_ALLOWED_CHATS}"]
 # Unset, empty, or invalid values fall back to summary.
 progress_mode = "$OMP_TELEGRAM_PROGRESS_MODE"
 
-# In summary, show the first active TODO's text alongside the counts. Verbose always shows it.
-# Everyone in the conversation can see the task text.
+# Show the TODO list in summary. False keeps counts only. Verbose always shows the list.
+# Everyone in the conversation can see the task text, including pending and closed tasks.
 show_todo = true
+# Maximum visible TODOs (1..100): active, pending, then most recently closed.
+todo_max_items = 5
 
 # In summary/verbose, show the thinking phase and provider-marked summaries or titles.
 # These previews are visible to everyone who can read the conversation.

@@ -1679,7 +1679,7 @@ func TestAskLiteralQuestionPreservesForceReplyOwner(t *testing.T) {
 				}
 				_, body, found := strings.Cut(text, "<pre>")
 				body, _, closed := strings.Cut(body, "</pre>")
-				if !found || !closed || html.UnescapeString(body) != clipUTF16(question, 1000)+"\n" {
+				if !found || !closed || html.UnescapeString(body) != clipUTF16(question, 1000) {
 					t.Fatal("question text escaped its literal block or was reformatted")
 				}
 				return
@@ -2271,6 +2271,30 @@ func TestPrivateAskLateDisplayCannotClearReplacement(t *testing.T) {
 	responses := askTestState(t, w)
 	if len(responses) != 1 || responses[0].ID != "new-private-editor" || responses[0].Cancelled || responses[0].Value != "replacement answer" {
 		t.Fatalf("replacement question lost its native answer: %+v", responses)
+	}
+}
+
+func TestAskEditorCompactPreviewsPreserveParagraphs(t *testing.T) {
+	for _, mode := range []string{"private", "group"} {
+		t.Run(mode, func(t *testing.T) {
+			setup := askTestWorker
+			if mode == "private" {
+				setup = privateAskTestWorker
+			}
+			w, f, _ := setup(t)
+			const hint = "Hint\n\n  second line"
+			const value = "one\n```\n\n  two"
+			askTestEvent(t, w, map[string]any{"id": "editor-spacing", "method": "editor", "title": "Edit", "placeholder": hint, "prefill": value})
+			prompt := askTestPrompt(t, f)
+			label, preview := w.tr(i18n.Msg.AskPlaceholder), w.tr(i18n.Msg.AskPrefill)
+			want := "Edit\n" + label + "\n" + hint + "\n" + preview + "\n" + value + "</pre>\n" + askMarkerPrefix
+			if mode == "private" {
+				want = "<b>" + label + "</b>\n<pre>" + hint + "</pre>\n<b>" + preview + "</b>\n<pre>" + value + "</pre>\n" + askMarkerPrefix
+			}
+			if !strings.Contains(prompt.Text, want) {
+				t.Fatalf("unexpected editor preview spacing: %q", prompt.Text)
+			}
+		})
 	}
 }
 

@@ -138,6 +138,9 @@ func TestBindingListRendersStatesAndDeletionButtons(t *testing.T) {
 		t.Fatalf("binding list did not render one row per entry: %+v", keyboard.InlineKeyboard)
 	}
 	text, _ := message["text"].(string)
+	if !strings.Contains(text, "\n<pre>1. * current") || strings.Contains(text, "\n\n<pre>") {
+		t.Fatalf("unexpected binding heading spacing: %q", text)
+	}
 	titles := []string{"1. * current · #11", "2. open · #55", "3. Closed task · #22", "4. resume · #33", "5. pending · #44"}
 	details := []string{"📖 · - · /current", "📖 · - · /open", "📕 · 4d · /closed", "⏳ · 7m · /resume", "⏳ · - · /pending"}
 	for i := range titles {

@@ -127,7 +127,7 @@ func TestDoctorChecksReportSafeState(t *testing.T) {
 		}
 	}
 	report := formatDoctorReport("en", checks)
-	if !strings.Contains(report, "omp-telegram diagnostics") || !strings.Contains(report, "Result: OK") {
+	if !strings.Contains(report, "omp-telegram diagnostics") || !strings.HasSuffix(report, "\nResult: OK") || strings.Contains(report, "\n\nResult:") {
 		t.Fatalf("unexpected report: %q", report)
 	}
 	if strings.Contains(report, dataDir) || strings.Contains(report, workspace) || strings.Contains(report, session) {

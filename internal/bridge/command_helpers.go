@@ -210,11 +210,8 @@ func commandHelp(version string, language i18n.Language) string {
 	var help strings.Builder
 	help.WriteString("omp-telegram ")
 	help.WriteString(version)
-	help.WriteString("\n\n")
-	for i, command := range botCommands {
-		if i > 0 {
-			help.WriteByte('\n')
-		}
+	for _, command := range botCommands {
+		help.WriteByte('\n')
 		help.WriteByte('/')
 		help.WriteString(command.Command)
 		if command.Usage == "" {

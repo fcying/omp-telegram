@@ -238,7 +238,8 @@ func TestToolHistoryEditsProgressWithSameStopButton(t *testing.T) {
 	text, _ := edit["text"].(string)
 	messageID := edit["message_id"]
 	f.mu.Unlock()
-	if messageID != float64(initial.id) || !strings.Contains(text, "Status: Running") || !strings.Contains(text, "Recent tools:\n- read: completed (") || !strings.Contains(text, `Args: <code>{"path":"SECRET path"}</code>`) || !strings.Contains(text, "Result: <code>") || !strings.Contains(text, "SECRET result") || strings.Contains(text, "SECRET partial") {
+	const headings = "<b>Status:</b> Running\n\n<b>Recent tools:</b>\n- read: completed ("
+	if messageID != float64(initial.id) || !strings.Contains(text, headings) || !strings.Contains(text, `Args: <code>{"path":"SECRET path"}</code>`) || !strings.Contains(text, "Result: <code>") || !strings.Contains(text, "SECRET result") || strings.Contains(text, "SECRET partial") {
 		t.Fatalf("edited verbose progress is missing tool results: id=%v, text=%q", messageID, text)
 	}
 	if got := f.button(before + 2); got != stop {

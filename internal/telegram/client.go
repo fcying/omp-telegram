@@ -146,6 +146,7 @@ type ReplyKeyboardRemove struct {
 }
 
 type SendOptions struct {
+	Header           string // Optional Markdown header for text messages only.
 	ReplyToMessageID int64
 	Keyboard         *Keyboard
 	ForceReply       *ForceReply
@@ -384,7 +385,7 @@ func compactKeyboard(keyboard *Keyboard) *Keyboard {
 func (c *Client) Send(ctx context.Context, chatID, threadID int64, text string, options SendOptions) (Message, error) {
 	return sendWithReplyFallback(c.logger, chatID, threadID, options, func(options SendOptions) (Message, error) {
 		fields := map[string]any{"chat_id": chatID}
-		applyHTML(fields, text)
+		applyHTML(fields, options.Header, text)
 		if threadID != 0 {
 			fields["message_thread_id"] = threadID
 		}
@@ -401,7 +402,7 @@ func (c *Client) Send(ctx context.Context, chatID, threadID int64, text string, 
 		var message Message
 		err := c.call(ctx, "sendMessage", fields, &message, false)
 		if parseEntitiesError(err) {
-			applyPlain(fields, text)
+			applyPlain(fields, options.Header, text)
 			err = c.call(ctx, "sendMessage", fields, &message, false)
 		}
 		return message, err
@@ -411,17 +412,20 @@ func (c *Client) Send(ctx context.Context, chatID, threadID int64, text string, 
 // applyHTML renders markdown as Telegram HTML. Conversions whose rendered
 // text would exceed the message limit fall back to plain text instead of
 // risking a rejected send.
-func applyHTML(fields map[string]any, text string) {
-	html := ConvertMarkdown(text)
+func applyHTML(fields map[string]any, header, text string) {
+	html := ConvertMarkdownWithHeader(header, text)
 	if renderedUTF16Len(html) > MaxMessageUTF16 {
-		applyPlain(fields, text)
+		applyPlain(fields, header, text)
 		return
 	}
 	fields["text"] = html
 	fields["parse_mode"] = "HTML"
 }
 
-func applyPlain(fields map[string]any, text string) {
+func applyPlain(fields map[string]any, header, text string) {
+	if header != "" {
+		text = header + "\n" + text
+	}
 	if literalUTF16Len(text) > MaxMessageUTF16 && fields["parse_mode"] == "HTML" {
 		// The rendered text already fits. Drop only its generated tags rather
 		// than retrying the longer Markdown source or truncating its contents.
@@ -495,14 +499,19 @@ func replyRejected(err error) bool {
 }
 
 func (c *Client) Edit(ctx context.Context, chatID, messageID int64, text string, keyboard *Keyboard) error {
+	return c.EditWithHeader(ctx, chatID, messageID, "", text, keyboard)
+}
+
+// EditWithHeader uses the same independent Markdown sections as Send.
+func (c *Client) EditWithHeader(ctx context.Context, chatID, messageID int64, header, text string, keyboard *Keyboard) error {
 	fields := map[string]any{"chat_id": chatID, "message_id": messageID}
-	applyHTML(fields, text)
+	applyHTML(fields, header, text)
 	if keyboard != nil {
 		fields["reply_markup"] = compactKeyboard(keyboard)
 	}
 	err := c.call(ctx, "editMessageText", fields, nil, false)
 	if parseEntitiesError(err) {
-		applyPlain(fields, text)
+		applyPlain(fields, header, text)
 		err = c.call(ctx, "editMessageText", fields, nil, false)
 	}
 	var apiErr *APIError

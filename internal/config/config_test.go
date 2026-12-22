@@ -139,6 +139,32 @@ func TestShowTodoDefaultsOn(t *testing.T) {
 	}
 }
 
+func TestTodoMaxItems(t *testing.T) {
+	path, source := configFixture(t)
+	t.Setenv("BRIDGE_TEST_TODO_LIMIT", "3")
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"", 5}, {"1", 1}, {"100", 100}, {`"${BRIDGE_TEST_TODO_LIMIT}"`, 3},
+	} {
+		input := source
+		if tc.value != "" {
+			input = setTOMLField(source, "telegram", "todo_max_items", tc.value)
+		}
+		cfg, err := loadSource(t, path, input)
+		if err != nil || cfg.TodoMaxItems != tc.want || len(cfg.UnknownFields) != 0 {
+			t.Fatalf("todo_max_items %q: got %d, want %d, err = %v", tc.value, cfg.TodoMaxItems, tc.want, err)
+		}
+	}
+	for _, value := range []string{"0", "-1", "101", "1.5", "true", `"private-value"`} {
+		_, err := loadSource(t, path, setTOMLField(source, "telegram", "todo_max_items", value))
+		if err == nil || !strings.Contains(err.Error(), "telegram.todo_max_items") || strings.Contains(err.Error(), "private-value") {
+			t.Fatalf("expected a safe field error for todo_max_items: %v", err)
+		}
+	}
+}
+
 func TestShowThinkingOptIn(t *testing.T) {
 	path, source := configFixture(t)
 	cfg, err := loadSource(t, path, source)
@@ -1053,8 +1079,8 @@ func TestBundledConfigFallback(t *testing.T) {
 	if c.ProgressMode != "verbose" {
 		t.Fatalf("bundled config ignored progress mode environment: %q", c.ProgressMode)
 	}
-	if !c.ShowTodo || c.ShowThinking {
-		t.Fatalf("bundled config lost TODO defaults: show_todo=%t show_thinking=%t", c.ShowTodo, c.ShowThinking)
+	if !c.ShowTodo || c.TodoMaxItems != DefaultTodoMaxItems || c.ShowThinking {
+		t.Fatalf("bundled config lost TODO defaults: show_todo=%t todo_max_items=%d show_thinking=%t", c.ShowTodo, c.TodoMaxItems, c.ShowThinking)
 	}
 	if _, ok := c.OMPEnvironment.Lookup("OMP_TELEGRAM_BOT_TOKEN"); ok {
 		t.Fatal("bundled config did not apply its explicit bot token deny")
