@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.8.9](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.9).
+  - 最近适配的 OMP 版本: [v19.8.10](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.10).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
