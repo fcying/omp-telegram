@@ -160,10 +160,17 @@ On Linux, native RPC, ACP, model-query, render/export and deletion paths using [
 | --- | --- |
 | Root | Ordinary text with no active root starts an independent submission. Its inbox owns the final reply and Telegram reply target. |
 | Steer | Ordinary text during an active agent root uses native `prompt` with `streamingBehavior:"steer"`. It has a submitted inbox and correlated request, but no independent final reply or progress message. |
+| BTW | `/btw` bypasses the prompt FIFO. Each side question owns its inbox, reply target and preview, but never the main root or its settlement. |
 | Deferred root | `/followup`, attachments, bridge `/review`, and recognized native commands retain FIFO positions and become independent submissions. Attachment preparation is asynchronous; an unprepared head cannot be overtaken. |
 | Control | Bridge controls and callbacks do not enter the prompt FIFO. Slow mutation/control RPCs run through one asynchronous operation lane; actor event handling remains separate. Startup and some bounded Telegram/RPC calls can still occupy the actor. |
 
 `worker.queue_capacity` bounds queued roots plus unresolved steers. Queue inspection reads this worker's runtime queue/active/busy state; pending cancellation settles selected inboxes and releases prepared resources. Shutdown cancels waiting inputs. Neither queued inputs nor uncertain submissions are automatically replayed after restart.
+
+[Side questions](../internal/bridge/btw.go) use `btw`, `btw_cancel` and `get_btw_history` on the current RPC client. Only one request runs at a time. A pending request prevents idle release. RPC calls have a 30-second deadline. Five minutes without answer activity triggers targeted cancellation. `btw_delta` updates a bounded transient preview; only the matching `btw_record` and latest follow-up settle a question. The worker counts these frames in the RPC prefix but excludes them from main task handling. One early terminal record can wait for the correlated admission response. Unconfirmed outcomes are not replayed.
+
+A matching `interrupted` record ends the side request as `cancelled`. Both live replies and history show an interruption notice instead of the draft. If buttons expire during a Telegram send, the sender uses the returned message ID to clear them after recording delivery. Cleanup is best-effort and cannot trigger a resend.
+
+The outbox delivers the answer to its original question. The worker keeps at most 32 [delivery references](../internal/bridge/btw_delivery.go) for the current runtime and session, not another transcript. History selections re-read native records by ID. Buttons expire after ten minutes. Only the original owner may explicitly steer the same live root with the RPC-provided `inject` text; no button queues a replacement prompt. [The real RPC test](../internal/bridge/btw_real_integration_test.go) holds a streaming main turn while a side question completes and another is cancelled.
 
 A native-command owner remains native while acceptance omits `agentInvoked`; new ordinary text stays queued. Only `agentInvoked:true` or `agent_start` proves agent execution and enables ordinary root steering under the original reply owner. Ordinary text arriving while `controlAbort` is pending becomes a new queued root; slash invocations still require strict Bridge/native classification and unknown commands never become model prompts. Managed research has a special long-lived owner; its terminal/settlement policy is not the ordinary-root policy.
 

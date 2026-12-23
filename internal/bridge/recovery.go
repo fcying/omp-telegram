@@ -258,7 +258,7 @@ func deferredPrompt(message *telegram.Message, botUsername string) bool {
 		op := goalOperation(slashCommandArguments(tail))
 		return op == "create" || op == "resume" || op == "set" || op == "budget" || op == "pause"
 	}
-	if command == "/loop" || command == "/guided_goal" || command == "/guided-goal" {
+	if command == "/btw" || command == "/loop" || command == "/guided_goal" || command == "/guided-goal" {
 		return true
 	}
 	return command == "/review" || command == "/followup" || !knownBridgeCommand(command)

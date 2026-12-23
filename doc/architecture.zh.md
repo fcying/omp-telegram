@@ -160,10 +160,17 @@ Linux 上通过 [`startProcess`](../internal/omp/process_linux.go) 启动的原�
 | --- | --- |
 | Root | 无活动 root 时, 普通文本创建独立提交. 其 inbox 拥有最终回复及 Telegram 回复目标. |
 | Steer | 活动 agent root 期间的普通文本通过原生 `prompt` 和 `streamingBehavior:"steer"` 提交. 它有 submitted inbox 和关联请求, 但不拥有独立最终回复或 progress 消息. |
+| BTW | `/btw` 不进入 prompt FIFO. 侧问拥有独立的 inbox, 回复目标和预览, 不拥有主任务也不参与其结算. |
 | 延后 root | `/followup`, 附件, 桥接 `/review` 和已识别原生命令保留 FIFO 位置, 成为独立提交. 附件异步准备; 未准备好的队首不能被越过. |
 | Control | 桥接控制和回调不进入 prompt FIFO. 慢速变更/控制 RPC 通过单一异步 operation 通道执行, actor 仍单独处理事件. 启动及部分有超时限制的 Telegram/RPC 调用仍可能占用 actor. |
 
 `worker.queue_capacity` 限制排队 root 与未解决 steer 的总数. 队列检查读取当前 worker 的运行时 queue/active/busy 状态; 取消 pending 工作会结算选定 inbox 并释放已准备资源. 关闭会取消等待输入. 重启后不自动重放队列输入或 uncertain 提交.
+
+[侧问](../internal/bridge/btw.go) 在当前 RPC client 上调用 `btw`, `btw_cancel` 和 `get_btw_history`. 同时只允许一个请求, 期间禁止自动空闲释放. RPC 调用超时为 30 秒, 5 分钟没有回答活动时按 ID 请求取消. `btw_delta` 只更新限长的临时预览, 只用匹配的 `btw_record` 及最新一轮追问结算. worker 将这些事件计入 RPC 前缀, 不交给主任务处理. 最多暂存一个先于受理结果到达的终态记录, 等待核对. 不重放结果不确定的请求.
+
+匹配的 `interrupted` 记录将侧问结算为 `cancelled`. 实时回复和历史记录都显示中断提示, 不显示未完成的草稿. 如果按钮在 Telegram 发送期间失效, 发送方记录投递成功后用返回的消息 ID 清除按钮. 清理失败不会触发重发.
+
+outbox 将答案回复到原问题. worker 为当前运行时和会话最多保留 32 个[投递引用](../internal/bridge/btw_delivery.go), 不复制会话历史. 查看历史时按 ID 重新读取原生记录. 按钮 10 分钟后过期. 只有原提问者能确认把 RPC 提供的 `inject` 文本送给自己仍在运行的原主任务, 按钮不会把建议转成新任务排队. [真实 RPC 测试](../internal/bridge/btw_real_integration_test.go) 在主任务流式运行时验证独立侧问完成和取消.
 
 原生命令的 acceptance 若省略 `agentInvoked`, 仍保留 native owner, 新普通文本继续排队. 只有 `agentInvoked:true` 或 `agent_start` 能证明已进入 agent 执行, 从而在原回复 owner 下允许普通 root steering. `controlAbort` 期间收到的普通文本成为新的排队 root; slash invocation 仍须严格 Bridge/native 分类, 未知命令不能变成模型 prompt. 托管研究使用特殊长期 owner, 不采用普通 root 的终结/settlement 规则.
 
