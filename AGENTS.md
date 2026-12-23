@@ -21,6 +21,11 @@ Use Chinese for conversations and explanations, and English for code comments, t
 
 - When asked to create a pull request, use `gh pr create -f` to generate its title and description from commit messages. Do not supply a custom title or body unless the user explicitly requests it.
 
+## Shell Paths
+
+- Write every filesystem path in shell commands and redirections as a full literal path. Do not use variables, command substitutions, or `~` in paths. The workspace protection plugin may flag unresolved paths such as `chmod 700 "$tmp/omp"` as writes outside the workspace.
+- For dynamically created paths, run the creation command first, read the actual path, then use that exact path in a separate command. This also applies to cleanup.
+
 ## Engineering
 
 - Keep the implementation minimal. Do not parse PTY/ANSI output or introduce leader/follower coordination or a generic backend framework.

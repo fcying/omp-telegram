@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"omp-telegram/internal/config"
 )
 
 func replyGitSideEffectHook(t *testing.T) (string, string) {
@@ -179,7 +177,7 @@ func TestReplyGitGuardsRejectNewAttributesForKnownDrivers(t *testing.T) {
 			repo := newReplyGitRepository(t, true)
 			hook, marker := replyGitSideEffectHook(t)
 			repo.git(t, "config", "filter.sideeffect."+kind, hook)
-			ctx, cancel := context.WithTimeout(context.Background(), config.DefaultGitTimeout)
+			ctx, cancel := context.WithTimeout(t.Context(), replyGitTestTimeout)
 			defer cancel()
 			probe := replyGitProbe{ctx: ctx, environment: replyGitEnvironment(repo.env), remaining: replyGitMaxOutput}
 			if !probe.preflight(repo.path) {
@@ -193,8 +191,12 @@ func TestReplyGitGuardsRejectNewAttributesForKnownDrivers(t *testing.T) {
 			if err := os.Chtimes(filepath.Join(repo.path, "tracked"), stamp, stamp); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := probe.run(repo.path, nil, "status", "--porcelain=v2", "--branch",
-				"--untracked-files=normal", "--ignore-submodules=dirty", "-z"); ok {
+			_, ok := probe.run(repo.path, nil, "status", "--porcelain=v2", "--branch",
+				"--untracked-files=normal", "--ignore-submodules=dirty", "-z")
+			if ctx.Err() != nil {
+				t.Fatalf("Git probe stopped before checking filter guards: %v", ctx.Err())
+			}
+			if ok {
 				t.Fatal("status accepted an unavailable required filter")
 			}
 			replyGitExpectAbsent(t, marker)

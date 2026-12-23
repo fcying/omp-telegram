@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.8.10](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.10).
+  - 最近适配的 OMP 版本: [v19.8.11](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -40,6 +40,17 @@ tar -xJf omp-telegram-linux-amd64.txz -C "$HOME/tool/omp-telegram"
 arm64 使用 `omp-telegram-linux-arm64.txz`. 压缩包包含二进制和 LICENSE, omp 需要单独安装. 可选迁移 Extension 内嵌于二进制. 每个发布版都附带 `SHA256SUMS`.
 
 开发构建发布在 [Development build](https://github.com/fcying/omp-telegram/releases/tag/dev-latest). 这是 prerelease, 可能不稳定.
+
+### 更新 Bridge
+
+先停止服务并[备份数据](#数据与保留). 确认有安装目录写权限, 主机能访问 GitHub, 且 `tar` 和 `xz` 位于 `/usr/bin` 或 `/bin`. 在主机上任选一条命令执行:
+
+```sh
+omp-telegram update          # 有新版时升级到最新稳定版
+omp-telegram update v0.18.0  # 安装指定正式版, 允许重装或降级
+```
+
+更新程序校验 `SHA256SUMS` 和下载的版本号, 将旧二进制保存在原程序旁的 `omp-telegram.bak-*`, 仅替换 Bridge. 完成后需手动重启服务. 换回旧二进制不会撤销数据库迁移.
 
 ### 从源码构建
 
@@ -222,6 +233,7 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/status` | 查看当前 workspace, session 及完整原生 ID, model, thinking, fast mode, context, runtime, 队列状态, 以及下次启动进程使用的参数预设. 已运行进程可能使用不同预设. |
 | `/args [预设编号]` | 查看预设标签, 或在空闲时选择预设并立即应用于当前对话已开启的会话. 最后保存的选择成为全局默认; 启用 `omp.args_per_topic` 时还会保存当前对话自己的选择. |
 | `/doctor` | 运行安全的 bridge 诊断, 不启动或修改 OMP session. |
+| `/update` | 对比当前运行的 Bridge 和 GitHub 最新稳定版. 只读查询, 任务运行中也可使用. 如需安装, 请在主机上运行 `omp-telegram update`. |
 | `/name <名称>` | 命名当前 OMP session. 不修改 Telegram topic 名称. |
 | `/title <标题>` | 请求 Telegram 重命名当前 topic. 不修改 OMP session 名称. |
 | `/model` | 用按钮选择 OMP 配置的 model role. |

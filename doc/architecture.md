@@ -99,6 +99,12 @@ The exact fence depends on the operation; no single generation check replaces al
 
 [`main.go`](../cmd/omp-telegram/main.go) handles `--version`/`-v` before configuration. `--check` loads and validates configuration, resolves the OMP executable, and creates configured data/workspace directories; it does not open SQLite, start OMP, or contact Telegram.
 
+[`update`](../cmd/omp-telegram/update.go) also runs before configuration. It pins GitHub's latest stable redirect once and skips equal or older releases for versioned builds. An explicit `vMAJOR.MINOR.PATCH` selects an exact release. The updater locks the resolved executable, stages the architecture-specific archive on the same filesystem, checks it against the same release's `SHA256SUMS`, extracts only the binary, and probes `--version` with an empty environment. The checksum checks integrity, not an independent publisher signature. The update has a three-minute deadline and the probe has five seconds. A hard link preserves the previous inode before atomic replacement. No daemon restart or database rollback occurs.
+
+The updater invokes `/usr/bin/tar` directly, falling back to `/bin/tar` only if absent. The child searches only `/usr/bin:/bin` for `xz`. The archive and extracted executable each have a 32 MiB limit. On excess output or a write error, the updater stops and waits for `tar` before discarding the staging directory. No version probe or replacement occurs on extraction failure.
+
+Telegram `/update` shares only the [release lookup and version comparison](../internal/release/release.go) with the CLI. It reads the GitHub redirect without following it. Each topic allows one asynchronous check with a 10-second deadline, independent of OMP sessions and prompt dispatch. The worker sends the result through the normal outbox. The running version includes build metadata for display but only the stable tag is compared.
+
 Normal startup performs:
 
 1. Configuration loading and logger creation, then restrictive umask and exclusive `daemon.lock` acquisition.

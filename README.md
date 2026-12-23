@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.8.10](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.10).
+  - Last tested OMP version: [v19.8.11](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -40,6 +40,17 @@ tar -xJf omp-telegram-linux-amd64.txz -C "$HOME/tool/omp-telegram"
 For arm64, use `omp-telegram-linux-arm64.txz`. Archives contain the binary and LICENSE; omp itself is installed separately. The optional migration Extension is embedded in the binary. Each release includes `SHA256SUMS`.
 
 Development builds are published as the [Development build](https://github.com/fcying/omp-telegram/releases/tag/dev-latest). They are prereleases and may be unstable.
+
+### Update the bridge
+
+Stop the service and [back up your data](#data-and-retention) first. You need write access to the installation directory, GitHub access, and `tar` and `xz` in `/usr/bin` or `/bin`. Run **one** of these commands on the host:
+
+```sh
+omp-telegram update          # Install the latest stable release if newer
+omp-telegram update v0.18.0  # Install this exact release, even if older
+```
+
+The updater verifies `SHA256SUMS` and the downloaded version, saves the old binary beside the executable as `omp-telegram.bak-*`, and replaces only the bridge. Restart the service yourself. Restoring the binary does not undo database migrations.
 
 ### Build from source
 
@@ -222,6 +233,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/status` | Show the current workspace, session with its full native ID, model, thinking, fast-mode, context, runtime, queue status, and args preset for the next process start. Existing processes may use a different preset. |
 | `/args [preset-number]` | View preset labels or, while idle, select a preset and immediately apply it to this conversation's open session. The last saved choice sets the global default; with `omp.args_per_topic` enabled, it also saves this conversation's own choice. |
 | `/doctor` | Run safe bridge diagnostics without starting or changing the OMP session. |
+| `/update` | Compare the running bridge with the latest stable GitHub release. Read-only, even during a task. To install, run `omp-telegram update` on the host. |
 | `/name <title>` | Name the current OMP session. It does not rename the Telegram topic. |
 | `/title <title>` | Ask Telegram to rename the current topic. Does not rename the OMP session. |
 | `/model` | Choose a configured OMP model role with buttons. |

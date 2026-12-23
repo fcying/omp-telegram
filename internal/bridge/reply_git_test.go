@@ -15,6 +15,10 @@ import (
 	"omp-telegram/internal/config"
 )
 
+// Real Git probes start several subprocesses. Functional tests should not
+// depend on the live status bar's latency budget on a busy CI runner.
+const replyGitTestTimeout = 5 * time.Second
+
 type replyGitRepository struct {
 	path string
 	env  []string
@@ -77,8 +81,10 @@ func (repo replyGitRepository) write(t *testing.T, name, contents string) {
 
 func (repo replyGitRepository) expect(t *testing.T, want string) {
 	t.Helper()
-	if got := readReplyGit(context.Background(), repo.path, repo.env, 0); got != want {
-		t.Fatalf("Git label = %q, want %q", got, want)
+	start := time.Now()
+	got := readReplyGit(t.Context(), repo.path, repo.env, replyGitTestTimeout)
+	if got != want {
+		t.Fatalf("Git label = %q after %s, want %q", got, time.Since(start), want)
 	}
 }
 
@@ -292,7 +298,7 @@ func TestReadReplyGitBoundsOutputAndClipsUnicodeBeforeDirtyStar(t *testing.T) {
 		branch := strings.Repeat("界", 30) + "_literal"
 		repo.git(t, "checkout", "-b", branch)
 		repo.write(t, "dirty", "new\n")
-		got := readReplyGit(context.Background(), repo.path, repo.env, 0)
+		got := readReplyGit(t.Context(), repo.path, repo.env, replyGitTestTimeout)
 		want := strings.Repeat("界", replyGitBranchSize/3) + "*"
 		if got != want || !utf8.ValidString(got) || strings.Contains(got, "\\*") {
 			t.Fatalf("clipped raw label = %q, want %q", got, want)

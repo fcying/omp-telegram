@@ -99,6 +99,12 @@ Polling 失败采用可取消的指数退避, 从一秒增加到 30 秒. Telegra
 
 [`main.go`](../cmd/omp-telegram/main.go) 在加载配置前处理 `--version`/`-v`. `--check` 加载并校验配置, 解析 OMP 可执行文件, 创建配置的数据和 workspace 目录; 不打开 SQLite, 不启动 OMP, 不访问 Telegram.
 
+[`update`](../cmd/omp-telegram/update.go) 同样在加载配置前执行. 默认只解析一次 GitHub 最新稳定版重定向, 当前为正式版时跳过相同或更低版本. 显式指定 `vMAJOR.MINOR.PATCH` 则安装对应版本. 更新程序锁定解析后的真实可执行文件, 在同一文件系统暂存对应架构的压缩包, 对照同一发布版的 `SHA256SUMS` 校验, 仅提取二进制并用空环境探测 `--version`. 校验和验证文件完整性, 不等于独立的发布者签名. 整体截止时间为 3 分钟, 版本探测最多 5 秒. 原子替换前通过硬链接保留旧文件. 不重启服务或回滚数据库.
+
+更新程序直接执行 `/usr/bin/tar`, 仅在该路径不存在时使用 `/bin/tar`. 子进程只在 `/usr/bin:/bin` 中查找 `xz`. 压缩包和解压后的可执行文件各自限制为 32 MiB. 输出超限或写入失败时, 更新程序终止并回收 `tar`, 再清理暂存目录. 解压失败不执行版本探测或替换.
+
+Telegram `/update` 仅与 CLI 共用[正式版查询和版本比较](../internal/release/release.go). 只读取 GitHub 重定向, 不跟随跳转. 每个 topic 同时最多执行一次异步查询, 超时 10 秒, 独立于 OMP 会话和 prompt 调度. worker 通过常规 outbox 发送结果. 显示运行版本时保留构建信息, 比较时只使用正式版标签.
+
 正常启动顺序:
 
 1. 加载配置并创建 logger, 然后设置严格 umask, 获取独占 `daemon.lock`.

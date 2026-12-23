@@ -25,7 +25,8 @@ func TestReadReplyGitFieldEmptyCommandKeepsSafeProbe(t *testing.T) {
 	repo := newReplyGitRepository(t, true)
 	hook, marker := replyGitSideEffectHook(t)
 	for _, command := range [][]string{nil, {}} {
-		if got := readReplyGitField(context.Background(), repo.path, repo.env, command, 0); got != "main" {
+		got := readReplyGitField(t.Context(), repo.path, repo.env, command, replyGitTestTimeout)
+		if got != "main" {
 			t.Fatalf("empty command lost built-in clean state: %q", got)
 		}
 	}
@@ -33,7 +34,8 @@ func TestReadReplyGitFieldEmptyCommandKeepsSafeProbe(t *testing.T) {
 	replyGitSetFilterAttribute(t, repo)
 	repo.write(t, "tracked", "evil\n")
 	for _, command := range [][]string{nil, {}} {
-		if got := readReplyGitField(context.Background(), repo.path, repo.env, command, 0); got != "" {
+		got := readReplyGitField(t.Context(), repo.path, repo.env, command, replyGitTestTimeout)
+		if got != "" {
 			t.Fatalf("empty command bypassed built-in filter safety: %q", got)
 		}
 	}
