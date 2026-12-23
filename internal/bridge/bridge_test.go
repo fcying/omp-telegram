@@ -940,6 +940,9 @@ func TestMain(m *testing.M) {
 						heldAutoNameBarrier = nil
 					}
 				}
+			case "btw", "btw_cancel", "get_btw_history":
+				fixtureBtw(cmd, resp, emit)
+				continue
 			case "fixture_external_start":
 				emit(map[string]any{"type": "agent_start"})
 			case "fixture_get_state_update":

@@ -47,6 +47,10 @@ func nativeUntil(t *testing.T, w *worker, ready func() bool) {
 			events = w.client.Events()
 		}
 		select {
+		case result := <-w.btw.result:
+			w.btwFinished(result)
+		case result := <-w.btw.preview:
+			w.btwPreviewFinished(result)
 		case result := <-w.nativeCatalog.results:
 			w.commandCatalogFinished(result)
 		case failed := <-w.nativeHelp.done:

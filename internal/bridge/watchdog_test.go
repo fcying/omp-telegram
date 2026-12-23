@@ -264,13 +264,18 @@ func TestIdleConfirmationResetAndFences(t *testing.T) {
 	w.dispatch()
 	drainWatchdogEvents(t, w)
 	now := time.Now()
-	for _, activity := range []string{`{"type":"agent_end","isTerminal":false}`, `{"type":"unrecognized_activity"}`, `{invalid`} {
+	for _, activity := range []string{
+		`{"type":"agent_end","isTerminal":false}`,
+		`{"type":"unrecognized_activity"}`,
+		`{invalid`,
+		`{"type":"btw_delta","isTerminal":"invalid"}`,
+	} {
 		first := probeResultFor(w)
 		w.idleProbeFinished(first, now)
 		w.event([]byte(activity))
 		w.idleProbeFinished(first, now.Add(time.Minute))
 		if !w.idleProbe.confirmed.IsZero() || w.active == 0 {
-			t.Fatal("activity failed to invalidate idle observation")
+			t.Fatalf("activity %q failed to invalidate idle observation", activity)
 		}
 		w.event([]byte(`{"type":"agent_start"}`))
 	}
@@ -298,6 +303,40 @@ func TestIdleConfirmationResetAndFences(t *testing.T) {
 		w.progress = progressState{}
 		w.hostRequests = nil
 		delete(w.confirms, "ui")
+	}
+}
+
+func TestQueuedBtwEventDoesNotWedgeIdleProbe(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 1
+	command("/new " + t.TempDir())
+	command("missing-terminal")
+	w.dispatch()
+	drainWatchdogEvents(t, w)
+	active, last := w.active, w.lastActivity
+	now := last.Add(stuckTaskQuietPeriod)
+	w.probeStuckTask(now)
+	var result idleProbeResult
+	select {
+	case result = <-w.idleProbe.results:
+	case <-time.After(idleProbeTimeout + time.Second):
+		t.Fatal("idle probe did not return")
+	}
+	// A side frame overtakes the completed probe before the actor handles it.
+	nativeRPC(t, w, "fixture_research_control_event", map[string]any{
+		"event": map[string]any{"type": "btw_delta", "recordId": "side", "delta": "draft"},
+	})
+	through := w.client.QueuedEventSequence()
+	w.idleProbeFinished(result, now)
+	nativeUntil(t, w, func() bool { return w.rpcEventsConsumed >= through })
+	if w.active != active || w.lastActivity != last || !w.idleProbe.confirmed.IsZero() {
+		t.Fatal("side frame changed main activity or allowed a stale idle confirmation")
+	}
+	w.probeStuckTask(now.Add(stuckTaskQuietPeriod))
+	select {
+	case <-w.idleProbe.results:
+	case <-time.After(idleProbeTimeout + time.Second):
+		t.Fatal("queued BTW frame prevented another idle probe")
 	}
 }
 

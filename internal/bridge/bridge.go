@@ -58,6 +58,7 @@ type Bridge struct {
 	exportClaims         map[*worker]string
 	deleteClaims         map[*worker]string
 	bindingsEpoch        atomic.Uint64
+	btwDeliveries        sync.Map // Inbox ID -> *btwDelivery, only while its worker owns the session.
 	incomingMu           sync.Mutex
 	incomingInUse        map[string]struct{}
 	ctx                  context.Context
@@ -423,6 +424,7 @@ type worker struct {
 	bindingNameCancel   context.CancelFunc
 	bindingNameRequest  uint64
 	updateResult        <-chan string
+	btw                 btwState
 	doctorResults       chan doctorResult
 	doctorCancel        context.CancelFunc
 	doctorRequest       uint64
@@ -645,6 +647,7 @@ var botCommands = []bridgeCommand{
 	{Command: "new", Usage: "[name|path]", Description: i18n.Msg.NewSessionNewNameProjectPath, Detail: i18n.Msg.HelpNew},
 	{Command: "stop", Description: i18n.Msg.StopTaskClearQueue, Detail: i18n.Msg.HelpStop},
 	{Command: "followup", Usage: "<message>", Description: i18n.Msg.QueuePromptAfterCurrentTask, Detail: i18n.Msg.HelpFollowup},
+	{Command: "btw", Usage: "[question|cancel]", Description: i18n.Msg.BtwCommand, Detail: i18n.Msg.HelpBtw},
 	{Command: "queue", Description: i18n.Msg.ShowCancelPendingBridgeTasks, Detail: i18n.Msg.HelpQueue},
 	{Command: "resume", Usage: "[id]", Description: i18n.Msg.ChoosePinOmpSessionWorkingDirectory, Detail: i18n.Msg.HelpResume},
 	{Command: "args", Usage: "[number]", Description: i18n.Msg.SelectOMPArgumentPresetArgsNumber, Detail: i18n.Msg.HelpArgs},
@@ -1146,9 +1149,18 @@ func (b *Bridge) deliver(ctx context.Context) error {
 			return err
 		}
 		var message telegram.Message
+		var clearBtwKeyboard bool
 		switch o.Kind {
 		case "text":
-			message, err = b.tg.Send(ctx, o.Chat, o.Thread, o.Text, telegram.SendOptions{Header: o.Header, ReplyToMessageID: o.ReplyTo, Keyboard: finalActionKeyboard(o.FinalActions)})
+			keyboard := finalActionKeyboard(o.FinalActions)
+			side := b.btwDeliveryFor(o)
+			if side != nil {
+				keyboard = side.keyboardFor(o.Text)
+			}
+			message, err = b.tg.Send(ctx, o.Chat, o.Thread, o.Text, telegram.SendOptions{Header: o.Header, ReplyToMessageID: o.ReplyTo, Keyboard: keyboard})
+			if err == nil && side != nil {
+				clearBtwKeyboard = side.sent(message.MessageID, keyboard != nil)
+			}
 		case "photo", "document":
 			_, err = b.tg.SendFile(ctx, o.Chat, o.Thread, o.Kind, o.Path, o.Name, o.Text, telegram.SendOptions{ReplyToMessageID: o.ReplyTo})
 		default:
@@ -1227,6 +1239,12 @@ func (b *Bridge) deliver(ctx context.Context) error {
 				slog.String("event", "delivery_retry_exhausted"),
 				slog.Int64("outbox_id", o.ID), slog.Int64("chat_id", o.Chat), slog.Int64("thread_id", o.Thread),
 				slog.String("kind", o.Kind), slog.Int64("attempt_count", o.AttemptCount), slog.Int64("server_retry_count", o.ServerRetryCount), slog.Int("api_code", apiCode))
+		}
+		if clearBtwKeyboard {
+			// Cleanup is best-effort and must not change the persisted send result.
+			cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = b.tg.ClearKeyboard(cleanupCtx, o.Chat, message.MessageID)
+			cancel()
 		}
 		if o.InboxID != 0 {
 			b.cleanupDeliveredProgress(ctx, o.InboxID)
@@ -1532,7 +1550,7 @@ func (w *worker) canDispatch() bool {
 }
 
 func (w *worker) canReleaseRuntime() bool {
-	return !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
+	return w.btw.active == nil && !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
 		!w.taskActive() && !w.taskOrSessionBusy() && w.busyRetryID == 0 && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy && w.autoSessionName == nil &&
 		len(w.queue) == 0 && len(w.hostRequests) == 0 && w.providerUsage.pending == nil &&
@@ -1643,6 +1661,7 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 }
 
 func (w *worker) runtimeStopped() {
+	w.resetBtw()
 	w.plan = planGuard{}
 	w.rpcEventsConsumed = 0
 	w.rpcLastAgentStart = 0
@@ -1885,6 +1904,7 @@ func (w *worker) run() {
 		now := time.Now()
 		w.goalStopTimedOut(now)
 		w.nameStopTimedOut(now)
+		w.btwTick(now)
 		w.expireStartIntent(now)
 		w.typing()
 		w.flushPreview()
@@ -1986,6 +2006,12 @@ func (w *worker) run() {
 			w.bindingNamesLoaded(result)
 			w.dispatch()
 			continue
+		case result := <-w.btw.result:
+			w.btwFinished(result)
+			continue
+		case result := <-w.btw.preview:
+			w.btwPreviewFinished(result)
+			continue
 		case latest := <-w.updateResult:
 			w.finishUpdateCheck(latest)
 			continue
@@ -2061,6 +2087,10 @@ func (w *worker) run() {
 			w.migrationFinished(result)
 		case result := <-w.bindingNameResults:
 			w.bindingNamesLoaded(result)
+		case result := <-w.btw.result:
+			w.btwFinished(result)
+		case result := <-w.btw.preview:
+			w.btwPreviewFinished(result)
 		case latest := <-w.updateResult:
 			w.finishUpdateCheck(latest)
 		case result := <-w.doctorResults:
@@ -3514,6 +3544,10 @@ func (w *worker) handle(in incoming) {
 		return
 	}
 	if in.callback != nil {
+		if strings.HasPrefix(in.callback.Data, btwPrefix) {
+			w.btwCallback(in)
+			return
+		}
 		if w.handleFinalAction(in) {
 			return
 		}
@@ -3600,6 +3634,10 @@ func (w *worker) handleSlash(in incoming, text string) {
 		return
 	}
 	arg := slashCommandArguments(tail)
+	if cmd == "/btw" {
+		w.handleBtw(in, arg)
+		return
+	}
 	if cmd == "/goal" {
 		w.handleGoalCommand(in, arg)
 		return
@@ -4932,6 +4970,9 @@ func (w *worker) retirePreview(replyTo, firstID int64, parts int) bool {
 func (w *worker) drainPreviewResults() {
 	for {
 		select {
+		case result := <-w.btw.preview:
+			w.recordProgressMessage(result.previewResult)
+			w.b.cleanupDeliveredProgress(context.Background(), result.taskID)
 		case result := <-w.previewResult:
 			w.recordProgressMessage(result)
 			w.b.cleanupDeliveredProgress(context.Background(), result.taskID)
@@ -4973,10 +5014,27 @@ func (w *worker) event(raw []byte) {
 func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	w.rpcEventsConsumed++
 	defer w.beginConsumerPhase("rpc_event", "event").end()
+	var e rpcEvent
+	decodeErr := json.Unmarshal(raw, &e)
+	// Only positively identified side frames can bypass main-task activity.
+	// A failed decode can still populate Type and must invalidate idle evidence.
+	if decodeErr == nil {
+		switch e.Type {
+		case "btw_delta", "btw_record":
+			w.btwEvent(raw)
+			return
+		case "notice":
+			var notice struct{ Source string }
+			err := json.Unmarshal(raw, &notice)
+			if err == nil && notice.Source == "btw-history" {
+				w.say(w.tr(i18n.Msg.BtwSaveFailed))
+				return
+			}
+		}
+	}
 	w.cancelArgsApply(true)
 	w.touchActivity()
-	var e rpcEvent
-	if json.Unmarshal(raw, &e) != nil {
+	if decodeErr != nil {
 		w.statusReleaseClientID = 0
 		return
 	}

@@ -388,6 +388,11 @@ var Msg = struct {
 	RunNativeHandoffHandoffInstructions                                       Message
 	RunOmpReviewReviewArguments                                               Message
 	RunSafeDiagnostics                                                        Message
+	BtwCommand, HelpBtw, BtwBusy, BtwRunning                                  Message
+	BtwCancel, BtwCancelled, BtwInterrupted                                   Message
+	BtwUnavailable, BtwFailed, BtwUncertain, BtwExpired, BtwNotRunning        Message
+	BtwHistory, BtwEmpty, BtwContinue, BtwSuggestion, BtwSteer, BtwClose      Message
+	BtwRetrySteer, BtwAccepted, BtwSaveFailed, BtwCancelUnconfirmed           Message
 	CheckBridgeVersion                                                        Message
 	HelpUpdate                                                                Message
 	UpdateCheckPending                                                        Message
@@ -987,6 +992,28 @@ var Msg = struct {
 	RunNativeHandoffHandoffInstructions:          message("Run native handoff", "执行原生 handoff"),
 	RunOmpReviewReviewArguments:                  message("Run OMP review", "执行 OMP 审查"),
 	RunSafeDiagnostics:                           message("Run safe diagnostics", "运行安全诊断"),
+	BtwCommand:                                   message("Ask a side question or browse its history", "独立提问或查看侧问历史"),
+	HelpBtw:                                      message("Use `/btw <question>` without interrupting the main task. Reply to a BTW answer with `/btw <question>` to continue. `/btw` opens this session's history. `/btw cancel` stops only the side question. A steering suggestion is sent only when you confirm it.", "用 `/btw <问题>` 独立提问, 不打断主任务. 回复 BTW 答案并发送 `/btw <问题>` 可继续追问. `/btw` 查看当前会话的侧问历史, `/btw cancel` 只取消侧问. 只有确认后才会把建议发送给主任务."),
+	BtwBusy:                                      message("A BTW request is already running. Wait or use `/btw cancel`.", "已有 BTW 请求进行中. 请等待或用 `/btw cancel` 取消侧问."),
+	BtwRunning:                                   message("Answering side question...", "正在回答侧问..."),
+	BtwCancel:                                    message("Cancel BTW", "取消侧问"),
+	BtwCancelUnconfirmed:                         message("BTW cancellation was not confirmed. Check /btw history.", "无法确认侧问已取消. 请用 /btw 查看历史."),
+	BtwCancelled:                                 message("BTW cancelled.", "BTW 侧问已取消."),
+	BtwInterrupted:                               message("BTW interrupted.", "BTW 侧问已中断."),
+	BtwUnavailable:                               message("OMP could not accept the BTW request. Check the current session and OMP version.", "OMP 无法受理 BTW 请求. 请检查当前会话和 OMP 版本."),
+	BtwFailed:                                    message("BTW failed. The main task is unaffected.", "BTW 侧问失败, 不影响主任务."),
+	BtwUncertain:                                 message("BTW outcome unknown. Check `/btw` history. The question will not be replayed.", "BTW 结果不确定, 请用 `/btw` 查看历史. 不会自动重发问题."),
+	BtwExpired:                                   message("This BTW reference has expired. Reopen it with /btw.", "此 BTW 引用已失效. 请用 /btw 重新打开."),
+	BtwNotRunning:                                message("No cancellable BTW question of yours is running.", "当前没有你可以取消的 BTW 侧问."),
+	BtwHistory:                                   message("BTW history", "BTW 侧问历史"),
+	BtwEmpty:                                     message("No BTW history in this session.", "当前会话没有 BTW 历史."),
+	BtwContinue:                                  message("Reply with `/btw <question>` to continue.", "回复此消息并发送 `/btw <问题>` 可继续追问."),
+	BtwSuggestion:                                message("Suggested guidance", "给主任务的建议"),
+	BtwSteer:                                     message("Send to main task", "发送给主任务"),
+	BtwClose:                                     message("Close", "关闭"),
+	BtwRetrySteer:                                message("Cannot steer right now. Try again when the main task is ready.", "主任务暂时无法接收建议, 请稍后重试."),
+	BtwAccepted:                                  message("Submitting guidance to the main task.", "正在向主任务提交建议."),
+	BtwSaveFailed:                                message("OMP could not save BTW history. The answer may not be available after a restart.", "OMP 无法保存 BTW 历史, 重启后可能无法查看答案."),
 	CheckBridgeVersion:                           message("Check for omp-telegram updates", "检查 omp-telegram 更新"),
 	HelpUpdate:                                   message("Compare the running bridge with the latest stable release on GitHub. This command never installs updates or restarts the service. To upgrade, run `omp-telegram update` on the host.", "对比当前运行的 Bridge 与 GitHub 最新稳定版. 此命令不会安装更新或重启服务. 如需升级, 请在主机上运行 `omp-telegram update`."),
 	UpdateCheckPending:                           message("An update check is already running.", "正在检查更新, 请稍候."),

@@ -196,6 +196,12 @@ func (w *worker) idleProbeFinished(result idleProbeResult, now time.Time) {
 		}
 		return
 	}
+	// This probe has returned. A queued side event can take precedence without
+	// resetting the main task's activity, so release the probe slot here.
+	if w.idleProbe.cancel != nil {
+		w.idleProbe.cancel()
+		w.idleProbe.cancel = nil
+	}
 	// A queued lifecycle event takes precedence over an independently resolved RPC.
 	select {
 	case raw, ok := <-result.client.Events():
@@ -222,10 +228,6 @@ func (w *worker) idleProbeFinished(result idleProbeResult, now time.Time) {
 	}
 	if w.steerFence.active && result.pendingNative {
 		// Pending native work gets a longer grace period, not an unlimited reset.
-		if w.idleProbe.cancel != nil {
-			w.idleProbe.cancel()
-			w.idleProbe.cancel = nil
-		}
 		w.idleProbe.confirmed = time.Time{}
 		w.idleProbe.next = now.Add(stuckTaskQuietPeriod)
 		if w.idleProbe.pendingSince.IsZero() {
@@ -240,10 +242,6 @@ func (w *worker) idleProbeFinished(result idleProbeResult, now time.Time) {
 		w.steerFence.settled = true
 		w.maybeFinishSteeredRoot()
 		return
-	}
-	if w.idleProbe.cancel != nil {
-		w.idleProbe.cancel()
-		w.idleProbe.cancel = nil
 	}
 	if w.log.Enabled(context.Background(), slog.LevelDebug) {
 		w.log.LogAttrs(context.Background(), slog.LevelDebug, "watchdog idle confirmed", slog.String("event", "watchdog_probe"), slog.String("phase", "confirmed"), slog.Int64("generation", result.generation), slog.Uint64("turn", result.turn), slog.Int64("inbox_id", result.active), slog.Uint64("client_id", result.client.ID()))

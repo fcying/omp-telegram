@@ -222,6 +222,7 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/stop` | Stop the current task and clear queued tasks while keeping the session available. |
 | `/queue` | View running and queued work. Cancel buttons remove individual bridge-pending tasks, not the active task or native queued prompts. |
 | `/followup <message>` | Queue a separate prompt instead of steering the active task. |
+| `/btw [question|cancel]` | Ask a side question without interrupting the main task, browse native history, or cancel your side question. |
 | `/close` | Close the current session while preserving its files and OMP history. |
 | `/bindings` | List and manage this chat's saved conversation/session bindings. Icons show logical Open, Closed, or Pending state, not process liveness. See deletion options below. |
 | `/bindings old` | List Closed before Open, oldest first in each group; Pending entries last. |
@@ -266,6 +267,10 @@ Ask, native selection, model-role and argument-preset menus arrange numbered cho
 `/fast` runs immediately, including during a task. OMP determines supported arguments and models. Changes affect subsequent model requests, not one already in flight; its receipt is separate from the task's answer.
 
 Ordinary text starts a task when the conversation is idle. While an OMP task is active, OMP may accept ordinary text as a steer. Use `/followup <message>` to queue a separate prompt instead. Attachments, `/review`, and native commands without dedicated control handling use the conversation queue and run sequentially. Different conversations can run concurrently up to the configured worker capacity.
+
+Use `/btw Why did this test fail?` to ask the current OMP session a separate question, even during a task. It can use read-only tools and incurs model usage. OMP keeps the exchange in its own BTW history, not the main transcript. Answers and history are visible to everyone in the chat. Only one side question runs at a time. Use `/btw cancel` or the side preview's cancel button to stop it independently of `/stop`.
+
+Reply to your BTW answer with `/btw <question>` to continue that discussion. If the reply link expires, use `/btw` and choose a history entry. Ordinary messages still go to the main task. If OMP proposes guidance, only the original asker who owns the still-running main task can send it with **Send to main task**. Closing the buttons sends nothing.
 
 If OMP starts a turn on its own, even prompts already queued wait for it to finish. A long-running turn does not expire waiting prompts. If the end event is missing, the bridge checks for idle before resuming. It never automatically replays a prompt whose acceptance is uncertain.
 
