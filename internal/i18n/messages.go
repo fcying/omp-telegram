@@ -388,6 +388,15 @@ var Msg = struct {
 	RunNativeHandoffHandoffInstructions                                       Message
 	RunOmpReviewReviewArguments                                               Message
 	RunSafeDiagnostics                                                        Message
+	CheckBridgeVersion                                                        Message
+	HelpUpdate                                                                Message
+	UpdateCheckPending                                                        Message
+	UpdateCheckFailed                                                         Message
+	UpdateVersions                                                            Message
+	UpdateAvailable                                                           Message
+	UpdateCurrent                                                             Message
+	UpdateAhead                                                               Message
+	UpdateDevelopment                                                         Message
 	Running                                                                   Message
 	ThinkingPhase                                                             Message
 	ThinkingSummary                                                           Message
@@ -978,6 +987,15 @@ var Msg = struct {
 	RunNativeHandoffHandoffInstructions:          message("Run native handoff", "执行原生 handoff"),
 	RunOmpReviewReviewArguments:                  message("Run OMP review", "执行 OMP 审查"),
 	RunSafeDiagnostics:                           message("Run safe diagnostics", "运行安全诊断"),
+	CheckBridgeVersion:                           message("Check for omp-telegram updates", "检查 omp-telegram 更新"),
+	HelpUpdate:                                   message("Compare the running bridge with the latest stable release on GitHub. This command never installs updates or restarts the service. To upgrade, run `omp-telegram update` on the host.", "对比当前运行的 Bridge 与 GitHub 最新稳定版. 此命令不会安装更新或重启服务. 如需升级, 请在主机上运行 `omp-telegram update`."),
+	UpdateCheckPending:                           message("An update check is already running.", "正在检查更新, 请稍候."),
+	UpdateCheckFailed:                            message("omp-telegram: %s\nCould not check the latest release on GitHub. Try /update again later.", "omp-telegram: %s\n无法查询 GitHub 最新稳定版. 请稍后重试 /update."),
+	UpdateVersions:                               message("omp-telegram\nCurrent: %s\nLatest stable: %s", "omp-telegram\n当前版本: %s\n最新稳定版: %s"),
+	UpdateAvailable:                              message("Update available. Run `omp-telegram update` on the host to upgrade.", "有新版本可用. 请在主机上运行 `omp-telegram update` 升级."),
+	UpdateCurrent:                                message("You are running the latest stable version.", "当前已是最新稳定版."),
+	UpdateAhead:                                  message("The running version is newer than the latest stable release.", "当前版本高于最新稳定版."),
+	UpdateDevelopment:                            message("Development build. Version comparison is unavailable.", "当前为开发构建, 无法比较版本先后."),
 	Running:                                      message("Running", "运行中"),
 	ThinkingPhase:                                message("Thinking...", "正在思考..."),
 	ThinkingSummary:                              message("**Thinking summary:**", "**思考摘要:**"),

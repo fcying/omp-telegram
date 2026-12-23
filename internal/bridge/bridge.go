@@ -422,6 +422,7 @@ type worker struct {
 	bindingNameResults  chan bindingNamesResult
 	bindingNameCancel   context.CancelFunc
 	bindingNameRequest  uint64
+	updateResult        <-chan string
 	doctorResults       chan doctorResult
 	doctorCancel        context.CancelFunc
 	doctorRequest       uint64
@@ -653,6 +654,7 @@ var botCommands = []bridgeCommand{
 	{Command: "bindings", Usage: "[old]", Description: i18n.Msg.ListSavedBindingsBindingsOld, Detail: i18n.Msg.HelpBindings},
 	{Command: "status", Description: i18n.Msg.ShowSessionModelContextSpeedQueue},
 	{Command: "doctor", Description: i18n.Msg.RunSafeDiagnostics},
+	{Command: "update", Description: i18n.Msg.CheckBridgeVersion, Detail: i18n.Msg.HelpUpdate},
 	{Command: "name", Usage: "<name>", Description: i18n.Msg.NameOmpSessionNameTitle, Detail: i18n.Msg.HelpName},
 	{Command: "title", Usage: "<title>", Description: i18n.Msg.RenameTelegramTopicTitle, Detail: i18n.Msg.HelpTitle},
 	{Command: "model", Usage: "[provider/model]", Description: i18n.Msg.ChooseCycleRoleModelProviderModel, Detail: i18n.Msg.HelpModel},
@@ -1553,7 +1555,7 @@ func (w *worker) canEvict() bool {
 	}
 	return len(w.input) == 0 && len(w.queue) == 0 && len(w.albums) == 0 && len(w.albumSuppressed) == 0 &&
 		len(w.hostRequests) == 0 && w.resumeCancel == nil && w.exportCancel == nil && w.deleteCancel == nil &&
-		w.bindingNameCancel == nil && w.doctorCancel == nil && w.startIntent == nil &&
+		w.bindingNameCancel == nil && w.doctorCancel == nil && w.updateResult == nil && w.startIntent == nil &&
 		len(w.confirms) == 0 && w.idleProbe.cancel == nil && w.typingCancel == nil &&
 		len(w.operations) == 0 && len(w.previewResult) == 0 && len(w.mediaResults) == 0 &&
 		len(w.sendResults) == 0 && len(w.resumeResults) == 0 && len(w.exportResults) == 0 && len(w.deleteResults) == 0 &&
@@ -1984,6 +1986,9 @@ func (w *worker) run() {
 			w.bindingNamesLoaded(result)
 			w.dispatch()
 			continue
+		case latest := <-w.updateResult:
+			w.finishUpdateCheck(latest)
+			continue
 		case result := <-w.doctorResults:
 			w.doctorFinished(result)
 			w.dispatch()
@@ -2056,6 +2061,8 @@ func (w *worker) run() {
 			w.migrationFinished(result)
 		case result := <-w.bindingNameResults:
 			w.bindingNamesLoaded(result)
+		case latest := <-w.updateResult:
+			w.finishUpdateCheck(latest)
 		case result := <-w.doctorResults:
 			w.doctorFinished(result)
 		case result := <-w.idleProbe.results:
@@ -3719,6 +3726,12 @@ func (w *worker) handleSlash(in incoming, text string) {
 			return
 		}
 		w.runDoctor()
+	case "/update":
+		if arg != "" {
+			w.say(w.commandUsage("update"))
+			return
+		}
+		w.checkUpdate()
 	case "/title":
 		w.renameTopicTitle(arg)
 	case "/name":

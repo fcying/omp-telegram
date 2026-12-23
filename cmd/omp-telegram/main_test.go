@@ -32,6 +32,17 @@ func TestCLIProcess(t *testing.T) {
 	if os.Getenv("OMP_TELEGRAM_CLI_DAEMON") == "1" {
 		http.DefaultTransport = &cliTransport{}
 	}
+	scenario := os.Getenv("OMP_TELEGRAM_CLI_UPDATE")
+	if scenario != "" {
+		http.DefaultTransport = updateTransport{scenario: scenario}
+		Version = "v0.18.9"
+		switch scenario {
+		case "newer-installed", "pinned":
+			Version = "v0.19.0"
+		case "equal":
+			Version = "v0.18.10"
+		}
+	}
 	os.Exit(run())
 }
 

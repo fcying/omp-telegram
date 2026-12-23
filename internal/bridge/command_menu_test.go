@@ -908,7 +908,7 @@ func TestSingleCommandHelpStaysLocal(t *testing.T) {
 		if latestLanguageOutput(t, w) != goal {
 			t.Fatal("slash-prefixed command help differs")
 		}
-		for _, name := range []string{"followup", "queue", "review", "close", "name", "title", "thinking", "compact", "handoff"} {
+		for _, name := range []string{"followup", "queue", "review", "close", "name", "title", "thinking", "compact", "handoff", "update"} {
 			command("/help " + name)
 			text := telegram.ConvertMarkdown(latestLanguageOutput(t, w))
 			if !strings.HasPrefix(text, "<code>/"+name) || !strings.Contains(text, "\n\n") {

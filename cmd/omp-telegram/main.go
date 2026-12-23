@@ -14,6 +14,7 @@ import (
 	"omp-telegram/internal/bridge"
 	"omp-telegram/internal/config"
 	"omp-telegram/internal/logging"
+	"omp-telegram/internal/release"
 	"omp-telegram/internal/store"
 )
 
@@ -49,12 +50,30 @@ func main() {
 }
 
 func run() int {
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: omp-telegram [options]\n       omp-telegram update [vMAJOR.MINOR.PATCH]\n\nOptions:")
+		flag.PrintDefaults()
+	}
 	path := flag.String("config", "", "TOML configuration file (--config or -c; default: executable-adjacent config.toml, otherwise embedded defaults)")
 	flag.StringVar(path, "c", "", "short form of --config")
 	check := flag.Bool("check", false, "validate configuration without connecting (--check)")
 	version := flag.Bool("version", false, "show application version and exit")
 	flag.BoolVar(version, "v", false, "short form of --version")
 	flag.Parse()
+	if flag.Arg(0) == "update" {
+		if flag.NFlag() != 0 || flag.NArg() > 2 || flag.NArg() == 2 && !release.IsStable(flag.Arg(1)) {
+			fmt.Fprintln(os.Stderr, "Usage: omp-telegram update [vMAJOR.MINOR.PATCH]")
+			return 2
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err := update(ctx, flag.Arg(1))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "update failed:", err)
+			return 1
+		}
+		return 0
+	}
 	if *version {
 		fmt.Printf("omp-telegram %s\n", displayVersion())
 		return 0
