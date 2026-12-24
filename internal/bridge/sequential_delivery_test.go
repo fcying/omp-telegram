@@ -822,6 +822,17 @@ func TestStopAndFailurePreserveCommittedBodyAndTruthfulNotice(t *testing.T) {
 	}
 }
 
+// Send retry events through the actual reader so the next prompt's ACK and
+// Goal's pause fence use the same prefix as the worker's consumed count.
+func emitRetryFrame(t *testing.T, w *worker, frame string) {
+	t.Helper()
+	nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": json.RawMessage(frame)})
+	consumed := w.consumeRPCPrefix(w.client, w.client.QueuedEventSequence())
+	if !consumed {
+		t.Fatal("retry lost the RPC client")
+	}
+}
+
 func TestSchemaRetryPreservesOwnerAndQueue(t *testing.T) {
 	const failed = `{"role":"assistant","stopReason":"error","stopDetails":{"type":"schema_enforcement_failed"},"content":[{"type":"text","text":"discarded draft"},{"type":"toolCall","id":"ignored","name":"telegram_send"}]}`
 	for _, owner := range []string{"ordinary", "goal", "loop"} {
@@ -837,15 +848,7 @@ func TestSchemaRetryPreservesOwnerAndQueue(t *testing.T) {
 			}
 			nativeInput(t, w, 101, "/followup independent", false)
 			turn, goal, run := w.turn, w.steerFence.goal, w.steerFence.run
-			// Use the real event pipe so Goal's pause fence sees the same prefix.
-			emit := func(frame string) {
-				t.Helper()
-				nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": json.RawMessage(frame)})
-				consumed := w.consumeRPCPrefix(w.client, w.client.QueuedEventSequence())
-				if !consumed {
-					t.Fatal("retry lost the RPC client")
-				}
-			}
+			emit := func(frame string) { emitRetryFrame(t, w, frame) }
 			for i := range 2 {
 				emit(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"discarded stream"}}`)
 				if i == 0 {
@@ -872,6 +875,34 @@ func TestSchemaRetryPreservesOwnerAndQueue(t *testing.T) {
 				t.Fatal("retry did not preserve the final reply and release queued work exactly once")
 			}
 		})
+	}
+}
+
+func TestProviderCompactionRetriesKeepFollowupQueued(t *testing.T) {
+	w, trace := goalFixture(t, "running")
+	fastRoot(t, w)
+	nativeInput(t, w, 101, "/followup independent", false)
+	turn := w.turn
+	const failure = `{"role":"assistant","stopReason":"error","errorMessage":"shorter history required","errorRequiresCompaction":true,"content":[]}`
+	emit := func(frame string) { emitRetryFrame(t, w, frame) }
+	for range 2 {
+		emit(`{"type":"message_end","message":` + failure + `}`)
+		emit(`{"type":"auto_compaction_start","reason":"overflow"}`)
+		emit(`{"type":"auto_compaction_end","willRetry":true}`)
+		emit(`{"type":"agent_end","isTerminal":false,"messages":[]}`)
+		w.dispatch()
+		if w.active != 100 || w.turn != turn || queueState(t, w, 100) != "submitted" || queueState(t, w, 101) != "pending" {
+			t.Fatal("recovery compaction released the original task or started its followup")
+		}
+		emit(`{"type":"agent_start"}`)
+	}
+	// A terminal frame alone does not clear the fixture's streaming flag.
+	nativeRPC(t, w, "fixture_autoresearch_metadata", map[string]any{"streaming": false})
+	emit(`{"type":"agent_end","isTerminal":true,"messages":[` + failure + `]}`)
+	w.dispatch()
+	nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+	if queueState(t, w, 100) != "uncertain" || !strings.Contains(researchBody(t, w, 100), "shorter history required") || researchTraceCount(trace, "prompt", "independent") != 1 {
+		t.Fatal("terminal compaction failure did not report the error and release the followup once")
 	}
 }
 

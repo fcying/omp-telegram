@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.8.11](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11).
+  - Last tested OMP version: [v19.8.12](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.12).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -694,6 +694,7 @@ Logs are written to stderr; use your process manager for storage and rotation. P
 
 - [ ] **Undo/rewind and redo.** Native tree navigation is available, but safe input identification, durable rewind and active steer cancellation remain unresolved. Track [#53](https://github.com/fcying/omp-telegram/issues/53). Rewinding conversation context would not undo file changes or other external side effects.
 - [ ] **Reuse the OMP process after Stop.** Requires reliable upstream cancellation. For now, Stop retires the process while preserving its session.
+- [ ] **Active-task input routing.** Evaluate routing ordinary messages according to OMP's effective `steeringTarget`, `/steer <message>` directly to the active task, `/followup <message>` to the queue, and `/btw <question>` to a separate side conversation. Obtain the effective setting once when each OMP process starts; later changes would take effect on process restart. The bridge currently treats ordinary messages as steers. RPC does not yet expose the effective setting or equivalent CLI routing. Track [OMP PR #23423](https://github.com/can1357/oh-my-pi/pull/23423); its proposed RPC `aside` delivers input to the main task at a step boundary, so it is not equivalent to the CLI side conversation. Reassess when upstream provides the required support.
 - [ ] **Scheduled monitoring.** Bounded loops are not a persistent scheduler. Upstream closed [#2763](https://github.com/can1357/oh-my-pi/issues/2763) as not planned. The bridge will not implement a separate scheduler.
 - [ ] **Next-message suggestions.** After upstream RPC support is merged and released, integrate OMP's suggested next messages into Telegram conversations. Track [OMP PR #18659](https://github.com/can1357/oh-my-pi/pull/18659); the Telegram interaction and final RPC contract remain to be determined.
 

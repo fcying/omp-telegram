@@ -36,7 +36,7 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		t.Fatal("explicit OMP binary is not an executable regular file")
 	}
-	for _, scenario := range []string{"fields", "guidance", "stop", "plan-idle"} {
+	for _, scenario := range []string{"fields", "guidance", "stop", "plan-idle", "text-tools"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())
 			requireStoreOK(t, err)
@@ -54,6 +54,9 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			harness := &realOMPProvider{changed: make(chan struct{}, 1), errors: make(chan string, 1)}
 			provider := &realOMPAskProvider{harness: harness, guidance: scenario == "guidance", ctx: ctx, continuePostTool: make(chan struct{})}
 			handler := provider.serve
+			if scenario == "text-tools" {
+				handler = harness.serveTextTools
+			}
 			if scenario == "plan-idle" {
 				harness.root = make(chan struct{})
 				close(harness.root)
@@ -62,13 +65,24 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(handler))
 			t.Cleanup(server.Close)
 			models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local Ask smoke model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
+			model := "openai/gpt-5"
+			if scenario == "text-tools" {
+				// An unofficial endpoint can ask for consent; a known native host cannot.
+				model = "text-call-host/deepseek-v4-pro"
+				models = fmt.Sprintf(`{"providers":{"text-call-host":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"deepseek-v4-pro","name":"Text tool smoke","reasoning":false,"input":["text"],"contextWindow":128000,"maxTokens":4096}]}}}`, server.URL+"/v1")
+				requireStoreOK(t, os.WriteFile(filepath.Join(root, "workspace", "marker.txt"), []byte("PRIVATE-MARKER-CONTENT"), 0600))
+			}
 			requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 			nativeConfig := filepath.Join(root, "native.yml")
-			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
+			settings := fmt.Sprintf(`{"modelRoles":{"default":%q},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`, model)
+			requireStoreOK(t, os.WriteFile(nativeConfig, []byte(settings), 0600))
 			args := []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"),
 				"--no-title", "--tools", "ask", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-ui"}
 			if scenario == "plan-idle" {
 				args = []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"), "--no-title", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules"}
+			}
+			if scenario == "text-tools" {
+				args = []string{"--config", nativeConfig, "--session-dir", filepath.Join(root, "sessions"), "--no-title", "--tools", "read", "--no-lsp", "--no-skills", "--no-rules"}
 			}
 			db, err := store.Open(filepath.Join(root, "data"))
 			requireStoreOK(t, err)
@@ -95,6 +109,10 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			until(func() bool { return w.nativeCatalog.cancel == nil })
 			if w.client == nil {
 				t.Fatal("native Ask runtime failed to start")
+			}
+			if scenario == "text-tools" {
+				realOMPTextTools(t, w, fake, harness)
+				return
 			}
 			if scenario == "plan-idle" {
 				client := w.client
@@ -306,6 +324,104 @@ func TestRealOMPAskCompatibility(t *testing.T) {
 			t.Log("native HTML Ask form was submitted once as named JSON data and resumed the original task, with queued guidance kept separate")
 		})
 	}
+}
+
+func realOMPTextTools(t *testing.T, w *worker, fake *fakeHTTP, harness *realOMPProvider) {
+	t.Helper()
+	client := w.client
+	if !client.CommandCatalog().HasBuiltinCommand("text-tools") {
+		t.Fatal("native OMP does not advertise /text-tools")
+	}
+	until := func(ready func() bool) { realOMPUntil(t, w, harness, ready) }
+	status := func(id int64) {
+		t.Helper()
+		before := harness.count()
+		nativeInput(t, w, id, "/text_tools status", false)
+		until(func() bool { return queueState(t, w, id) == "done" && !w.taskActive() })
+		if harness.count() != before || !strings.Contains(latestLanguageOutput(t, w), "text-call-host/deepseek-v4-pro: off") {
+			t.Fatal("/text_tools status did not report disabled native text calls locally")
+		}
+	}
+	status(90)
+	nativeInput(t, w, 100, "text tool consent smoke", false)
+	until(func() bool {
+		for _, c := range w.confirms {
+			if c.uiSelectMenu && c.active == 100 {
+				return true
+			}
+		}
+		return queueState(t, w, 100) == "done"
+	})
+	if harness.count() != 1 || w.active != 100 || !fake.has(11, "marker.txt") || !fake.has(11, "every later session") || !fake.has(11, "Dangerously enable for this model") {
+		t.Fatal("native consent did not show the attempted read, persistent risk and choices before continuing")
+	}
+	keepOff := askTestButton(t, fake, "Keep off (recommended)")
+	askTestCallback(w, 7, keepOff)
+	until(func() bool { return queueState(t, w, 100) == "done" && !w.taskActive() })
+	if w.client != client || harness.count() != 2 || researchBody(t, w, 100) != "refusal-confirmed" {
+		t.Fatal("refusing text tools did not finish exactly the original request")
+	}
+	status(101)
+	t.Log("/text_tools status stayed local; declined native text read and verified that permission remained off")
+}
+
+func (p *realOMPProvider) serveTextTools(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		// This custom host exposes a model list but no service discovery metadata.
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"object":"list","data":[{"id":"deepseek-v4-pro","object":"model"}]}`)
+		return
+	}
+	var request struct {
+		Messages []struct {
+			Role    string
+			Content json.RawMessage
+		}
+	}
+	if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+		p.reject(w, fmt.Sprintf("unexpected local text tools endpoint: %s %s", r.Method, r.URL.Path))
+		return
+	}
+	err := json.NewDecoder(r.Body).Decode(&request)
+	if err != nil || len(request.Messages) == 0 {
+		p.reject(w, "invalid text tools request")
+		return
+	}
+	p.mu.Lock()
+	p.calls++
+	stage := p.calls
+	p.mu.Unlock()
+	// OMP's in-band DSML example. This is plain text, not a native tool_calls delta.
+	const attempt = `<｜DSML｜tool_calls>
+<｜DSML｜invoke name="read">
+<｜DSML｜parameter name="path" string="true">marker.txt</｜DSML｜parameter>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>`
+	answer := attempt
+	last := request.Messages[len(request.Messages)-1]
+	switch stage {
+	case 1:
+		if last.Role != "user" || !strings.Contains(realOMPContentText(last.Content), "text tool consent smoke") {
+			p.reject(w, "a local slash command reached the model")
+			return
+		}
+	case 2:
+		if last.Role != "tool" || strings.Contains(string(last.Content), "PRIVATE-MARKER-CONTENT") {
+			p.reject(w, "the refused read returned file contents or did not produce a tool result")
+			return
+		}
+		answer = "refusal-confirmed"
+	default:
+		p.reject(w, "unexpected model call after text tool refusal")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	data, _ := json.Marshal(answer)
+	_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%s},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", data)
 }
 
 type realOMPAskProvider struct {
