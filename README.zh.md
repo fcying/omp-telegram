@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.8.11](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.11).
+  - 最近适配的 OMP 版本: [v19.8.12](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.12).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -693,6 +693,7 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 
 - [ ] **Undo/rewind 和 redo.** 原生树导航已经可用, 但安全的输入身份关联, 持久化回退和活动 steer 撤销仍未解决. 跟踪 [#53](https://github.com/fcying/omp-telegram/issues/53). 对话上下文回退不会撤销文件修改或其他外部副作用.
 - [ ] **Stop 后复用 OMP 进程.** 等待上游提供可靠的取消机制. 目前 Stop 会退役进程, 保留 session.
+- [ ] **任务运行时的输入路由.** 评估让普通消息遵循 OMP 实际生效的 `steeringTarget`, 用 `/steer <message>` 直接指导当前任务, 用 `/followup <message>` 排队, 用 `/btw <question>` 发起独立侧问. 每个 OMP 进程启动时获取一次实际生效的设置; 之后的配置变更在进程重启后生效. Bridge 目前将普通消息作为 steer 发送. RPC 尚未暴露实际生效的设置或等价的 CLI 路由能力. 跟踪 [OMP PR #23423](https://github.com/can1357/oh-my-pi/pull/23423); 该 PR 的 RPC `aside` 在 step 边界将输入交给主任务, 与 CLI 独立侧问并不等价. 等上游提供所需支持后再评估.
 - [ ] **定时监控.** 有上限的循环不是持久化调度器. 上游 [#2763](https://github.com/can1357/oh-my-pi/issues/2763) 已关闭且暂无支持计划. Bridge 不单独实现调度器.
 - [ ] **下一条消息建议.** 等待上游 RPC 支持合并并发布后, 将 OMP 的下一条消息建议接入 Telegram 对话. 跟踪 [OMP PR #18659](https://github.com/can1357/oh-my-pi/pull/18659); Telegram 交互方式和最终 RPC 契约尚待确定.
 
