@@ -4772,7 +4772,7 @@ func assistantTerminalState(m message) terminalResult {
 	switch m.StopReason {
 	case "aborted":
 		return terminalCancelled
-	case "error":
+	case "error", "length":
 		return terminalUncertain
 	}
 	if m.ErrorMessage != "" || m.ErrorClassificationMessage != "" || m.ErrorStatus != 0 {
@@ -4866,6 +4866,9 @@ func (w *worker) terminalFailureNotice(e rpcEvent) string {
 			ErrorClassificationMessage: w.lastAssistant.ErrorClassificationMessage,
 			ErrorStatus:                w.lastAssistant.ErrorStatus,
 		}
+	}
+	if m.StopReason == "length" {
+		return w.tr(i18n.Msg.OmpOutputLimitReached)
 	}
 	classification := m.ErrorClassificationMessage
 	if classification == "" {
