@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -735,8 +736,140 @@ func TestAutoresearchOffRetryPreservesOrdinaryTaskAndUnpausesQueue(t *testing.T)
 	}
 }
 
+const researchContinuationID = "bbbbbbbb-2222-4222-8222-222222222222"
+
+func researchContinuationFile(t *testing.T, w *worker, scenario string) string {
+	t.Helper()
+	id, headerID, cwd, parent := researchContinuationID, researchContinuationID, w.binding.Workspace, w.binding.SessionID
+	switch scenario {
+	case "fork":
+		parent = ""
+	case "wrong header":
+		headerID = "aaaaaaaa-1111-4111-8111-111111111111"
+	case "invalid ID":
+		id, headerID = "invalid-id", "invalid-id"
+	case "wrong workspace":
+		cwd = t.TempDir()
+	}
+	file := filepath.Join(filepath.Dir(w.binding.Session), id+".jsonl")
+	header, err := json.Marshal(map[string]string{"type": "session", "id": headerID, "cwd": cwd,
+		"parentSession": w.binding.SessionID, "continuationOf": parent})
+	requireStoreOK(t, err)
+	requireStoreOK(t, os.WriteFile(file, header, 0600))
+	t.Setenv("OMP_TELEGRAM_FIXTURE_CONTINUATION", file)
+	return file
+}
+
+func TestAutoresearchOffContinuation(t *testing.T) {
+	for _, scenario := range []string{"success", "Plan reset", "off failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			w, command, trace := researchWorker(t, "autoresearch")
+			command("/close")
+			w.b.cfg.AutoSessionName = true
+			command("/new " + t.TempDir())
+			nativeCatalogReady(t, w)
+			before := w.binding
+			if !before.AutoSessionNamePending {
+				t.Fatal("new session was not eligible for automatic naming")
+			}
+			if scenario == "Plan reset" && !w.trackPlan(true) {
+				t.Fatal("could not track Plan before release")
+			}
+			w.releaseRuntime(true)
+			file := researchContinuationFile(t, w, "")
+			if scenario == "off failure" {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_NATIVE_COMMANDS", "autoresearch-off-error")
+			}
+			nativeInput(t, w, 100, "/autoresearch off", false)
+			const queued = "queued during continuation restore"
+			nativeInput(t, w, 101, queued, false)
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			stored, err := w.b.db.Binding(before.Bot, before.Chat, before.Thread)
+			requireStoreOK(t, err)
+			want := before
+			want.Session, want.SessionID, want.AutoSessionNamePending = file, researchContinuationID, false
+			if stored != w.binding || !sameBindingIdentity(stored, want) || w.claimedSession != file || w.sessionID != want.SessionID ||
+				w.b.sessionInUse(before.SessionID) || !w.b.sessionInUse(want.SessionID) {
+				t.Fatal("continuation did not replace the saved binding and claim together")
+			}
+			if scenario == "off failure" {
+				if queueState(t, w, 100) != "uncertain" || w.client != nil || len(w.b.slots) != 0 || !w.resumeFailed || !w.research.disablePending ||
+					queueState(t, w, 101) != "pending" || researchTraceCount(trace, "prompt", queued) != 0 {
+					t.Fatal("failed off retained a runtime or unpaused queued work")
+				}
+				return
+			}
+			if queueState(t, w, 100) != "done" || w.client == nil || w.resumeFailed || w.research.disablePending ||
+				researchTraceCount(trace, "prompt", "/autoresearch off") != 1 {
+				t.Fatal("off did not complete once on the continuation")
+			}
+			if scenario == "Plan reset" {
+				if !w.plan.reset || strings.Count(nativeOutputs(t, w), w.tr(i18n.Msg.PlanReset)) != 1 ||
+					queueState(t, w, 101) != "cancelled" || researchTraceCount(trace, "prompt", queued) != 0 {
+					t.Fatal("continuation bypassed the pending Plan choice")
+				}
+				return
+			}
+			nativeUntil(t, w, func() bool { return queueState(t, w, 101) == "done" })
+			if researchTraceCount(trace, "prompt", queued) != 1 {
+				t.Fatal("confirmed off did not resume queued work exactly once")
+			}
+		})
+	}
+}
+
+func TestAutoresearchOffRejectsUnverifiedContinuation(t *testing.T) {
+	for _, scenario := range []string{"fork", "wrong header", "invalid ID", "wrong workspace", "reserved", "save failure", "stale epoch", "stale session"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
+			w, _, trace := researchWorker(t, "autoresearch")
+			before := w.binding
+			w.releaseRuntime(true)
+			file := researchContinuationFile(t, w, scenario)
+			switch scenario {
+			case "reserved":
+				other := &worker{b: w.b}
+				if !other.claimSession(file, researchContinuationID) {
+					t.Fatal("could not reserve successor for another topic")
+				}
+				defer other.releaseSession()
+			case "save failure":
+				_, err := w.b.db.DB.Exec(`CREATE TRIGGER reject_continuation BEFORE UPDATE OF session ON bindings BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+				requireStoreOK(t, err)
+			case "stale session":
+				t.Setenv("OMP_TELEGRAM_FIXTURE_CONTINUATION", "")
+			}
+			nativeInput(t, w, 100, "/autoresearch off", false)
+			if scenario == "stale epoch" || scenario == "stale session" {
+				result := waitOperation(t, w)
+				requireStoreOK(t, result.err)
+				if scenario == "stale epoch" {
+					w.client.InvalidateCommandCatalog()
+					nativeRPC(t, w, "get_state", nil)
+				} else {
+					// Deliver a valid successor from outside the client's startup scope.
+					result.data, result.err = json.Marshal(map[string]string{"ID": researchContinuationID, "File": file, "CWD": before.Workspace})
+					requireStoreOK(t, result.err)
+				}
+				w.operationReturned(result)
+			}
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() })
+			stored, err := w.b.db.Binding(before.Bot, before.Chat, before.Thread)
+			requireStoreOK(t, err)
+			if !sameBindingIdentity(before, stored) || !sameBindingIdentity(before, w.binding) || w.claimedSession != before.Session ||
+				w.sessionID != before.SessionID || !w.b.sessionInUse(before.SessionID) || w.b.sessionInUse(researchContinuationID) != (scenario == "reserved") {
+				t.Fatal("rejected continuation replaced the binding, lost its owner or leaked its reservation")
+			}
+			if queueState(t, w, 100) != "uncertain" || w.client != nil || len(w.b.slots) != 0 || !w.resumeFailed || !w.research.disablePending ||
+				researchTraceCount(trace, "prompt", "/autoresearch off") != 0 || strings.Contains(nativeOutputs(t, w), w.tr(i18n.Msg.PlanReset)) {
+				t.Fatal("unverified continuation admitted off, consumed Plan or leaked a runtime")
+			}
+		})
+	}
+}
+
 func TestAutoresearchOffClosedBindingKeepsPlanForExplicitResume(t *testing.T) {
-	for _, outcome := range []string{"success", "identity failure", "off failure", "stop"} {
+	for _, outcome := range []string{"success", "identity failure", "continuation", "off failure", "stop"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Setenv("OMP_TELEGRAM_FIXTURE_PLAN", "on")
 			w, command, trace := researchWorker(t, "autoresearch")
@@ -748,6 +881,8 @@ func TestAutoresearchOffClosedBindingKeepsPlanForExplicitResume(t *testing.T) {
 			switch outcome {
 			case "identity failure":
 				t.Setenv("OMP_TELEGRAM_FIXTURE_RESUME_MODEL", "identity")
+			case "continuation":
+				researchContinuationFile(t, w, "")
 			case "off failure":
 				t.Setenv("OMP_TELEGRAM_FIXTURE_NATIVE_COMMANDS", "autoresearch-off-error")
 			}
@@ -777,6 +912,12 @@ func TestAutoresearchOffClosedBindingKeepsPlanForExplicitResume(t *testing.T) {
 			}
 			if queueState(t, w, 100) != want || w.client != nil || len(w.b.slots) != 0 || w.b.sessionInUse(closed.SessionID) || w.sessionID != "" {
 				t.Fatal("off reported the wrong outcome or retained a temporary runtime or claim")
+			}
+			if outcome == "continuation" {
+				if w.b.sessionInUse(researchContinuationID) || researchTraceCount(trace, "prompt", "/autoresearch off") != 0 {
+					t.Fatal("closed session followed a continuation on its temporary process")
+				}
+				t.Setenv("OMP_TELEGRAM_FIXTURE_CONTINUATION", "")
 			}
 			nativeInput(t, w, 102, "after temporary off", false)
 			persisted, err := w.b.db.Binding(closed.Bot, closed.Chat, closed.Thread)

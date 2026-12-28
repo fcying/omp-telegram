@@ -334,9 +334,9 @@ func (w *worker) stopCanWaitForName() bool {
 
 // Stop revokes input immediately; its existing owner-specific path stops OMP.
 func (w *worker) pauseAsk() {
-	// Stop can preempt a status read on these owners. Revoke the UI before
-	// returning to the actor, even if the abort must wait for the RPC lane.
-	if w.steerFence.goal != nil || w.loopRunning() || w.ask != nil {
+	// A read-only status query must not consume a task's Stop. Revoke the
+	// UI now even if the abort must wait for the RPC lane.
+	if w.taskActive() || w.ask != nil {
 		w.cancelStatusForControl()
 	}
 	if w.controlInProgress() && !w.stopCanWaitForName() && w.nativeControl == nil && w.research.control == nil {

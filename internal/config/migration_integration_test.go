@@ -22,9 +22,12 @@ import (
 
 // TestRealOMPMigrationCompatibility is opt-in: it never discovers omp on PATH.
 func TestRealOMPMigrationCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
+	binary, configured := os.LookupEnv("OMP_TELEGRAM_TEST_OMP")
+	if !configured {
 		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable to exercise native migration compatibility")
+	}
+	if binary == "" {
+		t.Fatal("OMP_TELEGRAM_TEST_OMP is set but empty")
 	}
 	binary, err := filepath.Abs(binary)
 	if err != nil {

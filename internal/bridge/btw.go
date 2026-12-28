@@ -115,7 +115,12 @@ func (w *worker) beginBtw(r *btwRequest) {
 	if !accepted {
 		return
 	}
-	err := w.b.db.Submit(r.inbox, r.replyTo)
+	var err error
+	if r.question == "" {
+		err = w.b.db.SubmitControl(r.inbox, r.replyTo)
+	} else {
+		err = w.b.db.Submit(r.inbox, r.replyTo)
+	}
 	if err != nil {
 		w.b.fail(err)
 		w.cancel()

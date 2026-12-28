@@ -348,6 +348,14 @@ func (w *worker) externalTurnEvent(e rpcEvent, beforeAck bool) bool {
 		w.externalAssistant = ""
 	case "prompt_result":
 		return e.ID == ""
+	case "host_tool_call":
+		// Never borrow the pending root's attachment or progress ownership.
+		client, connected := w.runtimeClient()
+		if connected {
+			w.sendHostResult(client, e.ID, "Host tools require an active Telegram request for this turn.", true)
+		}
+	case "host_tool_cancel":
+		// An external turn cannot cancel a request owned by the root.
 	case "tool_execution_start", "tool_execution_update", "tool_execution_end":
 		// External tools do not contribute to the accepted root's progress.
 		w.externalAssistant = ""

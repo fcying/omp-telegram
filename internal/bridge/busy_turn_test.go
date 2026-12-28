@@ -222,6 +222,41 @@ func TestAcceptedPromptExternalEndAfterAck(t *testing.T) {
 	}
 }
 
+func TestExternalTurnRejectsHostCallsAcrossPromptAck(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		trace := filepath.Join(t.TempDir(), "rpc")
+		t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE", trace)
+		w, _, command := setupWorkspaceWorker(t)
+		command("/new " + t.TempDir())
+		requireStoreOK(t, os.WriteFile(filepath.Join(w.binding.Workspace, "artifact.txt"), []byte("external"), 0600))
+		q := queued{id: 911, text: "new task"}
+		requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":911}`)))
+		requireStoreOK(t, w.b.db.Submit(q.id, 0))
+		w.beginRootSubmission(q)
+		w.pendingSubmission = &pendingSubmission{q: q}
+		w.ingestEvent([]byte(`{"type":"agent_start"}`))
+		w.ingestEvent([]byte(`{"type":"host_tool_call","id":"external","toolName":"telegram_send","arguments":{"path":"artifact.txt","kind":"document"}}`))
+		through := w.rpcEventsConsumed + 1
+		if before {
+			through++
+		}
+		w.operationReturned(operationResult{kind: "prompt", generation: w.binding.Generation, active: q.id, events: through})
+		if len(w.hostRequests) != 0 || len(w.hostDeferred) != 0 {
+			t.Fatal("foreign call acquired the root's attachment permissions")
+		}
+		select {
+		case raw := <-w.client.Events():
+			w.ingestEvent(raw)
+		case <-w.ctx.Done():
+			t.Fatal("external tool received no response")
+		}
+		waitFixtureRPCTrace(t, trace, "host_tool_error", "external")
+		if w.externalTurn || w.active != q.id || queueState(t, w, q.id) != "submitted" {
+			t.Fatal("external tool rejection was missing or settled the Telegram root")
+		}
+	}
+}
+
 func TestAcceptedNativePromptKeepsCorrelatedLocalResultBeforeAck(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	command("/new " + t.TempDir())

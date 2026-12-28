@@ -235,6 +235,51 @@ func TestBusyProbesWaitForConfirmedIdle(t *testing.T) {
 	}
 }
 
+func TestExternalTurnEndsDuringAutomaticCompaction(t *testing.T) {
+	for _, end := range []string{"missing", "during-probe"} {
+		t.Run(end, func(t *testing.T) {
+			w, _, command := setupWorkspaceWorker(t)
+			w.b.cfg.QueueCapacity = 1
+			command("/new " + t.TempDir())
+			client := w.client
+			startUnterminatedExternalTurn(t, w)
+			nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": map[string]any{"type": "auto_compaction_start"}})
+			nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": map[string]any{"type": "agent_end", "isTerminal": true}})
+			nativeUntil(t, w, func() bool { return !w.externalTurn })
+			nativeInput(t, w, 2, "after compaction", false)
+			if w.busyRetryID != 0 || !w.compacting || queueState(t, w, 2) != "pending" {
+				t.Fatal("external agent_end released work before compaction finished")
+			}
+			w.maybeProbeBusyRuntime(time.Now())
+			if !w.busyProbeActive {
+				t.Fatal("orphaned compaction blocked dispatch without starting an idle probe")
+			}
+			probe := waitOperation(t, w)
+			if end == "missing" {
+				// Keep the reader's actual boundary but report native compaction.
+				probe.data = []byte(`{"isStreaming":false,"isCompacting":true,"isSettled":false}`)
+				w.operationReturned(probe)
+				w.dispatch()
+				if !w.compacting || queueState(t, w, 2) != "pending" {
+					t.Fatal("compacting snapshot released the waiting prompt")
+				}
+				w.maybeProbeBusyRuntime(w.busyRetryAt)
+				w.operationReturned(waitOperation(t, w))
+			} else {
+				w.busyProbeErrors = maxBusyProbeErrors - 1
+				w.event([]byte(`{"type":"auto_compaction_end"}`))
+				probe.err = context.DeadlineExceeded
+				w.operationReturned(probe)
+			}
+			w.dispatch()
+			if w.client != client || w.compacting || w.active != 2 {
+				t.Fatal("confirmed compaction completion did not resume work on the original runtime")
+			}
+			nativeUntil(t, w, func() bool { return queueState(t, w, 2) == "done" })
+		})
+	}
+}
+
 func TestExternalTurnRecoverySurvivesHeadRemoval(t *testing.T) {
 	for _, mode := range []string{"cancel", "exhaust", "empty"} {
 		t.Run(mode, func(t *testing.T) {

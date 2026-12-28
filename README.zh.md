@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14).
+  - 最近适配的 OMP 版本: [v19.8.15](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.15).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -131,7 +131,7 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `storage.workspace_root` | `/new <名称>` 使用的根目录. 默认读取可选的 `OMP_TELEGRAM_WORKSPACE_ROOT`, 再回退到二进制旁的 `workspace/`. |
 | `storage.database_retention_days` | Bridge 终态消息和符合清理条件的附件缓存的保留期. 默认 `90` 天; `0` 关闭按保留期执行的自动清理. 不删除 workspace, OMP session 数据或已保存的对话 binding. 见[数据与保留](#数据与保留). |
 | `worker.max_workers` | 同时连接的 OMP 进程上限. 默认 `8`; 配置最大值 `64`. |
-| `worker.queue_capacity` | 每个对话中等待任务与未解决 steer 的共享上限. 默认 `16`; 配置最大值 `1024`. |
+| `worker.queue_capacity` | 每个对话中等待任务与未解决 steer 的共享上限. 因 busy 拒绝而重试的任务保留自己的位置, 仍可在 `/queue` 取消. 默认 `16`; 配置最大值 `1024`. |
 | `worker.idle_timeout` | 保留 session 的同时释放持续空闲 OMP 进程前的时长. 默认 `30m`; `0` 或 `disabled` 关闭. |
 | `logging.level` | 全局日志级别: `debug`, `info`, `warn` 或 `error`. 默认 `info`. |
 | `logging.format` | 日志格式: `text` 或 `json`. 默认 `text`. |
@@ -304,7 +304,9 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 
 **刷新当前会话 (OMP 19.7.1+, RPC mode):** `/reload keep` 会清理插件缓存, 刷新 Skill、斜杠命令和 system prompt 文件, 并更新命令目录. OMP 可能为保留提示词缓存而暂缓应用上下文变更. RPC 重载不会重新连接 MCP servers. 菜单中出现新命令, 不代表模型已收到更新后的上下文.
 
-使用 `/reload` (或等价的 `/refresh`) 强制应用待处理的上下文变更; 有变更应用时, OMP 会使提示词缓存失效一次. `/reload tree` 还会刷新可访问的活动后代 subagent; `/reload tree keep` 会递归采用保留缓存的策略. 修改扩展提供的钩子或工具后, 仍需重启 OMP.
+使用 `/reload` (或等价的 `/refresh`) 强制应用待处理的上下文变更, 这可能会使提示词缓存失效一次. `/reload tree` 还会刷新可访问的活动后代 subagent; `/reload tree keep` 会递归采用保留缓存的策略. 从 OMP 19.8.15 起, `/reload` 和 `/reload keep` 还会重载扩展, 扩展快捷方式及独立自定义工具, 不需要重启会话. 扩展重载失败时保留上一个可用版本.
+
+从 OMP 19.8.15 起, `/extended_context` 只改变当前会话的扩展上下文设置. 持久默认值在 OMP 的 Extended Context 设置中修改.
 
 
 `/lang en` 和 `/lang zh` 为所有私聊及 topic 统一设置 Bridge 界面语言. 任意已授权用户都能修改, 设置跨重启保留. 新 Bridge 消息使用新语言, 命令菜单可能稍后更新. 不翻译已有消息, OMP 回复, 原生交互及简介或用户内容. 可以用任意语言提问.
@@ -675,7 +677,7 @@ Bridge 数据保存在 `<storage.data_dir>/omp-telegram.db`, 包括已接受的 
 
 升级前先停止服务, 备份数据目录, workspace 及 OMP 自己的 session 存储. 只备份 bridge 数据库不等于完整备份 OMP 对话.
 
-即使不启用 `omp.args_per_topic`, 启动也会把 Bridge 数据库升级到 schema 28. 回滚到仅支持 schema 27 的二进制时, 先停止服务并另存升级后的数据, 再从同一份升级前备份恢复数据库和附件暂存目录. 只换回旧二进制不够. 恢复服务前, 将恢复出的 inbox 待处理控制命令和 outbox 待投递回复与升级后的活动记录核对: 已执行的控制命令可能再次执行, 已发送的回复也可能再次发送. 备份后入队的工作不在恢复后的数据库中. 回滚不会撤销 Telegram 投递, 也不会恢复已移动或删除的原生会话; 重启前还需核对已变化的会话路径.
+启动时 Bridge 数据库会升级到 schema 29. 升级前请一起备份数据库和附件暂存目录. 回滚到仅支持 schema 28 或更早版本的二进制时, 先停止服务并另存升级后的数据, 再从同一份升级前备份恢复两者. 只换回旧二进制不够. 恢复服务前, 将恢复出的 inbox 待处理控制命令和 outbox 待投递回复与升级后的活动记录核对: 已执行的控制命令可能再次执行, 已发送的回复也可能再次发送. 备份后入队的工作不在恢复后的数据库中. 回滚不会撤销 Telegram 投递, 也不会恢复已移动或删除的原生会话; 重启前还需核对已变化的会话路径.
 
 如果升级改变了已启用的内嵌扩展缓存路径, 即使 `omp.args` 不变, 已保存的预设也可能失效. 升级前记录各话题预设和预期的全局默认预设. 恢复各话题的选择前, 先启用 `omp.args_per_topic` 并重启服务; 全局模式下 `/args` 只修改全局选择. 先用不带编号的 `/args` 查看当前生效预设, 这不会启动 OMP. 仅在确实需要恢复选择时使用 `/args <编号>`: 对于仍开启的绑定, 应用预设可能启动或重启 OMP, 并选择其 `default` 模型角色. 每次保存也会更新全局默认, 因此最后应在适合使用默认预设的对话中保存预期的默认选择.
 

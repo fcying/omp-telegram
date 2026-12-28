@@ -87,8 +87,10 @@ func TestAutoSessionNamePendingSurvivesRuntimeBookkeeping(t *testing.T) {
 	s := openTestStore(t, t.TempDir())
 	b := autoSessionNameBinding()
 	requireStoreOK(t, s.Save(b))
+	requireStoreOK(t, s.Accept(10, []byte(`{}`)))
+	requireStoreOK(t, s.Submit(10, 0))
+	requireStoreOK(t, s.InterruptTask(t.Context(), b, 10, nil))
 	requireStoreOK(t, s.SetRunning(b, false))
-	requireStoreOK(t, s.SetInterrupted(b, true))
 	changed, err := s.TouchBinding(b.Bot, b.Chat, b.Thread, b.Generation, 123)
 	requireStoreOK(t, err)
 	if !changed {
@@ -196,7 +198,7 @@ func TestAutoSessionNameSchema26UpgradeDoesNotGrantEligibility(t *testing.T) {
 	b := autoSessionNameBinding()
 	b.AutoSessionNamePending = false
 	requireStoreOK(t, s.Save(b))
-	_, err := s.DB.Exec("DROP TABLE omp_topic_args_selection; ALTER TABLE bindings DROP COLUMN auto_session_name_pending; PRAGMA user_version=26")
+	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; ALTER TABLE bindings DROP COLUMN auto_session_name_pending; PRAGMA user_version=26")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.Close())
 	s = openTestStore(t, dir)

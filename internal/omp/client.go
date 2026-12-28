@@ -731,7 +731,13 @@ func (c *Client) CallWithIDAndEventBoundary(ctx context.Context, id, typeName st
 // CallGuarded checks admission after acquiring the writer, before any request
 // side effect. The check must not block or attempt another RPC.
 func (c *Client) CallGuarded(ctx context.Context, id, typeName string, fields map[string]any, check func() error) (json.RawMessage, uint64, error) {
-	got := c.call(ctx, id, typeName, fields, nil, check)
+	return c.CallGuardedWithEventCutoff(ctx, id, typeName, fields, nil, check)
+}
+
+// CallGuardedWithEventCutoff also publishes the response boundary before the
+// reader can deliver later events, even if the caller hasn't resumed yet.
+func (c *Client) CallGuardedWithEventCutoff(ctx context.Context, id, typeName string, fields map[string]any, cutoff *EventCutoff, check func() error) (json.RawMessage, uint64, error) {
+	got := c.call(ctx, id, typeName, fields, cutoff, check)
 	return got.data, got.events, got.err
 }
 

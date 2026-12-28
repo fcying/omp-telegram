@@ -18,7 +18,7 @@ import (
 	"omp-telegram/internal/store"
 )
 
-var Version = "v0.18.1"
+var Version = "v0.18.2"
 
 func displayVersion() string {
 	revision := ""

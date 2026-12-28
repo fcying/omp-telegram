@@ -25,17 +25,7 @@ import (
 // An actual native ask call must resume its original provider turn, not submit
 // the Telegram answer as another user message or a steering instruction.
 func TestRealOMPAskCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
-		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
-	}
-	binary, err := filepath.Abs(binary)
-	requireStoreOK(t, err)
-	info, err := os.Stat(binary)
-	requireStoreOK(t, err)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		t.Fatal("explicit OMP binary is not an executable regular file")
-	}
+	binary := realOMPBinary(t)
 	for _, scenario := range []string{"fields", "guidance", "stop", "plan-idle", "text-tools"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())

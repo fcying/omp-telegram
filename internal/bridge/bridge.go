@@ -147,9 +147,14 @@ type queued struct {
 // Events read in that window are held so pre-admission activity cannot be
 // attributed to the prompt being submitted.
 type pendingSubmission struct {
-	q         queued
-	held      [][]byte
-	heldBytes int
+	q             queued
+	held          [][]byte
+	heldBytes     int
+	uiObserved    bool
+	stopRequested bool          // Owned by this attempt, even while Stop checks research mode.
+	firstEvent    atomic.Uint64 // First possible event after acquiring the RPC writer.
+	cutoff        omp.EventCutoff
+	ackTimer      *time.Timer
 }
 
 // The worker owns each received frame. The transport returns its credits
@@ -253,6 +258,7 @@ type taskState struct {
 	awaitingContinuation  bool
 	busy                  bool
 	askCancelReceipt      bool
+	reviewCancelled       bool
 	uiStopped             bool
 	activeInputKind       queuedInputKind
 }
@@ -842,13 +848,13 @@ func Run(ctx context.Context, cfg config.Config, db *store.Store, logs *logging.
 			for id := range delivered {
 				ids = append(ids, id)
 			}
-			pendingIDs, err := db.PendingIDs(ids)
+			unsettled, err := db.UnsettledIDs(ids)
 			if err != nil {
-				b.storeLog.Error("pending input state read failed", "event", "inbox_read_failed", "reason", "pending_ids", "error_kind", "persistence")
+				b.storeLog.Error("input state read failed", "event", "inbox_read_failed", "reason", "unsettled_ids", "error_kind", "persistence")
 				return err
 			}
 			for id := range delivered {
-				if _, ok := pendingIDs[id]; !ok {
+				if _, ok := unsettled[id]; !ok {
 					delete(delivered, id)
 				}
 			}
@@ -1460,7 +1466,7 @@ func (w *worker) taskActive() bool { return w.active != 0 }
 func (w *worker) taskRunning() bool { return w.taskActive() && w.busy }
 
 func (w *worker) beginTask(q queued) {
-	w.cancelDeferredSteers()
+	w.prepareTaskSteers(q)
 	w.endAsk(true)
 	w.resetSub2apiUsage()
 	w.rotatePreview(0)
@@ -1786,7 +1792,9 @@ func (w *worker) closeRuntime() { w.releaseRuntimeWithReason(true, "explicit") }
 func (w *worker) closeFailedStart() {
 	if w.runtimeResuming || w.restoring {
 		w.releaseRuntimeWithReason(true, "failure")
-		if !w.argsResuming {
+		if w.argsResuming {
+			w.releaseUncommittedContinuation()
+		} else {
 			w.releaseSession()
 		}
 		return
@@ -2426,30 +2434,25 @@ func (w *worker) teardownWorker(releaseSlot bool) {
 	w.releaseRuntime(releaseSlot)
 	w.releaseSession()
 	if activeID := w.active; activeID != 0 {
-		committed := false
-		if len(interruptedReplies) != 0 {
-			commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := w.b.db.CompleteInboxUncertainWithReplies(commitCtx, activeID, w.key.chat, w.key.thread, interruptedReplies)
-			cancel()
-			if err != nil {
-				w.b.storeLog.Error("incomplete result commit failed", "event", "final_commit_failed")
-				w.b.fail(err)
-			} else {
-				committed = true
-			}
+		// A killed shutdown must leave either a submitted task or a durable
+		// interruption marker, never an uncertain task with no warning.
+		interrupted := w.binding.Running && w.ctx.Err() != nil
+		commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		var err error
+		if interrupted {
+			err = w.b.db.InterruptTask(commitCtx, w.binding, activeID, interruptedReplies)
 		} else {
-			committed = w.mark(activeID, "uncertain")
+			err = w.b.db.CompleteInboxUncertainWithReplies(commitCtx, activeID, w.key.chat, w.key.thread, interruptedReplies)
 		}
-		if committed {
-			w.log.LogAttrs(context.Background(), slog.LevelInfo, "task completed", completion...)
-		}
-		if w.binding.Running && w.ctx.Err() != nil {
-			if err := w.b.db.SetInterrupted(w.binding, true); err != nil {
-				w.b.storeLog.Error("interrupted state persistence failed", "event", "binding_write_failed", "reason", "set_interrupted", "error_kind", "persistence")
-				w.b.fail(err)
-			} else {
+		cancel()
+		if err != nil {
+			w.b.storeLog.Error("incomplete result commit failed", "event", "final_commit_failed")
+			w.b.fail(err)
+		} else {
+			if interrupted {
 				w.binding.Interrupted = true
 			}
+			w.log.LogAttrs(context.Background(), slog.LevelInfo, "task completed", completion...)
 		}
 	}
 	w.finishActiveIncoming()
@@ -2557,6 +2560,9 @@ func (w *worker) cancelQueuedTask(id int64) bool {
 			continue
 		}
 		q := w.queue[i]
+		if q.busyRetries != 0 {
+			w.cancelDeferredSteers()
+		}
 		if w.busyRetryID == id {
 			w.resetBusyRetry()
 		}
@@ -2597,9 +2603,9 @@ func (w *worker) clearQueue() {
 	}
 }
 
-func (w *worker) stop() {
-	if !w.consumeFinalAction() {
-		return
+func (w *worker) prepareStop() {
+	if w.pendingSubmission != nil {
+		w.pendingSubmission.stopRequested = true
 	}
 	if w.goalCommand != nil && !w.goalCommand.mutating() {
 		w.cancelGoalCommand()
@@ -2608,6 +2614,13 @@ func (w *worker) stop() {
 	w.pauseAsk()
 	w.cancelFollowupInputs()
 	w.cancelArgsApply(true)
+}
+
+func (w *worker) stop() {
+	if !w.consumeFinalAction() {
+		return
+	}
+	w.prepareStop()
 	if w.migrationLocked() {
 		w.cancelMigration("cancelled", true)
 		return
@@ -2656,13 +2669,7 @@ func (w *worker) stop() {
 }
 
 func (w *worker) stopActiveTask() {
-	if w.goalCommand != nil && !w.goalCommand.mutating() {
-		w.cancelGoalCommand()
-	}
-	w.cancelDeferredSteers()
-	w.pauseAsk()
-	w.cancelFollowupInputs()
-	w.cancelArgsApply(true)
+	w.prepareStop()
 	if w.nativeControl != nil {
 		w.stopNativeControl(w.tr(i18n.Msg.AbortRequestedCurrentTaskQueuedPromptsWillContinue))
 		return
@@ -2692,6 +2699,13 @@ func (w *worker) nameStopTimedOut(now time.Time) {
 func (w *worker) requestAbort(notice string) {
 	if w.runtime == runtimeReleased {
 		w.say(w.tr(i18n.Msg.NoActiveTaskQueuedPromptsCleared))
+		return
+	}
+	// A queued status read or abort cannot overtake a prompt blocked on UI.
+	p := w.pendingSubmission
+	if p != nil && p.uiObserved {
+		w.beginControlOperation(controlAbort)
+		w.retireTaskRuntime(w.tr(i18n.Msg.AbortOutcomeUncertainActiveTaskWillNotReplayedAutomatically))
 		return
 	}
 	goal := w.steerFence.goal
@@ -2838,18 +2852,36 @@ func (w *worker) dispatchRPCOperation() {
 	}
 	w.rpcOperationActive = true
 	w.rpcOperationClientID = request.clientID
-	w.background.Add(1)
-	go func() {
-		defer w.background.Done()
-		timeout := 30 * time.Second
+	// A native dialog may block admission. Stop the short timer on the first
+	// such request, but keep the original absolute upper bound and parent.
+	const ordinaryTimeout = 30 * time.Second
+	ctx := w.ctx
+	var cancel context.CancelFunc
+	pending := w.pendingSubmission
+	if (request.kind == "prompt" || request.kind == "native_prompt") && pending != nil && pending.q.id == request.active {
+		var limitCancel context.CancelFunc
+		ctx, limitCancel = context.WithTimeout(ctx, 10*time.Minute)
+		var ackCancel context.CancelCauseFunc
+		ctx, ackCancel = context.WithCancelCause(ctx)
+		timer := time.AfterFunc(ordinaryTimeout, func() { ackCancel(context.DeadlineExceeded) })
+		pending.ackTimer = timer
+		cancel = func() {
+			timer.Stop()
+			ackCancel(nil)
+			limitCancel()
+		}
+	} else if request.kind != "research_settlement" {
+		// Research settlement owns cancellation and separate native/Git deadlines.
+		timeout := ordinaryTimeout
 		if request.kind == "compact" || request.kind == "handoff" {
 			timeout = 180 * time.Second
 		}
-		ctx := w.ctx
-		// Research settlement owns cancellation and separate native/Git deadlines.
-		if request.kind != "research_settlement" {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(w.ctx, timeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	w.background.Add(1)
+	go func() {
+		defer w.background.Done()
+		if cancel != nil {
 			defer cancel()
 		}
 		var data json.RawMessage
@@ -2859,6 +2891,9 @@ func (w *worker) dispatchRPCOperation() {
 			data, events, err = request.orderedCall(ctx)
 		} else {
 			data, err = request.call(ctx)
+		}
+		if errors.Is(err, context.Canceled) && context.Cause(ctx) == context.DeadlineExceeded {
+			err = context.DeadlineExceeded
 		}
 		result := operationResult{
 			generation:  request.generation,
@@ -3353,7 +3388,14 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	if w.runtimeResuming && !continuation {
 		claimFile = old.Session
 	}
-	if !w.claimSessionAt(claimFile, info.File, info.ID) {
+	var claimed bool
+	if w.runtimeResuming && continuation {
+		// Keep the saved identity reserved until the new binding commits.
+		claimed = w.reserveContinuation(info.File, info.ID)
+	} else {
+		claimed = w.claimSessionAt(claimFile, info.File, info.ID)
+	}
+	if !claimed {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpSessionUnavailableAlreadyUseAnotherConversation)
 	}
@@ -3387,15 +3429,14 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	binding.AutoSessionNamePending = !resume && !w.restoring && w.b.cfg.AutoSessionName
 
 	if w.runtimeResuming {
-		w.b.sessionMu.Lock()
 		binding = old
 		if continuation {
-			// Keep the binding on the continuation omp actually opened.
 			binding.Session = info.File
 			binding.SessionID = info.ID
-			e = w.b.db.Save(binding)
+			// Save clears naming eligibility when the session identity changes.
+			binding.AutoSessionNamePending = false
+			e = w.commitContinuation(binding)
 		}
-		w.b.sessionMu.Unlock()
 	} else {
 		e = w.b.commitStartWithArgs(w.key, binding, launch.index, old)
 	}
@@ -4071,13 +4112,18 @@ func (w *worker) sendRootPrompt(client *omp.Client, q queued, admission *goalCom
 	if q.kind == queuedNativeCommand {
 		kind = "native_prompt"
 	}
+	p := w.pendingSubmission
 	w.startOrderedOperation(kind, client, func(ctx context.Context) (json.RawMessage, uint64, error) {
-		if admission != nil {
-			return client.CallGuarded(ctx, requestID, "prompt", fields, func() error {
-				return admission.checkSubmission(client, through)
-			})
-		}
-		return client.CallWithIDAndEventBoundary(ctx, requestID, "prompt", fields)
+		return client.CallGuardedWithEventCutoff(ctx, requestID, "prompt", fields, &p.cutoff, func() error {
+			if admission != nil {
+				err := admission.checkSubmission(client, through)
+				if err != nil {
+					return err
+				}
+			}
+			p.firstEvent.Store(client.QueuedEventSequence() + 1)
+			return nil
+		})
 	}, q.id, "")
 }
 
@@ -4107,15 +4153,28 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 		return
 	}
 	if result.err != nil {
-		if p != nil && omp.IsBusyRejection(result.err) {
-			rolledBack := w.abortTaskSubmission()
-			if !rolledBack {
+		if p != nil && !p.uiObserved && omp.IsBusyRejection(result.err) {
+			// Abort is queued behind this prompt. A definite rejection lets
+			// us settle the stopped task even if the abort itself later fails.
+			stopped := p.stopRequested || w.controlOp == controlAbort
+			var settled bool
+			if stopped {
+				// The rejected prompt never put its attachments in session history.
+				w.b.discardIncoming(w.activeAttachmentDir, w.mediaTaskLogger(p.q.id))
+				w.activeAttachmentDir = ""
+				settled = w.finishCancelled(w.tr(i18n.Msg.TaskCancelledBeforeCompletion))
+			} else {
+				settled = w.abortTaskSubmission()
+			}
+			if !settled {
 				return
 			}
 			for _, raw := range p.held {
 				w.event(raw)
 			}
-			w.deferBusySubmission(p.q)
+			if !stopped {
+				w.deferBusySubmission(p.q)
+			}
 			return
 		}
 		notice := w.tr(i18n.Msg.SubmissionFailedOutcomeUncertainTaskWillNotReplayedAutomatically)
@@ -4124,13 +4183,7 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 		return
 	}
 	if p != nil {
-		client := w.client
-		for _, raw := range p.held {
-			w.processEvent(raw, w.rpcEventsConsumed < result.events)
-			if w.client != client {
-				return
-			}
-		}
+		w.drainPromptEvents(p, result.events)
 		// A correlated local result or a post-ACK terminal event can finish
 		// the root before the actor handles the acknowledgment itself.
 		if w.active != p.q.id {
@@ -4158,6 +4211,10 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 			w.retireTaskRuntime(w.tr(i18n.Msg.NativeRunFailed))
 			return
 		}
+		if w.reviewCancelled {
+			w.finishCancelled(w.tr(i18n.Msg.TaskCancelledBeforeCompletion))
+			return
+		}
 		if result.kind == "native_prompt" {
 			w.finishLocalCommandSubmission()
 			return
@@ -4170,6 +4227,7 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 	}
 	if response.AgentInvoked != nil && *response.AgentInvoked {
 		w.activeInputKind = queuedPrompt
+		w.reviewCancelled = false
 	}
 }
 
@@ -4186,7 +4244,15 @@ func (w *worker) abortTaskSubmission() bool {
 	}
 	// Never reuse a turn number: a retry has the same inbox ID as this attempt.
 	w.activeAttachmentDir = ""
+	// Only unsent guidance can follow a definitely rejected root. Keep
+	// the old owner until the worker dispatches that same inbox again.
+	guidance := w.deferredSteers
+	w.deferredSteers = nil
 	w.clearTask()
+	w.deferredSteers = guidance
+	for i := range guidance {
+		guidance[i].retry = true
+	}
 	w.clearTaskConfirmations()
 	w.resetAssistantResult()
 	w.progress = progressState{}
@@ -4217,7 +4283,7 @@ func (w *worker) holdPendingPrefix(p *pendingSubmission, through uint64) bool {
 			if !open {
 				return false
 			}
-			held := w.holdPendingEvent(p, raw)
+			_, held := w.holdPendingEvent(p, raw)
 			if !held {
 				return false
 			}
@@ -4270,6 +4336,7 @@ func (w *worker) removeQueued(id int64) {
 }
 
 func (w *worker) failBusySubmission(q queued) {
+	w.cancelDeferredSteers()
 	w.resetBusyRetry()
 	w.removeQueued(q.id)
 	w.b.discardIncoming(q.directory, w.mediaTaskLogger(q.id))
@@ -4293,13 +4360,13 @@ func busyProbeDelay(attempt int) time.Duration {
 	return delay
 }
 
-// A missing external terminal event must be recoverable even with no queue.
-// A rejected prompt adds a separate gate that requires a fresh idle snapshot.
+// An external turn may end before its automatic compaction. Keep probing
+// either missing terminal event, even without a rejected prompt or queue.
 func (w *worker) maybeProbeBusyRuntime(now time.Time) {
 	if w.busyRetryID != 0 && (len(w.queue) == 0 || w.queue[0].id != w.busyRetryID) {
 		w.resetBusyRetry()
 	}
-	if !w.externalTurn && w.busyRetryID == 0 {
+	if !w.externalTurn && !w.compacting && w.busyRetryID == 0 {
 		return
 	}
 	if w.busyProbeActive || now.Before(w.busyRetryAt) || w.client == nil || w.rpcOperationActive {
@@ -4985,29 +5052,81 @@ func (w *worker) drainPreviewResults() {
 	}
 }
 
-// ingestEvent holds runtime events while a prompt acknowledgment is in
-// flight, so activity that precedes the acknowledgment cannot be attributed
-// to the prompt being submitted. The result handler replays the exact
-// pre-admission prefix before deciding ownership.
+// Buffer events until the prompt response unless OMP is awaiting a UI reply.
+// Only the reader knows whether a response has already preceded the dialog.
 func (w *worker) ingestEvent(raw []byte) {
 	p := w.pendingSubmission
-	if p != nil {
-		held := w.holdPendingEvent(p, raw)
-		if !held {
-			w.failPendingSubmission()
-		}
+	if p == nil {
+		w.event(raw)
 		return
 	}
-	w.event(raw)
+	interactive, held := w.holdPendingEvent(p, raw)
+	if !held {
+		w.failPendingSubmission()
+		return
+	}
+	if !interactive {
+		return
+	}
+	// A response may already be on the wire even though its operation result
+	// has not won the worker's select. Let that result classify the prefix.
+	_, acknowledged := p.cutoff.Sequence()
+	if acknowledged {
+		return
+	}
+	if p.stopRequested || w.controlOp == controlAbort {
+		w.retireTaskRuntime(w.tr(i18n.Msg.AbortOutcomeUncertainActiveTaskWillNotReplayedAutomatically))
+		return
+	}
+	if p.ackTimer != nil {
+		p.ackTimer.Stop()
+	}
+	w.drainPromptEvents(p, w.rpcEventsConsumed+uint64(len(p.held)))
 }
 
-// The reader publishes catalog changes before forwarding the frame. Cancel
-// stale sends immediately, but leave event ownership and replay to the ACK.
-func (w *worker) holdPendingEvent(p *pendingSubmission, raw []byte) bool {
+func (w *worker) drainPromptEvents(p *pendingSubmission, through uint64) {
+	client := w.client
+	for _, raw := range p.held {
+		w.processEvent(raw, w.rpcEventsConsumed < through)
+		if w.client != client {
+			return
+		}
+	}
+	p.held = nil
+	p.heldBytes = 0
+}
+
+// Only an interactive request can require a reply before admission. A native
+// cancel withdraws its target; it is not a rejection of the entire prompt.
+func (w *worker) holdPendingEvent(p *pendingSubmission, raw []byte) (interactive, held bool) {
 	if w.nativeHelp.cancel != nil {
 		w.cancelStaleNativeHelp(w.client.CommandCatalog())
 	}
-	return p.hold(raw)
+	held = p.hold(raw)
+	goalMutation := w.steerFence.goal != nil && w.steerFence.run == nil
+	if !held || goalMutation {
+		// Goal mutations have their own activation boundary in goalStarted.
+		return false, held
+	}
+	var header struct{ Type, Method string }
+	err := json.Unmarshal(raw, &header)
+	if err != nil || header.Type != "extension_ui_request" {
+		return false, true
+	}
+	if header.Method == "cancel" {
+		return p.uiObserved, true
+	}
+	if !goalInteractiveUI(header.Method) {
+		return false, true
+	}
+	// Never present a dialog already queued before this prompt's writer gate
+	// as a request from the newly submitted task.
+	first := p.firstEvent.Load()
+	if first == 0 || w.rpcEventsConsumed+uint64(len(p.held)) < first {
+		return false, false
+	}
+	p.uiObserved = true
+	return true, true
 }
 
 func (w *worker) event(raw []byte) {
@@ -5053,7 +5172,7 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	if c := w.goalCommand; c != nil && e.Type == "goal_updated" {
 		c.observeGoalUpdate(e.Goal, w.rpcEventsConsumed)
 	}
-	if w.captureSub2apiRequest(e) {
+	if w.captureSub2apiRequest(e, beforeAck || w.externalTurn) {
 		return
 	}
 	if w.migrationLocked() {
@@ -5180,12 +5299,17 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		w.compacting = true
 	case "auto_compaction_end":
 		w.compacting = false
+		if !w.externalTurn && w.busyRetryID == 0 {
+			// The end event supersedes any outstanding compaction-only probe.
+			w.resetBusyRetry()
+		}
 	case "auto_retry_start":
 		w.progress.Retrying = true
 	case "auto_retry_end":
 		w.progress.Retrying = false
 	case "agent_start":
 		w.askCancelReceipt = false
+		w.reviewCancelled = false
 		if w.research.root || !w.taskActive() {
 			w.resetSub2apiUsage()
 		}
@@ -5304,6 +5428,10 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			return
 		}
 		if e.AgentInvoked != nil && !*e.AgentInvoked {
+			if w.reviewCancelled && e.ID == w.rootRequestID && (e.Status == "completed" || e.Status == "aborted") {
+				w.finishCancelled(w.tr(i18n.Msg.TaskCancelledBeforeCompletion))
+				return
+			}
 			if w.activeInputKind == queuedNativeCommand {
 				switch e.Status {
 				case "completed":
@@ -5343,6 +5471,10 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		}
 	case "extension_ui_request":
 		if w.researchNotify(e) {
+			return
+		}
+		if w.externalTurn && w.taskActive() && goalInteractiveUI(e.Method) {
+			w.failPendingSubmission()
 			return
 		}
 		w.ui(e)
@@ -6337,6 +6469,11 @@ func (w *worker) callback(q *telegram.CallbackQuery) callbackResult {
 			w.clearQueue()
 			w.retireTaskRuntime(w.tr(i18n.Msg.ConfirmationCouldNotDeliveredOmpStateUncertainWillNot))
 			return callbackUncertain
+		}
+		p := w.pendingSubmission
+		if p != nil && p.q.bridgeReview && c.uiSelectMenu && c.active == p.q.id && c.turn == w.turn {
+			// A delivery receipt alone is not proof that the command stopped.
+			w.reviewCancelled = n == len(c.options)
 		}
 		w.touchActivity()
 		w.touchBinding()

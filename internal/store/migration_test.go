@@ -450,10 +450,17 @@ func TestMigrationRecoverySourceAndRetentionAcrossRestart(t *testing.T) {
 	requireStoreOK(t, s.PrepareMigration(m))
 	m.ErrorKind = "interrupted"
 	requireStoreOK(t, s.UpdateMigration(m, "prepared"))
-	requireStoreOK(t, s.SetInterrupted(m.Source, true))
+	// Simulate a legacy interruption that left the migration input submitted until restart.
+	_, err := s.DB.Exec("UPDATE bindings SET interrupted=1 WHERE bot=? AND chat=? AND thread=? AND generation=?", m.Source.Bot, m.Source.Chat, m.Source.Thread, m.Source.Generation)
+	requireStoreOK(t, err)
 	requireStoreOK(t, s.Close())
 	s = openTestStore(t, dir)
-	_, err := s.DB.Exec("UPDATE inbox SET updated_at=1 WHERE id=100")
+	recovered, err := s.Binding(m.Source.Bot, m.Source.Chat, m.Source.Thread)
+	requireStoreOK(t, err)
+	if !recovered.Interrupted {
+		t.Fatal("restart lost the interrupted migration source")
+	}
+	_, err = s.DB.Exec("UPDATE inbox SET updated_at=1 WHERE id=100")
 	requireStoreOK(t, err)
 	_, err = s.CleanupMessages(context.Background(), time.Now().Add(time.Hour).Unix())
 	requireStoreOK(t, err)

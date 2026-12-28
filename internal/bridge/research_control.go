@@ -325,16 +325,37 @@ func (w *worker) researchControlFinished(result operationResult) {
 	switch c.phase {
 	case "identity":
 		var info omp.StartupInfo
-		if json.Unmarshal(result.data, &info) != nil {
+		if json.Unmarshal(result.data, &info) != nil || !sameWorkspace(info.CWD, w.binding.Workspace) {
 			w.researchControlFailed(c)
 			return
 		}
+		// Startup can begin before get_state establishes the catalog session.
+		// Pin the RPC identity, not whichever session is current on delivery.
+		c.sessionID = info.ID
+		binding := w.binding
 		// A live native session can have an identity before its file is persisted.
-		sameFile := info.File == w.binding.Session || sameSessionFile(info.File, w.binding.Session)
-		if !strings.EqualFold(info.ID, w.binding.SessionID) || !sameFile ||
-			!sameWorkspace(info.CWD, w.binding.Workspace) || !w.claimSessionAt(w.binding.Session, info.File, info.ID) {
-			w.researchControlFailed(c)
-			return
+		if info.File == binding.Session || sameSessionFile(info.File, binding.Session) {
+			if !strings.EqualFold(info.ID, binding.SessionID) || !w.researchControlScope(c) ||
+				!w.claimSessionAt(binding.Session, info.File, info.ID) {
+				w.researchControlFailed(c)
+				return
+			}
+		} else {
+			// Only a running binding restored from disk may follow a continuation.
+			if !c.coldStart || !binding.Running || !validSessionID(info.ID) || strings.EqualFold(info.ID, binding.SessionID) ||
+				!sessionFileHeaderMatches(info.File, info.ID) || !sessionFileContinuesFrom(info.File, binding.Session, binding.SessionID) ||
+				!w.reserveContinuation(info.File, info.ID) {
+				w.researchControlFailed(c)
+				return
+			}
+			binding.Session, binding.SessionID = info.File, info.ID
+			binding.AutoSessionNamePending = false
+			if !w.researchControlScope(c) || w.commitContinuation(binding) != nil {
+				w.researchControlFailed(c)
+				w.releaseUncommittedContinuation()
+				return
+			}
+			w.binding = binding
 		}
 		// A closed binding only borrows a process to disable research. Its
 		// Plan marker belongs to the next explicit resume, not this control.
@@ -355,7 +376,6 @@ func (w *worker) researchControlFinished(result operationResult) {
 		}
 		w.announceDefaultModelFallback(client)
 		catalog := client.CommandCatalog()
-		c.sessionID = catalog.SessionID
 		if catalog.State == omp.CatalogUnknown {
 			w.researchControlCall(c, "catalog", func(ctx context.Context) (json.RawMessage, error) {
 				_, err := client.RefreshCommandCatalog(ctx)

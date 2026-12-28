@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"strings"
+
+	"omp-telegram/internal/store"
 )
 
 type sessionClaim struct {
@@ -207,9 +209,48 @@ func (w *worker) claimSession(file, id string) bool {
 func (w *worker) claimSessionAt(file, nativeFile, id string) bool {
 	w.b.sessionMu.Lock()
 	defer w.b.sessionMu.Unlock()
-	if w.b.sessionClaims == nil {
-		w.b.sessionClaims = make(map[string]sessionClaim)
+	if !w.canClaimSessionLocked(file, nativeFile, id) {
+		return false
 	}
+	w.replaceSessionClaimLocked(file, nativeFile, id)
+	return true
+}
+
+// beginSessionRestore already holds the original path and ID. Reserve the
+// successor as well, without publishing it as the worker's current session.
+func (w *worker) reserveContinuation(file, id string) bool {
+	w.b.sessionMu.Lock()
+	defer w.b.sessionMu.Unlock()
+	if !w.canClaimSessionLocked(file, file, id) {
+		return false
+	}
+	w.b.sessionClaims[file] = sessionClaim{owner: w, id: id}
+	return true
+}
+
+// Publish the reserved successor only once its binding is durable.
+func (w *worker) commitContinuation(binding store.Binding) error {
+	w.b.sessionMu.Lock()
+	defer w.b.sessionMu.Unlock()
+	if err := w.b.db.Save(binding); err != nil {
+		return err
+	}
+	w.replaceSessionClaimLocked(binding.Session, binding.Session, binding.SessionID)
+	return nil
+}
+
+// A failed restore can retain the saved claim, including any native alias.
+func (w *worker) releaseUncommittedContinuation() {
+	w.b.sessionMu.Lock()
+	defer w.b.sessionMu.Unlock()
+	for path, claim := range w.b.sessionClaims {
+		if claim.owner == w && !claim.migration && !strings.EqualFold(claim.id, w.sessionID) {
+			delete(w.b.sessionClaims, path)
+		}
+	}
+}
+
+func (w *worker) canClaimSessionLocked(file, nativeFile, id string) bool {
 	if w.b.sessionMatchesLocked(w, id) || w.b.exportMatchesLocked(w, id) || w.b.deleteMatchesLocked(id) {
 		return false
 	}
@@ -224,6 +265,13 @@ func (w *worker) claimSessionAt(file, nativeFile, id string) bool {
 			return false
 		}
 	}
+	return true
+}
+
+func (w *worker) replaceSessionClaimLocked(file, nativeFile, id string) {
+	if w.b.sessionClaims == nil {
+		w.b.sessionClaims = make(map[string]sessionClaim)
+	}
 	for path, claim := range w.b.sessionClaims {
 		if claim.owner == w {
 			delete(w.b.sessionClaims, path)
@@ -235,7 +283,6 @@ func (w *worker) claimSessionAt(file, nativeFile, id string) bool {
 	}
 	w.claimedSession = file
 	w.sessionID = id
-	return true
 }
 
 func (claim sessionClaim) canSettleDeletion(id string) bool {

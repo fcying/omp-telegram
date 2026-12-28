@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14).
+  - Last tested OMP version: [v19.8.15](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.15).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -131,7 +131,7 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `storage.workspace_root` | Base directory for `/new <name>`. Defaults to optional `OMP_TELEGRAM_WORKSPACE_ROOT`, then `workspace/` beside the executable. |
 | `storage.database_retention_days` | Retention period for terminal bridge messages and eligible attachment caches. Default: `90` days; `0` disables automatic retention cleanup. Workspaces, OMP session data, and saved conversation bindings are not removed. See [Data and Retention](#data-and-retention). |
 | `worker.max_workers` | Maximum number of connected OMP processes. Default: `8`; maximum: `64`. |
-| `worker.queue_capacity` | Shared per-conversation limit for waiting tasks and unresolved steers. Default: `16`; maximum: `1024`. |
+| `worker.queue_capacity` | Shared per-conversation limit for waiting tasks and unresolved steers. A task retrying after a busy rejection keeps its own slot and remains cancellable in `/queue`. Default: `16`; maximum: `1024`. |
 | `worker.idle_timeout` | Time before releasing an otherwise idle OMP process while keeping its session available. Default: `30m`; `0` or `disabled` turns this off. |
 | `logging.level` | Global log level: `debug`, `info`, `warn`, or `error`. Default: `info`. |
 | `logging.format` | Log format: `text` or `json`. Default: `text`. |
@@ -304,7 +304,9 @@ Workspace-specific commands appear after their session connects. Names and descr
 
 **Refreshing a running session (OMP 19.7.1+, RPC mode):** `/reload keep` clears plugin caches, refreshes skills, slash commands and system-prompt files, and updates the command catalog. OMP may defer context changes to preserve the prompt cache. RPC reload does not reconnect MCP servers. A new menu entry does not mean the model has received the updated context yet.
 
-Use `/reload` (or `/refresh`, its alias) to force pending context changes to apply; when changes are applied, OMP invalidates the prompt cache once. `/reload tree` also refreshes accessible active descendant subagents; `/reload tree keep` applies the cache-preserving behavior recursively. Changes to extension hooks or tools still require restarting OMP.
+Use `/reload` (or `/refresh`, its alias) to force pending context changes to apply. This can invalidate the prompt cache once. `/reload tree` also refreshes accessible active descendant subagents; `/reload tree keep` applies the cache-preserving behavior recursively. Starting with OMP 19.8.15, `/reload` and `/reload keep` also reload extensions, their shortcuts and standalone custom tools without restarting the session. A failed extension reload retains its last working version.
+
+Starting with OMP 19.8.15, `/extended_context` changes extended context for the current session only. Set the saved default in OMP's Extended Context settings.
 
 
 
@@ -676,7 +678,7 @@ Bridge data is stored in `<storage.data_dir>/omp-telegram.db`, including accepte
 
 Before upgrading, stop the service and back up the data directory, workspaces, and OMP's own session storage. The bridge database alone is not a complete backup of OMP conversations.
 
-Startup upgrades the Bridge database to schema 28 even if `omp.args_per_topic` is disabled. To roll back to a binary that only supports schema 27, stop the service, save a separate copy of the post-upgrade data, and restore the database and its attachment spool from the same pre-upgrade backup. Replacing the binary alone is not enough. Before restarting, compare the restored pending inbox controls and pending outbox deliveries with post-upgrade activity: an already executed control can run again and an already sent reply can be sent again. Work queued after the backup is missing from the restored database. Rollback does not undo Telegram deliveries or restore native sessions that were moved or deleted; reconcile changed session paths before restarting.
+Startup upgrades the Bridge database to schema 29. Back up the database and its attachment spool together before upgrading. To roll back to a binary that only supports schema 28 or earlier, stop the service, save a separate copy of the post-upgrade data, and restore both from the same pre-upgrade backup. Replacing the binary alone is not enough. Before restarting, compare the restored pending inbox controls and pending outbox deliveries with post-upgrade activity: an already executed control can run again and an already sent reply can be sent again. Work queued after the backup is missing from the restored database. Rollback does not undo Telegram deliveries or restore native sessions that were moved or deleted; reconcile changed session paths before restarting.
 
 An upgrade that changes the cached path of an enabled bundled extension can invalidate saved presets even if `omp.args` is unchanged. Record the intended topic choices and global default before upgrading. To restore individual topic choices, first enable `omp.args_per_topic` and restart the service; in global mode `/args` changes only the global choice. Use `/args` without a number to inspect the effective preset without starting OMP. Apply `/args <number>` only where the choice needs restoring: on an open binding, applying a preset can restart OMP and select its `default` model role. Each save also changes the global default, so make the intended default the last saved choice, in a conversation where that choice is appropriate.
 
