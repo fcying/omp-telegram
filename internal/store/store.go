@@ -19,7 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 28
+const schemaVersion = 29
 const messageCleanupBatchSize = 1000
 const pendingIDQueryBatchSize = 500
 
@@ -508,6 +508,15 @@ preset_index INTEGER NOT NULL CHECK(preset_index>=1),args_fingerprint TEXT NOT N
 		}
 		version = 28
 	}
+	if version == 28 {
+		// Legacy submissions cannot distinguish controls from tasks. Preserve
+		// their existing restart warning on the first open after upgrade.
+		_, e = tx.Exec(`ALTER TABLE inbox ADD COLUMN task_submission INTEGER NOT NULL DEFAULT 0 CHECK(task_submission IN (0,1));
+UPDATE inbox SET task_submission=1 WHERE state='submitted';`)
+		if e != nil {
+			return e
+		}
+	}
 	if e = backfillProgressChats(tx); e != nil {
 		return e
 	}
@@ -549,7 +558,7 @@ DROP INDEX IF EXISTS idx_final_actions_consumed;`); e != nil {
 // prompt was already submitted when the previous daemon stopped abruptly.
 // The notice then survives another exit before it reaches the outbox.
 func markSubmittedBindingsInterrupted(tx *sql.Tx) error {
-	rows, err := tx.Query("SELECT raw FROM inbox WHERE state='submitted'")
+	rows, err := tx.Query("SELECT raw FROM inbox WHERE state='submitted' AND task_submission=1")
 	if err != nil {
 		return err
 	}
@@ -919,8 +928,9 @@ func (s *Store) PendingAfter(afterID, throughID int64, limit int) ([]Input, erro
 	return out, rows.Err()
 }
 
-// PendingIDs returns the supplied IDs whose inbox state is still pending.
-func (s *Store) PendingIDs(ids []int64) (map[int64]struct{}, error) {
+// UnsettledIDs keeps dispatch ownership across a busy rejection: a submitted
+// prompt can become pending again without leaving its worker.
+func (s *Store) UnsettledIDs(ids []int64) (map[int64]struct{}, error) {
 	pending := make(map[int64]struct{}, len(ids))
 	for start := 0; start < len(ids); start += pendingIDQueryBatchSize {
 		end := start + pendingIDQueryBatchSize
@@ -933,7 +943,7 @@ func (s *Store) PendingIDs(ids []int64) (map[int64]struct{}, error) {
 		for i, id := range batch {
 			args[i] = id
 		}
-		rows, err := s.DB.Query("SELECT id FROM inbox WHERE state='pending' AND id IN ("+placeholders+")", args...)
+		rows, err := s.DB.Query("SELECT id FROM inbox WHERE state IN ('pending','submitted') AND id IN ("+placeholders+")", args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1014,7 +1024,7 @@ func (s *Store) FinishSubmitted(id int64, state InboxState) error {
 
 // ReopenSubmission returns a submitted inbox row to pending after omp refused the prompt before admitting it.
 func (s *Store) ReopenSubmission(id int64) error {
-	result, err := s.DB.Exec("UPDATE inbox SET state='pending',updated_at=? WHERE id=? AND state='submitted'", time.Now().Unix(), id)
+	result, err := s.DB.Exec("UPDATE inbox SET state='pending',task_submission=0,updated_at=? WHERE id=? AND state='submitted' AND task_submission=1", time.Now().Unix(), id)
 	if err != nil {
 		return err
 	}
@@ -1028,12 +1038,21 @@ func (s *Store) ReopenSubmission(id int64) error {
 	return nil
 }
 
-// Submit records the originating Telegram message before sending a root prompt or steer to OMP.
+// Submit records a task and its reply target before sending it to OMP.
 func (s *Store) Submit(id, replyTo int64) error {
+	return s.submitInput(id, replyTo, true)
+}
+
+// SubmitControl records a control with a reply target, without a task warning on restart.
+func (s *Store) SubmitControl(id, replyTo int64) error {
+	return s.submitInput(id, replyTo, false)
+}
+
+func (s *Store) submitInput(id, replyTo int64, task bool) error {
 	if replyTo < 0 {
 		return errors.New("invalid reply target")
 	}
-	result, err := s.DB.Exec("UPDATE inbox SET state='submitted',reply_to=?,updated_at=? WHERE id=? AND state='pending'", replyTo, time.Now().Unix(), id)
+	result, err := s.DB.Exec("UPDATE inbox SET state='submitted',reply_to=?,task_submission=?,updated_at=? WHERE id=? AND state='pending'", replyTo, task, time.Now().Unix(), id)
 	if err != nil {
 		return err
 	}
@@ -1656,8 +1675,18 @@ func (s *Store) SetRunning(b Binding, running bool) error {
 	return nil
 }
 
-func (s *Store) SetInterrupted(b Binding, interrupted bool) error {
-	result, err := s.DB.Exec("UPDATE bindings SET interrupted=? WHERE bot=? AND chat=? AND thread=? AND generation=?", interrupted, b.Bot, b.Chat, b.Thread, b.Generation)
+// InterruptTask atomically settles a submitted task as uncertain, queues any
+// remaining replies and marks the running generation for a restart notice.
+func (s *Store) InterruptTask(ctx context.Context, b Binding, id int64, replies []string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := completeInboxWithRepliesTx(ctx, tx, id, b.Chat, b.Thread, InboxUncertain, replies, 0, "", false, nil, false); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE bindings SET interrupted=1 WHERE bot=? AND chat=? AND thread=? AND generation=? AND running=1", b.Bot, b.Chat, b.Thread, b.Generation)
 	if err != nil {
 		return err
 	}
@@ -1668,7 +1697,7 @@ func (s *Store) SetInterrupted(b Binding, interrupted bool) error {
 	if changed != 1 {
 		return ErrStaleBinding
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) CleanupMessages(ctx context.Context, cutoff int64) (CleanupResult, error) {
@@ -2161,6 +2190,17 @@ func (s *Store) completeInboxWithReplies(ctx context.Context, id, chat, thread i
 		return 0, err
 	}
 	defer tx.Rollback()
+	finalTargetID, err := completeInboxWithRepliesTx(ctx, tx, id, chat, thread, state, replies, targetID, header, headerEditable, actions, retireProgress)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return finalTargetID, nil
+}
+
+func completeInboxWithRepliesTx(ctx context.Context, tx *sql.Tx, id, chat, thread int64, state InboxState, replies []string, targetID int64, header string, headerEditable bool, actions *FinalActionSet, retireProgress bool) (int64, error) {
 	now := time.Now().Unix()
 	var replyTo int64
 	if err := tx.QueryRowContext(ctx, "SELECT CASE WHEN EXISTS (SELECT 1 FROM outbox WHERE inbox_id=inbox.id AND kind='text') THEN 0 ELSE reply_to END FROM inbox WHERE id=? AND state='submitted'", id).Scan(&replyTo); err != nil {
@@ -2229,9 +2269,6 @@ WHERE inbox_id=? AND retired=0`, id)
 		if err := registerFinalActions(ctx, tx, id, chat, thread, actions); err != nil {
 			return 0, err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
 	}
 	return finalTargetID, nil
 }

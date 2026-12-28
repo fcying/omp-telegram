@@ -434,6 +434,50 @@ func TestArgsDefaultModelFailureRetainsSessionAndReportsFailure(t *testing.T) {
 	}
 }
 
+func TestArgsContinuationRollsBackFailedStartAndCommitsRetry(t *testing.T) {
+	for _, failure := range []string{"model_role", "set_host_tools", "save"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+			w, _, command := setupWorkspaceWorker(t)
+			w.b.cfg.AutoSessionName = true
+			configureTestArgPresets(w.b, [][]string{{"--profile", "one"}, {"--profile", "two"}}, strings.Repeat("6", 64), 1)
+			command("/new " + t.TempDir())
+			before := w.binding
+			if !before.AutoSessionNamePending {
+				t.Fatal("new session did not have naming eligibility")
+			}
+			w.releaseRuntime(true)
+			const id = "bbbbbbbb-2222-4222-8222-222222222222"
+			file := filepath.Join(filepath.Dir(before.Session), id+".jsonl")
+			header, err := json.Marshal(map[string]string{"type": "session", "id": id, "cwd": before.Workspace, "parentSession": before.SessionID, "continuationOf": before.SessionID})
+			requireStoreOK(t, err)
+			requireStoreOK(t, os.WriteFile(file, header, 0600))
+			t.Setenv("OMP_TELEGRAM_FIXTURE_CONTINUATION", file)
+			if failure == "save" {
+				_, err = w.b.db.DB.Exec(`CREATE TRIGGER reject_continuation BEFORE UPDATE OF session ON bindings BEGIN SELECT RAISE(ABORT, 'blocked'); END`)
+				requireStoreOK(t, err)
+			} else {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", failure)
+			}
+			command("/args 2")
+			requireArgsBinding(t, w, before)
+			if w.client != nil || w.b.sessionInUse(id) || w.claimedSession != before.Session {
+				t.Fatal("failed restore leaked the continuation or lost its predecessor")
+			}
+			_, err = w.b.db.DB.Exec("DROP TRIGGER IF EXISTS reject_continuation")
+			requireStoreOK(t, err)
+			t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", "")
+			_, err = w.ensureRuntime()
+			requireStoreOK(t, err)
+			stored, err := w.b.db.Binding(w.b.bot.ID, w.key.chat, w.key.thread)
+			requireStoreOK(t, err)
+			if stored != w.binding || stored.Session != file || stored.SessionID != id || stored.AutoSessionNamePending || w.b.sessionInUse(before.SessionID) || !w.b.sessionInUse(id) {
+				t.Fatalf("continuation did not commit consistently: stored=%+v memory=%+v", stored, w.binding)
+			}
+		})
+	}
+}
+
 func TestArgsSwitchRequiresDurableSessionBeforeRetiringProcess(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	configureTestArgPresets(w.b, [][]string{{"--profile", "one"}, {"--profile", "two"}}, strings.Repeat("7", 64), 1)

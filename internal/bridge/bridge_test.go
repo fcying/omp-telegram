@@ -476,6 +476,10 @@ func TestMain(m *testing.M) {
 			}
 			if filepath.IsAbs(resume) {
 				session = resume
+				continuation := os.Getenv("OMP_TELEGRAM_FIXTURE_CONTINUATION")
+				if continuation != "" {
+					session = continuation
+				}
 				if resume == os.Getenv("OMP_TELEGRAM_FIXTURE_ABSOLUTE_RESUME_ALIAS_FOR") {
 					reportedAlias = os.Getenv("OMP_TELEGRAM_FIXTURE_ABSOLUTE_RESUME_ALIAS")
 				}
@@ -571,6 +575,9 @@ func TestMain(m *testing.M) {
 		var nativeCommands []map[string]any
 		var heldNativeDiscovery map[string]any
 		var heldNativeLocalID string
+		var reviewAck map[string]any
+		var reviewDialogID string
+		const reviewChoice = "Review uncommitted changes"
 		fastMode := os.Getenv("OMP_TELEGRAM_FIXTURE_FAST_MODE")
 		goalMode := os.Getenv("OMP_TELEGRAM_FIXTURE_GOAL")
 		var fixtureGoal map[string]any
@@ -1046,6 +1053,19 @@ func TestMain(m *testing.M) {
 				uiValue, _ = cmd["value"].(string)
 				uiResponses = append(uiResponses, cmd)
 				recordFixtureRPCTrace("extension_ui_response", string(scan.Bytes()))
+				if reviewAck != nil && cmd["id"] == reviewDialogID {
+					cancelled := cmd["cancelled"] == true
+					if !cancelled && uiValue != reviewChoice {
+						os.Exit(2)
+					}
+					reviewAck["data"] = map[string]any{"agentInvoked": !cancelled}
+					emit(reviewAck)
+					reviewAck = nil
+					if !cancelled {
+						goalRound("Review completed for uncommitted changes")
+					}
+					continue
+				}
 				if cmd["id"] == "goal-confirm" && cmd["confirmed"] == true {
 					goalRound("confirmed extension wake")
 				}
@@ -1054,6 +1074,7 @@ func TestMain(m *testing.M) {
 				text := "attachment accepted"
 				if failed, _ := cmd["isError"].(bool); failed {
 					text = "attachment rejected"
+					recordFixtureRPCTrace("host_tool_error", fmt.Sprint(cmd["id"]))
 				}
 				streaming.Store(false)
 				emit(map[string]any{"type": "agent_end", "messages": []any{map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": text}}}}})
@@ -1800,6 +1821,21 @@ func TestMain(m *testing.M) {
 				rootPrompts++
 				recordFixtureRPCOrder("prompt")
 				if fixtureHoldsRPC("prompt") {
+					continue
+				}
+				if text == "/review" {
+					// Native selection is part of admission. Keep reading stdin,
+					// but do not acknowledge the prompt until its dialog is answered.
+					reviewAck = resp
+					reviewDialogID = fmt.Sprintf("review-mode-%d", rootPrompts)
+					emit(map[string]any{"type": "extension_ui_request", "id": reviewDialogID, "method": "select",
+						"title": "Review Mode", "options": []string{reviewChoice}})
+					continue
+				}
+				if text == "delayed-busy-once" && rootPrompts == 1 {
+					waitForFixtureFile(os.Getenv("OMP_TELEGRAM_FIXTURE_PROMPT_ACK_GATE"))
+					resp["success"], resp["error"] = false, busyMessage
+					emit(resp)
 					continue
 				}
 				if text == "delayed-prompt-ack" {
@@ -3025,6 +3061,36 @@ func TestRPCEventsWithPendingTelegramInputs(t *testing.T) {
 	wait(func() bool {
 		return f.has(11, "answer: queued-under-flood-one") && f.has(11, "answer: queued-under-flood-two")
 	})
+}
+
+func TestBusyRetryKeepsSingleDispatchOwner(t *testing.T) {
+	dir := t.TempDir()
+	gate := filepath.Join(dir, "release")
+	trace := filepath.Join(dir, "rpc")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_PROMPT_ACK_GATE", gate)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE", trace)
+	_, db, send := setupBridge(t)
+	t.Cleanup(func() { _ = os.WriteFile(gate, nil, 0600) })
+	send(update(1, 11, "/new "+t.TempDir()))
+	waitBinding(t, db, 11)
+	send(update(2, 11, "delayed-busy-once"))
+	waitFixtureRPCTrace(t, trace, "prompt", "delayed-busy-once")
+	// Another delivered update forces a scan while the first ID is submitted.
+	send(update(3, 11, "/help"))
+	waitInputDone(t, db, 3)
+	requireStoreOK(t, os.WriteFile(gate, nil, 0600))
+	waitFor(t, func() bool {
+		var state string
+		err := db.DB.QueryRow("SELECT state FROM inbox WHERE id=2").Scan(&state)
+		return err == nil && state == "pending"
+	})
+	// Force another dispatch scan before the idle probe permits the retry.
+	send(update(4, 11, "/followup after-busy"))
+	waitInputDone(t, db, 2)
+	waitInputDone(t, db, 4)
+	if researchTraceCount(trace, "prompt", "delayed-busy-once") != 2 || researchTraceCount(trace, "prompt", "after-busy") != 1 {
+		t.Fatal("busy rejection duplicated work or lost the following prompt")
+	}
 }
 
 func TestPromptStopRPCOrderUnderDelayedAcknowledgement(t *testing.T) {
@@ -5214,6 +5280,66 @@ func TestRPCOperationTimeouts(t *testing.T) {
 					t.Fatalf("operation returned %v, want %v", result.err, scenario.wantErr)
 				}
 			})
+		})
+	}
+}
+
+func TestReviewDialogBeforePromptAck(t *testing.T) {
+	for _, action := range []string{"select", "cancel", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			trace := filepath.Join(t.TempDir(), "rpc-trace")
+			t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE", trace)
+			f, db, send := setupBridge(t)
+			send(update(1, 11, "/new "+t.TempDir()))
+			waitBinding(t, db, 11)
+			send(update(2, 11, "/review"))
+
+			// Use the original Telegram Send, not the latest edit or progress ID.
+			var menuID int64
+			waitFor(t, func() bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				for i, msg := range f.messages {
+					text, _ := msg["text"].(string)
+					if msg["message_thread_id"] == float64(11) && strings.Contains(text, "Review Mode") {
+						menuID = int64(i + 1)
+						return true
+					}
+				}
+				return false
+			})
+			var state string
+			requireStoreOK(t, db.DB.QueryRow("SELECT state FROM inbox WHERE id=2").Scan(&state))
+			if state != "submitted" {
+				t.Fatalf("review settled before the selection: %s", state)
+			}
+			want := "done"
+			if action == "stop" {
+				want = "uncertain"
+				send(update(3, 11, "/stop"))
+			} else {
+				label := "Review uncommitted changes"
+				if action == "cancel" {
+					label = "Cancel"
+					want = "cancelled"
+				}
+				msg := update(menuID, 11, "Review Mode").Message
+				msg.From = &telegram.User{ID: 99, IsBot: true}
+				send(telegram.Update{UpdateID: 3, CallbackQuery: &telegram.CallbackQuery{
+					ID: "review-choice", From: telegram.User{ID: 7}, Message: msg, Data: askTestButton(t, f, label),
+				}})
+			}
+			waitInputDone(t, db, 3)
+			waitFor(t, func() bool {
+				err := db.DB.QueryRow("SELECT state FROM inbox WHERE id=2").Scan(&state)
+				return err == nil && state == want
+			})
+			send(update(4, 11, "after dialog"))
+			waitInputDone(t, db, 4)
+			waitFor(t, func() bool { return f.has(11, "answer: after dialog") })
+			if f.has(11, "Review completed for uncommitted changes") != (action == "select") || researchTraceCount(trace, "prompt", "/review") != 1 {
+				t.Fatal("review result was lost, delivered after cancellation, or replayed")
+			}
 		})
 	}
 }

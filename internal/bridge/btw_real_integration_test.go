@@ -19,17 +19,7 @@ import (
 )
 
 func TestRealOMPBtwCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
-		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
-	}
-	binary, err := filepath.Abs(binary)
-	requireStoreOK(t, err)
-	info, err := os.Stat(binary)
-	requireStoreOK(t, err)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		t.Fatal("explicit OMP binary is not an executable regular file")
-	}
+	binary := realOMPBinary(t)
 	root, err := filepath.Abs(t.TempDir())
 	requireStoreOK(t, err)
 	for _, name := range []string{"home", "agent", "workspace", "sessions", "data", "tmp"} {
@@ -115,7 +105,7 @@ func TestRealOMPBtwCompatibility(t *testing.T) {
 					t.Fatalf("native RPC stream closed during %s", phase)
 				}
 				var frame struct{ Type, Delta string }
-				if json.Unmarshal(event, &frame) == nil && frame.Type == "btw_delta" && frame.Delta != "" && provider.count() == 3 {
+				if json.Unmarshal(event, &frame) == nil && frame.Type == "btw_delta" && frame.Delta != "" && provider.count() == 4 {
 					partial = true
 				}
 				w.ingestEvent(event)
@@ -151,41 +141,51 @@ func TestRealOMPBtwCompatibility(t *testing.T) {
 		MessageID: 5, MessageThreadID: w.key.thread, Chat: side.Message.Chat, From: side.Message.From,
 		ForumTopicCreated: &telegram.ForumTopicCreated{Name: "test"},
 	}
-	raw, err := json.Marshal(side)
-	requireStoreOK(t, err)
-	requireStoreOK(t, db.Accept(102, raw))
-	w.handle(incoming{id: 102, msg: side.Message})
-	w.dispatch()
-	until("side answer", func() bool { return w.btw.active == nil && queueState(t, w, 102) == "done" })
-	assertRoot()
 	// A suggestion can be the entire answer. The native terminal field, not
 	// the presence of XML in streamed text, must produce the action buttons.
-	deliverReplies(t, w)
-	if !fake.has(11, "<pre>side-complete</pre>") || fake.has(11, "&lt;inject&gt;") || provider.count() != 2 {
-		t.Fatal("native BTW suggestion was not shown as a separate instruction")
+	askSide := func(u telegram.Update, suggestion string) int64 {
+		t.Helper()
+		raw, err := json.Marshal(u)
+		requireStoreOK(t, err)
+		requireStoreOK(t, db.Accept(u.UpdateID, raw))
+		w.handle(incoming{id: u.UpdateID, msg: u.Message})
+		w.dispatch()
+		until("side answer", func() bool { return w.btw.active == nil && queueState(t, w, u.UpdateID) == "done" })
+		assertRoot()
+		deliverReplies(t, w)
+		if !fake.has(11, "<pre>"+suggestion+"</pre>") || fake.has(11, "&lt;inject") {
+			t.Fatal("native BTW suggestion was not shown as a separate instruction")
+		}
+		mid, send := btwTestButton(t, fake, 0, 0)
+		_, dismiss := btwTestButton(t, fake, 0, 1)
+		if !strings.HasSuffix(send, ":send") || !strings.HasSuffix(dismiss, ":close") {
+			t.Fatal("native BTW suggestion did not offer send and close actions")
+		}
+		btwClick(t, w, u.UpdateID+1, owner, mid, dismiss)
+		assertRoot()
+		return mid
 	}
-	mid, send := btwTestButton(t, fake, 0, 0)
-	_, dismiss := btwTestButton(t, fake, 0, 1)
-	if !strings.HasSuffix(send, ":send") || !strings.HasSuffix(dismiss, ":close") {
-		t.Fatal("native BTW suggestion did not offer send and close actions")
-	}
-	btwClick(t, w, 105, owner, mid, dismiss)
-	assertRoot()
-	input(103, "/btw smoke slow question")
+	mid := askSide(side, "side-complete")
+	// A verbatim marker refers to the follow-up, not the topic's first question.
+	follow := update(104, w.key.thread, "/btw smoke side follow-up")
+	follow.Message.ReplyToMessage = btwMessage(w, mid)
+	askSide(follow, "smoke side follow-up")
+	input(106, "/btw smoke slow question")
 	until("side stream", func() bool { return partial && w.btw.active != nil })
-	input(104, "/btw cancel")
-	until("side cancellation", func() bool { return w.btw.active == nil && queueState(t, w, 104) == "done" })
+	input(107, "/btw cancel")
+	until("side cancellation", func() bool { return w.btw.active == nil && queueState(t, w, 107) == "done" })
 	assertRoot()
 	history, err := client.BtwHistory(ctx)
 	requireStoreOK(t, err)
 	if len(history) != 2 || history[0].ID == history[1].ID ||
 		history[0].Question != "smoke slow question" || history[0].Status != "cancelled" || history[0].Answer != "side-partial" ||
-		history[1].Question != "smoke side question" || history[1].Status != "complete" || history[1].Answer != "<inject>side-complete</inject>" {
+		history[1].Question != "smoke side question" || history[1].Status != "complete" || history[1].Answer != "<inject>side-complete</inject>" ||
+		len(history[1].FollowUps) != 1 || history[1].Latest().Question != "smoke side follow-up" || history[1].Latest().Status != "complete" || history[1].Latest().Answer != "<inject/>" {
 		t.Fatal("native BTW history lost the completed answer or the cancelled partial answer")
 	}
 	close(provider.root)
 	until("main and queued replies", func() bool { return queueState(t, w, 100) == "done" && queueState(t, w, 101) == "done" })
-	if w.client != client || provider.count() != 4 || researchBody(t, w, 100) != "root-complete" || researchBody(t, w, 101) != "queued-complete" {
+	if w.client != client || provider.count() != 5 || researchBody(t, w, 100) != "root-complete" || researchBody(t, w, 101) != "queued-complete" {
 		t.Fatal("BTW polluted the main replies, replayed work or replaced the native session")
 	}
 }
@@ -223,14 +223,14 @@ func serveBtwSmoke(ctx context.Context, p *realOMPProvider, w http.ResponseWrite
 		} else if strings.Contains(text, "root-complete") {
 			rootAnswer = true
 		}
-		sideContext = sideContext || strings.Contains(text, "smoke side question") || strings.Contains(text, "smoke slow question") || strings.Contains(text, "side-complete") || strings.Contains(text, "side-partial")
+		sideContext = sideContext || strings.Contains(text, "smoke side ") || strings.Contains(text, "smoke slow question") || strings.Contains(text, "side-complete") || strings.Contains(text, "side-partial")
 	}
-	want := [...]string{"smoke main root", "smoke side question", "smoke slow question", "smoke queued prompt"}
+	want := [...]string{"smoke main root", "smoke side question", "smoke side follow-up", "smoke slow question", "smoke queued prompt"}
 	if stage > len(want) || !strings.Contains(user, want[stage-1]) {
 		p.reject(w, "BTW provider work was duplicated, lost or reordered")
 		return
 	}
-	if stage == 4 && (!rootAnswer || sideContext) {
+	if stage == 5 && (!rootAnswer || sideContext) {
 		p.reject(w, "queued prompt lost the main reply or inherited private BTW context")
 		return
 	}
@@ -257,13 +257,15 @@ func serveBtwSmoke(ctx context.Context, p *realOMPProvider, w http.ResponseWrite
 		emit("<inject>side-", nil)
 		emit("complete</inject>", nil)
 	case 3:
+		emit("<inject/>", nil)
+	case 4:
 		emit("side-partial", nil)
 		select {
 		case <-r.Context().Done():
 		case <-ctx.Done():
 		}
 		return
-	case 4:
+	case 5:
 		emit("queued-complete", nil)
 	}
 	emit("", "stop")

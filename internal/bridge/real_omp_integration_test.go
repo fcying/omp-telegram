@@ -22,10 +22,15 @@ import (
 	"omp-telegram/internal/telegram"
 )
 
-func TestRealOMPBridgeCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
+// Only an absent opt-in may skip. An explicit smoke run must satisfy every prerequisite.
+func realOMPBinary(t *testing.T) string {
+	t.Helper()
+	binary, configured := os.LookupEnv("OMP_TELEGRAM_TEST_OMP")
+	if !configured {
 		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
+	}
+	if binary == "" {
+		t.Fatal("OMP_TELEGRAM_TEST_OMP is set but empty")
 	}
 	binary, err := filepath.Abs(binary)
 	requireStoreOK(t, err)
@@ -34,6 +39,11 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		t.Fatal("explicit OMP binary is not an executable regular file")
 	}
+	return binary
+}
+
+func TestRealOMPBridgeCompatibility(t *testing.T) {
+	binary := realOMPBinary(t)
 	t.Run("SameAssistantBatch", func(t *testing.T) { realOMPSameAssistantBatch(t, binary) })
 	root, err := filepath.Abs(t.TempDir())
 	requireStoreOK(t, err)

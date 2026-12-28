@@ -15,7 +15,8 @@ func TestBusyRejectionResubmitsWithAttachments(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	w.b.cfg.QueueCapacity = 4
 	command("/new " + t.TempDir())
-	dir := t.TempDir()
+	dir := filepath.Join(w.b.cfg.DataDir, "attachments", "inbox", "incoming-retry")
+	requireStoreOK(t, os.MkdirAll(dir, 0700))
 	file := filepath.Join(dir, "photo.jpg")
 	if err := os.WriteFile(file, []byte("image"), 0600); err != nil {
 		t.Fatal(err)
@@ -47,6 +48,115 @@ func TestBusyRejectionResubmitsWithAttachments(t *testing.T) {
 	}
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("resubmission removed attachment: %v", err)
+	}
+}
+
+func TestBusyRejectionAfterStopCancelsOnlyRequestedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		button, reject bool
+	}{
+		{"command", false, false}, {"button", true, false},
+		{"command-rejected-abort", false, true}, {"button-rejected-abort", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.reject {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", "abort")
+			}
+			w, _, command := setupWorkspaceWorker(t)
+			command("/new " + t.TempDir())
+			dir := filepath.Join(w.b.cfg.DataDir, "attachments", "inbox", "incoming-stopped")
+			requireStoreOK(t, os.MkdirAll(dir, 0700))
+			requireStoreOK(t, os.WriteFile(filepath.Join(dir, "file.txt"), []byte("unsubmitted"), 0600))
+			q := queued{id: 920, user: 7, text: "original", directory: dir}
+			w.b.retainIncoming(q.directory)
+			requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":920}`)))
+			requireStoreOK(t, w.b.db.Submit(q.id, 0))
+			requireStoreOK(t, w.b.db.Accept(921, []byte(`{"update_id":921}`)))
+			w.queue = []queued{{id: 921, text: "following"}}
+			w.beginRootSubmission(q)
+			w.pendingSubmission = &pendingSubmission{q: q}
+			w.rpcOperationActive = true
+			if tc.button {
+				w.stopActiveTask()
+			} else {
+				w.stop()
+			}
+			w.operationReturned(operationResult{kind: "prompt", generation: w.binding.Generation, active: q.id, err: busyRejection()})
+			drainControlOperations(t, w)
+			if queueState(t, w, q.id) != "cancelled" || w.busyRetryID != 0 || w.taskActive() {
+				t.Fatal("stopped prompt was revived by the busy rejection")
+			}
+			_, err := os.Stat(q.directory)
+			_, retained := w.b.incomingInUseSnapshot()[q.directory]
+			if retained || !os.IsNotExist(err) {
+				t.Fatalf("stopped attachment still in use=%t, stat=%v", retained, err)
+			}
+			if tc.button {
+				if len(w.queue) != 1 || w.queue[0].id != 921 || queueState(t, w, 921) != "pending" {
+					t.Fatal("task Stop did not preserve the following prompt")
+				}
+			} else if len(w.queue) != 0 || queueState(t, w, 921) != "cancelled" {
+				t.Fatal("/stop did not clear the queue")
+			}
+		})
+	}
+}
+
+func TestBusyStopPreemptsStatusAndSurvivesResearchLookup(t *testing.T) {
+	for _, mode := range []string{"status-command", "status-button", "research-command", "research-button"} {
+		t.Run(mode, func(t *testing.T) {
+			research := mode == "research-command" || mode == "research-button"
+			fixture := ""
+			if research {
+				fixture = "autoresearch"
+			}
+			w, _, trace := nativeWorker(t, fixture)
+			nativeCatalogReady(t, w)
+			q := queued{id: 920, user: 7, text: "stopped"}
+			requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":920}`)))
+			requireStoreOK(t, w.b.db.Submit(q.id, 0))
+			w.beginRootSubmission(q)
+			w.pendingSubmission = &pendingSubmission{q: q}
+			w.rpcOperationActive = true
+			if research {
+				w.rememberResearchMode(w.client, false)
+				nativeRPC(t, w, "fixture_catalog_update", map[string]any{"addName": "updated"})
+			} else {
+				nativeInput(t, w, 921, "/status", false)
+				if w.controlOp != controlStatus {
+					t.Fatal("status did not wait for prompt admission")
+				}
+			}
+			if mode == "status-button" || mode == "research-button" {
+				w.stopActiveTask()
+			} else {
+				nativeInput(t, w, 922, "/stop", false)
+			}
+			if research && (w.research.control == nil || w.research.control.intent != "stop") {
+				t.Fatal("catalog change did not force the asynchronous stop lookup")
+			}
+			if !research && w.controlOp != controlAbort {
+				t.Fatal("ordinary Stop did not preempt the pending status query")
+			}
+			w.operationReturned(operationResult{kind: "prompt", generation: w.binding.Generation, active: q.id, err: busyRejection()})
+			nativeUntil(t, w, func() bool { return !w.controlInProgress() && !w.rpcOperationActive })
+			if queueState(t, w, q.id) != "cancelled" || len(w.queue) != 0 || w.busyRetryID != 0 || researchTraceCount(trace, "prompt", "stopped") != 0 {
+				t.Fatal("Stop lost ownership of the rejected submission")
+			}
+		})
+	}
+}
+
+func TestOrdinaryStopPreemptsStatusAfterAdmission(t *testing.T) {
+	w, _, trace := nativeWorker(t, "")
+	nativeInput(t, w, 100, "wait", false)
+	nativeUntil(t, w, func() bool { return w.taskRunning() && !w.rpcOperationActive })
+	nativeInput(t, w, 101, "/status", false)
+	w.stopActiveTask()
+	drainControlOperations(t, w)
+	if queueState(t, w, 100) != "cancelled" || w.client != nil || researchTraceCount(trace, "abort", "") != 1 {
+		t.Fatal("status prevented the admitted root from being stopped")
 	}
 }
 

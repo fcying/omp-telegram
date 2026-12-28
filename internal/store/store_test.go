@@ -40,7 +40,8 @@ func requireNoActivityTable(t *testing.T, s *Store) {
 
 func restoreProgressSchema24(t *testing.T, s *Store) {
 	t.Helper()
-	_, err := s.DB.Exec(`DROP TABLE omp_topic_args_selection;
+	_, err := s.DB.Exec(`ALTER TABLE inbox DROP COLUMN task_submission;
+DROP TABLE omp_topic_args_selection;
 ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
 ALTER TABLE topic_names DROP COLUMN explicit;
 ALTER TABLE progress_messages DROP COLUMN retired;
@@ -51,7 +52,8 @@ ALTER TABLE progress_messages DROP COLUMN last_outbox_id;`)
 
 func restoreLegacyProgressSchema(t *testing.T, s *Store) {
 	t.Helper()
-	_, err := s.DB.Exec(`DROP TABLE omp_topic_args_selection;
+	_, err := s.DB.Exec(`ALTER TABLE inbox DROP COLUMN task_submission;
+DROP TABLE omp_topic_args_selection;
 ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
 ALTER TABLE topic_names DROP COLUMN explicit;
 ALTER TABLE inbox ADD COLUMN progress_message_id INTEGER NOT NULL DEFAULT 0;
@@ -110,7 +112,7 @@ func TestSchemaVersionSurvivesReopen(t *testing.T) {
 func TestTopicArgsSelectionMigratesAndInheritsOnlyMissingChoices(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
-	_, err := s.DB.Exec("DROP TABLE omp_topic_args_selection; PRAGMA user_version=27")
+	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; PRAGMA user_version=27")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.SetOMPArgsSelection(2, "original", 3))
 	insertBinding := func(thread int64) {
@@ -160,7 +162,7 @@ func TestTopicArgsSelectionMigrationRejectsConflictingTable(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
 	const conflictingTable = "CREATE TABLE omp_topic_args_selection(bot INTEGER,chat INTEGER,thread INTEGER,preset_index INTEGER)"
-	_, err := s.DB.Exec("DROP TABLE omp_topic_args_selection; " + conflictingTable + `;
+	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; " + conflictingTable + `;
 INSERT INTO omp_topic_args_selection VALUES(99,-10,22,2);
 PRAGMA user_version=27;`)
 	requireStoreOK(t, err)
@@ -610,6 +612,103 @@ func TestCompletionRollsBackEveryReplyAndInputState(t *testing.T) {
 			}
 			if _, err := s.NextOutput(); err != sql.ErrNoRows {
 				t.Fatalf("failed completion left a deliverable reply: %v", err)
+			}
+		})
+	}
+}
+
+func TestInterruptTaskSettlesInputAndReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prior   []string
+		replies []string
+	}{
+		{name: "no-replies"},
+		{name: "split", replies: []string{"first", "second"}},
+		{name: "after-append", prior: []string{"earlier"}, replies: []string{"remaining"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t, t.TempDir())
+			b := Binding{Bot: 1, Chat: -10, Thread: 11, Generation: 7, Running: true}
+			requireStoreOK(t, s.Save(b))
+			requireStoreOK(t, s.Accept(10, []byte(`{}`)))
+			requireStoreOK(t, s.Submit(10, 42))
+			if len(tc.prior) != 0 {
+				requireStoreOK(t, s.AppendInboxReplies(t.Context(), 10, b.Chat, b.Thread, tc.prior))
+			}
+			requireStoreOK(t, s.InterruptTask(t.Context(), b, 10, tc.replies))
+			var state InboxState
+			requireStoreOK(t, s.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
+			got, err := s.Binding(b.Bot, b.Chat, b.Thread)
+			requireStoreOK(t, err)
+			b.Interrupted = true
+			if state != InboxUncertain || got != b {
+				t.Fatalf("interrupted task: state=%q binding=%+v", state, got)
+			}
+			replyTo := int64(42)
+			for _, text := range slices.Concat(tc.prior, tc.replies) {
+				out, err := s.NextOutput()
+				requireStoreOK(t, err)
+				if out.InboxID != 10 || out.Chat != b.Chat || out.Thread != b.Thread || out.Text != text || out.ReplyTo != replyTo || out.HeaderEditable || out.AssistantBody {
+					t.Fatalf("interrupted reply = %+v, want %q replying to %d", out, text, replyTo)
+				}
+				replyTo = 0
+				requireStoreOK(t, s.MarkOutput(out.ID, OutboxSending))
+				requireStoreOK(t, s.MarkOutput(out.ID, OutboxDone))
+			}
+			if _, err := s.NextOutput(); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("unexpected extra interruption output: %v", err)
+			}
+		})
+	}
+}
+
+func TestInterruptTaskRollsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trigger string
+		stale   bool
+		stopped bool
+		pending bool
+	}{
+		{name: "input", trigger: `CREATE TRIGGER reject_input BEFORE UPDATE OF state ON inbox BEGIN SELECT RAISE(FAIL,'input failure'); END`},
+		{name: "second-reply", trigger: `CREATE TRIGGER reject_reply BEFORE INSERT ON outbox WHEN NEW.text='second' BEGIN SELECT RAISE(FAIL,'reply failure'); END`},
+		{name: "binding", trigger: `CREATE TRIGGER reject_binding AFTER UPDATE OF interrupted ON bindings BEGIN SELECT RAISE(FAIL,'binding failure'); END`},
+		{name: "replacement-generation", stale: true},
+		{name: "stopped", stopped: true},
+		{name: "not-submitted", pending: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t, t.TempDir())
+			b := Binding{Bot: 1, Chat: -10, Thread: 11, Generation: 7, Running: true}
+			current := b
+			if tc.stale {
+				current.Generation++
+			}
+			current.Running = !tc.stopped
+			requireStoreOK(t, s.Save(current))
+			requireStoreOK(t, s.Accept(10, []byte(`{}`)))
+			want := InboxPending
+			if !tc.pending {
+				requireStoreOK(t, s.Submit(10, 42))
+				want = InboxSubmitted
+			}
+			if tc.trigger != "" {
+				_, err := s.DB.Exec(tc.trigger)
+				requireStoreOK(t, err)
+			}
+			err := s.InterruptTask(t.Context(), b, 10, []string{"first", "second"})
+			if err == nil || (tc.stale || tc.stopped) && !errors.Is(err, ErrStaleBinding) {
+				t.Fatalf("unexpected interruption result: %v", err)
+			}
+			got, err := s.Binding(b.Bot, b.Chat, b.Thread)
+			requireStoreOK(t, err)
+			var state InboxState
+			var count int
+			requireStoreOK(t, s.DB.QueryRow("SELECT state FROM inbox WHERE id=10").Scan(&state))
+			requireStoreOK(t, s.DB.QueryRow("SELECT COUNT(*) FROM outbox").Scan(&count))
+			if state != want || count != 0 || got != current {
+				t.Fatalf("failed interruption: state=%q outputs=%d binding=%+v", state, count, got)
 			}
 		})
 	}
@@ -1200,13 +1299,14 @@ func TestPendingBatchesAreBoundedAndOrdered(t *testing.T) {
 	if empty, err := s.PendingAfter(14, 14, 2); err != nil || len(empty) != 0 {
 		t.Fatalf("pending page past high-water = %+v, error %v", empty, err)
 	}
-	pendingIDs, err := s.PendingIDs([]int64{10, 12, 14, 99})
+	pendingIDs, err := s.UnsettledIDs([]int64{10, 12, 14, 99})
 	requireStoreOK(t, err)
 	if len(pendingIDs) != 3 {
 		t.Fatalf("still-pending IDs = %v", pendingIDs)
 	}
 	requireStoreOK(t, s.Mark(12, InboxIgnored))
-	pendingIDs, err = s.PendingIDs([]int64{10, 12, 14, 99})
+	requireStoreOK(t, s.Submit(14, 0))
+	pendingIDs, err = s.UnsettledIDs([]int64{10, 12, 14, 99})
 	requireStoreOK(t, err)
 	if _, ok := pendingIDs[12]; ok || len(pendingIDs) != 2 {
 		t.Fatalf("terminal input remained pending: %v", pendingIDs)

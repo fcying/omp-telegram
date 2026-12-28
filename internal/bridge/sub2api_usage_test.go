@@ -88,13 +88,40 @@ func sub2apiTestWorker(t *testing.T, gate <-chan struct{}, started chan<- struct
 	return w, command, trace, &quotaCalls
 }
 
-func sub2apiTestNotify(t *testing.T, w *worker, provider, session, id string) {
+func sub2apiTestFrame(t *testing.T, provider, session, id string) []byte {
 	t.Helper()
 	metadata, err := json.Marshal(map[string]string{"sessionId": session, "provider": provider, "clientRequestId": id})
 	requireStoreOK(t, err)
 	raw, err := json.Marshal(map[string]any{"type": "extension_ui_request", "method": "notify", "message": "omp-telegram.sub2api.v1 " + string(metadata)})
 	requireStoreOK(t, err)
-	w.event(raw)
+	return raw
+}
+
+func sub2apiTestNotify(t *testing.T, w *worker, provider, session, id string) {
+	t.Helper()
+	w.event(sub2apiTestFrame(t, provider, session, id))
+}
+
+func TestSub2apiExternalTurnCannotAttributeOrInvalidateRoot(t *testing.T) {
+	w, _, _, calls := sub2apiTestWorker(t, nil, nil)
+	const provider = "openai-codex"
+	session := w.binding.SessionID
+	w.processEvent(sub2apiTestFrame(t, provider, session, sub2apiTestRequest2), true)
+	w.processEvent([]byte(`{"type":"agent_start"}`), true)
+	sub2apiTestNotify(t, w, provider, session, sub2apiTestRequest3)
+	sub2apiTestNotify(t, w, provider, session, "")
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[]}`))
+	w.event([]byte(`{"type":"agent_start"}`))
+	sub2apiTestNotify(t, w, provider, session, sub2apiTestRequest1)
+	finishSub2apiTask(t, w)
+	awaitSub2apiUsage(t, w)
+	header := finalReplyStatus(t, w, 2, "answer")
+	if !strings.Contains(header, "Plus 1% 16%") || calls.Load() != 1 || len(w.sub2api.requests) != 1 {
+		t.Fatalf("foreign quota affected root: header=%q quota calls=%d requests=%d", header, calls.Load(), len(w.sub2api.requests))
+	}
+	if strings.Contains(nativeOutputs(t, w), "omp-telegram.sub2api") {
+		t.Fatal("private metadata reached the conversation")
+	}
 }
 
 func finishSub2apiTask(t *testing.T, w *worker) {

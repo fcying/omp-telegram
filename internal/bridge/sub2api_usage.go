@@ -258,7 +258,7 @@ func (w *worker) restoreResearchSub2apiUsage() {
 }
 
 // The notification is private metadata, even when disabled or malformed.
-func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
+func (w *worker) captureSub2apiRequest(e rpcEvent, external bool) bool {
 	if e.Type != "extension_ui_request" {
 		return false
 	}
@@ -270,7 +270,9 @@ func (w *worker) captureSub2apiRequest(e rpcEvent) bool {
 	if !recognized {
 		return false
 	}
-	if !w.providerUsageEnabled() || !w.b.cfg.Sub2API.Enabled() || w.migrationLocked() || !w.taskActive() {
+	// Consume private notifications even when their turn has no Telegram
+	// owner. Neither valid nor malformed metadata may affect the next root.
+	if external || !w.providerUsageEnabled() || !w.b.cfg.Sub2API.Enabled() || w.migrationLocked() || !w.taskActive() {
 		return true
 	}
 	s := &w.sub2api

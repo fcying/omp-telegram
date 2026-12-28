@@ -1082,12 +1082,7 @@ func TestGoalPreflightPreservesNativeConfirmation(t *testing.T) {
 }
 
 func TestRealOMPGoalCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
-		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
-	}
-	binary, err := filepath.Abs(binary)
-	requireStoreOK(t, err)
+	binary := realOMPBinary(t)
 	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "commands", "stop-resume", "extension-wake", "disabled", "no-tools", "loop", "loop-off", "guided"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())

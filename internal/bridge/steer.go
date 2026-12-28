@@ -25,6 +25,7 @@ type deferredSteer struct {
 	prompt  string
 	text    string
 	owner   steerRequest
+	retry   bool
 	epoch   uint64
 	session string
 }
@@ -55,7 +56,13 @@ type steerProbeResult struct {
 }
 
 func (w *worker) pendingInputFull() bool {
-	return len(w.queue)+len(w.steers)+len(w.deferredSteers) >= w.b.cfg.QueueCapacity
+	waiting := len(w.queue)
+	if waiting != 0 && w.queue[0].busyRetries != 0 {
+		// The retry keeps the active root's slot. It stays at the head so
+		// /queue can still cancel it, even after the idle probe succeeds.
+		waiting--
+	}
+	return waiting+len(w.steers)+len(w.deferredSteers) >= w.b.cfg.QueueCapacity
 }
 
 func (w *worker) canSteer() bool {
@@ -191,18 +198,45 @@ func (w *worker) requeueClosedGoalSteers() {
 	w.deferredSteers = nil
 }
 
+// Only a busy retry of the very same inbox can advance guidance to a new
+// turn. The normal dispatch check still fences the client, session and epoch.
+func (w *worker) prepareTaskSteers(q queued) {
+	if q.busyRetries == 0 {
+		w.cancelDeferredSteers()
+		return
+	}
+	for i := range w.deferredSteers {
+		r := &w.deferredSteers[i]
+		if r.retry && r.owner.rootID == q.id && r.owner.turn == w.turn {
+			r.owner.turn++
+		}
+	}
+}
+
 func (w *worker) cancelDeferredSteers() {
 	w.requeueClosedGoalSteers()
+	notify := false
 	for _, request := range w.deferredSteers {
 		w.mark(request.input.id, store.InboxCancelled)
+		notify = notify || request.retry
 	}
 	w.deferredSteers = nil
+	if notify && w.ctx.Err() == nil {
+		w.say(w.tr(i18n.Msg.SteeringFailedCurrentTaskMayNotIncludeInstruction))
+	}
 }
 
 func (w *worker) dispatchDeferredSteers() {
 	w.requeueClosedGoalSteers()
 	for len(w.deferredSteers) != 0 {
 		request := w.deferredSteers[0]
+		if request.retry {
+			// Do not dispatch, or classify an owner as stale, between attempts.
+			waiting := !w.taskActive() && len(w.queue) != 0 && w.queue[0].id == request.owner.rootID
+			if waiting || w.pendingSubmission != nil {
+				return
+			}
+		}
 		ownerCurrent := w.currentSteer(request.owner)
 		current := ownerCurrent
 		if current {
@@ -219,6 +253,9 @@ func (w *worker) dispatchDeferredSteers() {
 		}
 		if !current {
 			w.mark(request.input.id, store.InboxCancelled)
+			if request.retry {
+				w.say(w.tr(i18n.Msg.SteeringFailedCurrentTaskMayNotIncludeInstruction))
+			}
 			if w.research.root && ownerCurrent {
 				// The owner survived, but its native session/epoch did not. No
 				// steer callback will wake settlement after this cancellation,

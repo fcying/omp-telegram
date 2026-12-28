@@ -194,7 +194,13 @@ Ask 接纳及 response 完成同时检查 reader 权威 catalog 的 session ID �
 
 Root 请求发送前, inbox 必须已持久标记为 `submitted`. Steer 先验证帧大小, 预留 ID, 持久提交, 再注册 `(request, root, client, generation, turn, admission)`, 最后发送. 异步 operation 结果携带 client/generation/root/turn 围栏. 释放 runtime 会丢弃等待中的旧 client operation, 但正在执行的 RPC 通道须等结果返回才能释放. 进程在调用期间退出时, 退出策略也等待其结果; 旧退出围栏不能阻塞替换 runtime.
 
-排队 prompt 等待确认期间, worker 缓存事件并补齐 reader 在响应前计数的事件. 此前的外部回合不能结算新 root, 包括托管研究. 关联的本地结果仍按请求 ID 处理. 外部回合只能独立投递正常 `stop` 的完成报告, 不能根据部分输出或空闲探测推断成功. 仅当 prompt 被拒绝且错误码为 `session_busy` 或无错误码且精确匹配 OMP 的 `AgentBusyError` 时, 才允许在确认空闲后有限重试. 结果不明的提交不重放.
+排队 prompt 等待确认期间, worker 缓存事件并补齐 reader 在响应前计数的事件. 此前的外部回合不能结算新 root, 包括托管研究. 关联的本地结果仍按请求 ID 处理. 外部回合只能独立投递正常 `stop` 的完成报告, 不能根据部分输出或空闲探测推断成功. 外部回合的 host tool 调用会收到错误响应, 不能发送或取消 root 的附件.
+
+仅当 prompt 被拒绝且错误码为 `session_busy` 或无错误码且精确匹配 OMP 的 `AgentBusyError` 时, 才允许在确认空闲后有限重试. 派发器在 `pending` 和 `submitted` 两种状态下都保留已派发 ID, 仅由原 worker 重试被拒绝的 prompt. Stop 在查询研究模式之前就对当前提交记录取消意图, 并抢占任务的只读状态查询. 迟到的 busy 拒绝不能撤销 Stop. 结果不明的提交不重放.
+
+被拒绝的 root 在 `/queue` 队首保留自己的运行位置, 其余等待任务与未发送的指导消息仍共用 `worker.queue_capacity`. 只有同一个 inbox 可以在重试时保留未发送的指导消息. 提交确认后, worker 重新核对原运行时, 代际, 会话和命令目录 epoch 后才转发. 无法跟随重试的指导消息将取消并通知用户, 不转为独立 prompt. 外部回合的 Sub2API 通知仍为私有信息, 不能添加或作废当前 root 的账号归属.
+
+`/review` 等原生交互可能阻塞提交确认. 在 reader 发布响应边界之前, worker 按顺序处理到交互请求为止, 让用户能及时回答. 若请求早于本次提交取得写入权, 或仍有外部回合在运行, 则归属不明, 退役运行时. 观察到交互后即使收到 busy 拒绝也不重放. 普通提交的 30 秒确认超时改为从提交起算的固定 10 分钟上限. 原生 UI 取消事件只撤销指定交互. 用户取消审查选择且 OMP 确认未调用 agent 后, 任务结算为 cancelled. 提交被交互阻塞时, Stop 直接退役运行时, 不把 abort 排在 prompt 后面.
 
 **兼容性假设:** 普通 prompt 自身的 `agent_start` 在 RPC 流中晚于成功响应. [OMP RPC 契约](https://github.com/can1357/oh-my-pi/blob/v19.8.4/docs/rpc.md#L125-L126) 只明确约束带请求 ID 的 `prompt_result`, 不约束无关联 ID 的 `agent_start`. `TestRealOMPBridgeCompatibility` 在隔离会话中检查首条普通 prompt, 排队的后续输入和恢复后的首条 prompt, 要求启动事件序号大于 reader 在响应时记录的事件数, 同时验证最终回复归属. 如果顺序改变, 单靠 ACK 边界无法区分当前请求和外部回合.
 
@@ -718,7 +724,9 @@ Clear 要求实例空闲, 队列为空, 没有未解决引导, 并取得绑定�
 2. `PrepareStart` 将目标, 类型和下一代际写入 `startup_intents`. 事务核对预期旧绑定或确实未绑定的目标, 并使旧运行中绑定不再可惰性恢复. 只有准备成功后才拆除被替换的旧运行时.
 3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; `CWD:` 必须紧跟 `Session:` 和可选的 `Title:` 行. 忽略之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配. 如果 OMP 打开续接会话, 只跟随明确的 `continuationOf` 链, 不接受普通 fork. 惰性恢复时保存的文件和完整 ID 必须匹配同一个祖先.
 4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools. 无法解析的 Thinking 或 Plan 设置不影响会话身份校验. 无法解析的 Plan 标志不代表已关闭: `/status` 省略该项, 已有保护仍生效, 自动空闲释放仍须确认 `false`.
-5. `CommitStart` 发布 `running=true` 的已验证绑定并删除意图. 至此新逻辑会话才就绪. 惰性恢复则保留已有绑定与代际.
+5. `CommitStart` 发布 `running=true` 的已验证绑定并删除意图. 至此新逻辑会话才就绪. 惰性恢复保留原代际. 若验证为续接会话, 同时认领新旧身份, 直到新绑定提交后才释放旧认领并清除自动命名资格. 参数预设切换失败时保留原认领, 不占用未提交的续接会话.
+
+`/autoresearch off` 冷启动时, 对运行中绑定应用相同的续接校验. 已关闭绑定的临时控制进程仍须匹配原身份, 不得重新开启绑定.
 
 [`startInternalWithArgs`](../internal/bridge/bridge.go)负责此流程; [`Client.SessionInfo`](../internal/omp/session.go)不启动模型轮次即可取得身份. 新原生会话可能已获得 ID 和绝对文件路径, 但尚未写入历史文件; 身份查询不会创建历史文件.
 
@@ -761,7 +769,9 @@ Bridge 独立比较原生身份/CWD, 有界新 journal, RPC entries 和 active l
 
 轮询前, [`restoreWorkers`](../internal/bridge/recovery.go)为已授权且受支持的运行中绑定重建逻辑认领. 此时不启动保存会话的 OMP 进程, 不占运行时名额; 独立的临时菜单发现进程已经退出. 保存的会话文件必须是绝对路径上的普通文件, 工作目录必须是可用的绝对目录. 文件或目录不可用时, 关闭该绑定的恢复资格并报告跳过, 不创建替代会话. 已保存认领身份冲突或不可用时使恢复失败, 而不是共享会话.
 
-带中断标记的绑定收到警告并清除标记, 不改变代际. 已提交任务不重放; 按输入恢复策略取消待处理的提示词类输入. 未完成的启动意图只报告, 不作为另一次启动尝试执行. `/close` 仍是显式取消路径.
+崩溃恢复只为有在途任务的运行中绑定标记中断, 包括实际提交任务的 callback. 普通控制命令, 过期 callback 和 BTW 历史查询仍转为 `uncertain`, 但不触发任务中断通知. 升级时已经提交且未记录用途的旧数据沿用原通知规则.
+
+关闭时, 活动任务的 `uncertain` 状态, 剩余回复和绑定中断标记在同一事务中提交. 恢复时, 警告入队和清除标记也在同一事务中完成, 不改变代际. 已提交任务不重放; 按输入恢复策略取消待处理的提示词类输入. 未完成的启动意图只报告, 不作为另一次启动尝试执行. `/close` 仍是显式取消路径.
 
 空闲释放只优化运行时资源. 达到配置的无活动时长后, 还必须没有活跃任务, 延后队列或准备任务, 会话/控制操作, 未完成预览, host 请求, 列表/导出/删除任务, 待定启动意图或绑定运行时的确认. 已保存会话路径必须已是普通文件: 尚未持久化的新会话保持连接, 避免丢失唯一的内存状态. 独立恢复菜单可以在释放后保留. 成功 RPC 活动刷新空闲时钟; 失败调用使 watchdog 证据失效, 但不延长空闲时钟.
 
@@ -976,7 +986,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 
 ### Schema 与迁移边界
 
-`PRAGMA user_version` 当前为 **28**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-27 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用. 仅支持 schema 27 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
+`PRAGMA user_version` 当前为 **29**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-28 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用, 版本 29 区分任务提交和控制操作. 仅支持 schema 28 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
 
 | 表 | 身份与保留内容 | 职责 |
 | --- | --- | --- |
@@ -991,7 +1001,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 | `interface_language` | 单行 `id=1`, 语言为 `en` 或 `zh` | 全局 Bridge 界面语言; 没有记录时使用英文 |
 | `topic_names` | `(bot,chat,thread)`; 已知标题, 单调递增 revision 及显式标题标记 | 持久化已观察标题并分配预留 token; 成功的显式改名阻止自动命名; 空标题 tombstone 防止 revision 复用 |
 | `topic_name_reservations` | `(bot,chat,thread,revision)`; 预留标题和在途/保留状态 | 逐请求名称占用; 标题事件保留在途请求, 匹配的结果仅结算自身占用 |
-| `inbox` | Update ID; typed update JSON, 状态, reply target, 创建/更新时间 | 去重和输入的持久化结算 |
+| `inbox` | Update ID; typed update JSON, 状态, 任务提交标记, reply target, 创建/更新时间 | 去重和输入的持久化结算 |
 | `progress_messages` | `(inbox_id,message_id)`, chat, 退役标记及替代 outbox 范围 | Preview 身份及持久删除资格, 包括运行中任务的清理重试 |
 | `outbox` | 递增 ID; 可选 inbox ID, chat/thread/reply target, 不可变正文或附件类型/路径/名称, 独立状态栏, Telegram 消息 ID, 待更新状态标记, 投递状态, 重试计数/时间 | 有序持久正文交付及尽力状态更新; 附件字节保存在私有文件 spool |
 
@@ -1180,6 +1190,13 @@ Actor handler 与高风险同步 store/Telegram helper 仅在 span 至少耗时�
 
 Assistant 正文断言独立读取持久化的 `outbox.text`, 不解析可选状态栏, 避免测试辅助函数在中间状态栏关闭时丢弃正文段落或代码块. 专门验证状态栏的测试显式选择 intermediate 字段. 最终状态栏断言仍要求完整正文上方存在非空 final header.
 
+#### 交互式 RPC 回归测试要求
+
+修改事件缓存, 过滤, 帧顺序, prompt 确认或任务生命周期时, 必须覆盖以下两层. Race 检查不能发现协议双方互相等待. 只测试菜单渲染或带参数的命令, 不能证明不带参数的命令可以打开菜单.
+
+1. **RPC 子进程和 Telegram update.** 模拟真实的交互依赖: 先发出对话框, 继续读取输入, 收到匹配的 UI 响应后才发送 prompt ACK. [`TestReviewDialogBeforePromptAck`](../internal/bridge/bridge_test.go) 通过 daemon 发送不带参数的 `/review`, 用实际展示的按钮和消息 ID 构造 callback, 验证选择, Cancel, Stop, 持久化结算, 不重放以及下一条任务. 不得用直接调用 UI 处理函数代替. 还要覆盖 [reader 的 ACK 边界两侧](../internal/bridge/pending_ui_test.go), 包括 reader 已收到响应但 worker 尚未处理的情况.
+2. **合并前验证真实 OMP.** 使用 `just smoke-omp /absolute/path/to/omp` 覆盖受影响的交互命令. [`TestRealOMPReviewCompatibility`](../internal/bridge/review_real_integration_test.go) 确认菜单先于线路上的 ACK 和 provider 请求出现, 再验证选择审查, 取消及 Stop. 新测试按 `TestRealOMP<Feature>Compatibility` 命名, 由 recipe 自动纳入. 跳过的测试不算通过验证.
+
 异步测试应保持确定性及所有权边界:
 
 - 共享 fake transport 状态和计数须与后台 UI 工作同步. 路由断言通过原始 Send 目标解析: Telegram 编辑携带 chat/message ID, 不携带 topic ID. 分别断言持久 session 身份和最终 runtime 释放, 不依赖瞬时连接标签.
@@ -1199,7 +1216,7 @@ Assistant 正文断言独立读取持久化的 `outbox.text`, 不解析可选状
 just smoke-omp /absolute/path/to/omp
 ```
 
-Recipe 要求显式提供可执行文件路径, 设置 `OMP_TELEGRAM_TEST_OMP`, 不使用测试缓存运行真实兼容测试. 未设置该变量时这些测试均跳过, 普通测试不依赖已安装 OMP. 测试报告所选可执行文件的真实版本, 并遵循上述隔离规则. 不需要生产 provider 凭据或线上 Telegram 交付. 这是开发和维护人员的可选诊断, 不是普通用户升级 OMP 的必需步骤; 选择旧可执行文件不代表它成为受支持的兼容目标.
+Recipe 要求显式提供可执行文件路径, 设置 `OMP_TELEGRAM_TEST_OMP`, 不使用测试缓存运行真实兼容测试. 仅在未设置该变量时, 普通测试才允许跳过真实 OMP 用例. 显式传入空值, 可执行文件无效或不满足 OMP 最低版本等前置条件时, 测试直接失败. `just smoke-omp` 在任何测试或子测试跳过, 或没有顶层兼容测试通过时也会失败. 测试报告所选可执行文件的真实版本, 并遵循上述隔离规则. 不需要生产 provider 凭据或线上 Telegram 交付. 这是贡献者检查, 不是普通用户升级 OMP 的必需步骤.
 
 [`TestRealOMPBridgeCompatibility`](../internal/bridge/real_omp_integration_test.go) 使用真实 worker 和 RPC client, 对接确定性的本地 OpenAI-compatible HTTP/SSE provider. 检查启动/catalog 和 host-tool 注册, prompt 接受与任务完成的区别, root 暂停期间的 fast 控制, 排队最终回复归属及后续请求实际携带的 `service_tier=priority`. 原生 `telegram_send` 调用/结果必须为原 topic 入队不可变 workspace 快照, 不宣称已交付. Stop 必须退役旧 runtime 并取消排队任务; 惰性 resume 必须保留 session 身份和原生上下文, 不重放任务. 已有迁移兼容测试继续独立检查原生 Extension/journal. 两者都不证明生产 provider 或线上 Bot API 兼容.
 
@@ -1207,7 +1224,7 @@ Recipe 要求显式提供可执行文件路径, 设置 `OMP_TELEGRAM_TEST_OMP`, 
 
 [`TestRealOMPAutoSessionNameCompatibility`](../internal/bridge/auto_session_name_real_test.go) 使用独立本地标题模型, 检查原生后台 `/rename`, 手动命名优先级, session 切换/abort 隔离, ACP 持久化标题及恢复后的对话身份. 显式临时 `--session-dir` 与隔离的原生 cwd bucket 一致, 因为 ACP 列举不遍历任意自定义 session 目录.
 
-独立的 [OMP 兼容性工作流](../.github/workflows/omp-compatibility.yaml) 在 Linux amd64 每日北京时间 08:00 (00:00 UTC) 及手动运行, 仅针对最新稳定版 OMP. 每次运行只获取一次官方 `releases/latest` metadata, 从同一份 metadata 读取 standalone 资产 URL 下载到 runner 临时目录, 并按 release 提供的 SHA-256 摘要校验. 日志和 job summary 记录解析后的 tag, 资产 URL 与摘要. 不设 baseline, 版本矩阵或手动版本参数; smoke 返回非零时直接使 job 失败, 在 GitHub Actions 显示红灯, 不吞掉错误. 不新增外部通知, 不改变发布 CI, 不安装或重启生产 daemon.
+独立的 [OMP 兼容性工作流](../.github/workflows/omp-compatibility.yaml) 在 PR 涉及 Bridge, OMP 客户端, 配置, 存储, Telegram 通信, 扩展, Go 依赖, justfile 或工作流本身时自动运行. 也在 Linux amd64 每日北京时间 08:00 (00:00 UTC) 及手动运行, 仅针对最新稳定版 OMP. 每次运行只获取一次官方 `releases/latest` metadata, 从同一份 metadata 读取 standalone 资产 URL 下载到 runner 临时目录, 并按 release 提供的 SHA-256 摘要校验. 日志和 job summary 记录解析后的 tag, 资产 URL 与摘要. 不设 baseline, 版本矩阵或手动版本参数; smoke 返回非零时直接使 job 失败, 在 GitHub Actions 显示红灯, 不吞掉错误. 不新增外部通知, 不改变发布 CI, 不安装或重启生产 daemon.
 
 确定性本地 provider 可验证原生 RPC/model-tool 交互, 不能证明生产 provider 兼容性. 注入 Telegram update 或模拟 callback 验证的是 bridge 处理, 不是手机端输入, 按钮交互或真实 Bot API 交付. 后者必须具备真实 Telegram 凭据并进行用户客户端操作才能声明验证. Parent-death/process-group 测试不能证明任意后代都被 containment. 本文不保留逐次修复的 smoke 转录, 历史运行也不代表当前部署认证.
 

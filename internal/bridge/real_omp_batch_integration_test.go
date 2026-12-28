@@ -20,8 +20,7 @@ import (
 	"omp-telegram/internal/telegram"
 )
 
-// This runs under the existing smoke-omp test name so older native binaries can
-// continue to exercise the rest of the compatibility contract.
+// Concurrent execution is required for the attachment ordering probe.
 func realOMPSameAssistantBatch(t *testing.T, binary string) {
 	for _, scenario := range []string{"success", "failure", "stop"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -50,7 +49,7 @@ func realOMPSameAssistantBatch(t *testing.T, binary string) {
 			minor, _ := strconv.Atoi(parts[2])
 			patch, _ := strconv.Atoi(parts[3])
 			if major < 19 || major == 19 && (minor < 4 || minor == 4 && patch < 2) {
-				t.Skip("same-message concurrent tool execution requires OMP 19.4.2 or later")
+				t.Fatalf("same-message concurrent tool execution requires OMP 19.4.2 or later, got %s", parts[0])
 			}
 
 			harness := &realOMPProvider{changed: make(chan struct{}, 1), errors: make(chan string, 1)}

@@ -24,17 +24,7 @@ import (
 // TestRealOMPLengthCompatibility exercises the native OMP retry path when each
 // streamed tool call is cut off by the provider's length finish reason.
 func TestRealOMPLengthCompatibility(t *testing.T) {
-	binary := os.Getenv("OMP_TELEGRAM_TEST_OMP")
-	if binary == "" {
-		t.Skip("set OMP_TELEGRAM_TEST_OMP to an actual omp executable")
-	}
-	binary, err := filepath.Abs(binary)
-	requireStoreOK(t, err)
-	info, err := os.Stat(binary)
-	requireStoreOK(t, err)
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		t.Fatal("explicit OMP binary is not an executable regular file")
-	}
+	binary := realOMPBinary(t)
 
 	root, err := filepath.Abs(t.TempDir())
 	requireStoreOK(t, err)

@@ -61,6 +61,100 @@ func waitSteerRootStart(t *testing.T, w *worker) {
 	}
 }
 
+func TestBusyRetryRetainsOnlySameScopeGuidance(t *testing.T) {
+	for _, mode := range []string{"retry", "cancel", "epoch", "replace", "probe-failures"} {
+		t.Run(mode, func(t *testing.T) {
+			trace := filepath.Join(t.TempDir(), "rpc")
+			t.Setenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE", trace)
+			w, _, command := setupWorkspaceWorker(t)
+			w.b.cfg.QueueCapacity = 2
+			command("/new " + t.TempDir())
+			q := queued{id: 2, user: 7, text: "wait"}
+			requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":2}`)))
+			requireStoreOK(t, w.b.db.Submit(q.id, 0))
+			w.beginRootSubmission(q)
+			w.pendingSubmission = &pendingSubmission{q: q}
+			w.rpcOperationActive = true
+			nativeInput(t, w, 3, "do not restart", false)
+			w.operationReturned(operationResult{kind: "prompt", active: q.id, generation: w.binding.Generation, err: busyRejection()})
+			nativeInput(t, w, 4, "/followup following", false)
+			nativeInput(t, w, 5, "/followup overflow", false)
+			if queueState(t, w, 3) != "pending" || queueState(t, w, 4) != "pending" || queueState(t, w, 5) != "cancelled" || len(w.queue) != 2 {
+				t.Fatal("retry displaced guidance or exceeded the shared waiting limit")
+			}
+			switch mode {
+			case "cancel":
+				w.cancelQueuedTask(q.id)
+			case "replace":
+				w.releaseRuntime(true)
+			case "probe-failures":
+				old, binding := w.client, w.binding
+				// Reject get_state only on the original fixture process.
+				nativeRPC(t, w, "fixture_auto_name", map[string]any{"stateMode": "reject"})
+				for range maxBusyProbeErrors {
+					w.maybeProbeBusyRuntime(w.busyRetryAt)
+					w.operationReturned(waitOperation(t, w))
+				}
+				if w.client != nil || queueState(t, w, 2) != "pending" || queueState(t, w, 3) != "cancelled" {
+					t.Fatal("probe failure did not separate retryable work from old-runtime guidance")
+				}
+				w.dispatch()
+				nativeUntil(t, w, func() bool { return w.active == 2 && w.pendingSubmission == nil })
+				if w.client == old || !sameBindingIdentity(w.binding, binding) || queueState(t, w, 4) != "pending" {
+					t.Fatal("retry did not restore the same session ahead of the followup")
+				}
+				nativeRPC(t, w, "fixture_finish_root", nil)
+				nativeUntil(t, w, func() bool { return queueState(t, w, 4) == "done" })
+				if queueState(t, w, 2) != "done" || researchTraceCount(trace, "prompt", "wait") != 1 {
+					t.Fatal("replacement runtime lost or duplicated the original task")
+				}
+			case "epoch":
+				w.client.InvalidateCommandCatalog()
+			}
+			if mode == "retry" || mode == "epoch" {
+				w.maybeProbeBusyRuntime(w.busyRetryAt)
+				w.operationReturned(waitOperation(t, w))
+				w.dispatch()
+			}
+			if mode == "retry" {
+				nativeUntil(t, w, func() bool { return queueState(t, w, 4) == "done" })
+				if queueState(t, w, 3) != "done" || researchBody(t, w, 2) != "answer: do not restart" || researchTraceCount(trace, "prompt", "do not restart") != 1 {
+					t.Fatal("retried task lost, duplicated or detached its guidance")
+				}
+				return
+			}
+			if mode == "epoch" {
+				nativeUntil(t, w, func() bool { return queueState(t, w, 3) == "cancelled" })
+			}
+			if queueState(t, w, 3) != "cancelled" || researchTraceCount(trace, "prompt", "do not restart") != 0 {
+				t.Fatal("guidance escaped its original task scope")
+			}
+		})
+	}
+}
+
+func TestBusyRetryReservesOneRootSlotAtCapacity(t *testing.T) {
+	w, _, command := setupWorkspaceWorker(t)
+	w.b.cfg.QueueCapacity = 1
+	command("/new " + t.TempDir())
+	q := queued{id: 2, user: 7, text: "retry"}
+	requireStoreOK(t, w.b.db.Accept(q.id, []byte(`{"update_id":2}`)))
+	requireStoreOK(t, w.b.db.Submit(q.id, 0))
+	w.beginRootSubmission(q)
+	w.pendingSubmission = &pendingSubmission{q: q}
+	nativeInput(t, w, 3, "/followup first", false)
+	w.operationReturned(operationResult{kind: "prompt", active: q.id, generation: w.binding.Generation, err: busyRejection()})
+	nativeInput(t, w, 4, "/followup overflow", false)
+	if queueState(t, w, 3) != "pending" || queueState(t, w, 4) != "cancelled" {
+		t.Fatal("rollback lost accepted work or admitted a second waiting task")
+	}
+	w.cancelQueuedTask(3)
+	nativeInput(t, w, 5, "/followup replacement", false)
+	if queueState(t, w, 5) != "pending" || len(w.queue) != 2 || w.queue[0].id != 2 || w.queue[1].id != 5 {
+		t.Fatal("cancelling the waiting task did not free its slot behind the retry")
+	}
+}
+
 func TestRunningTextSteersRootAndFollowupRunsSeparately(t *testing.T) {
 	w, _, command := setupWorkspaceWorker(t)
 	w.b.cfg.QueueCapacity = 4

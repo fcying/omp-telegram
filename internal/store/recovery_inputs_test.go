@@ -90,6 +90,46 @@ func TestOpenMarksCallbackConversationInterrupted(t *testing.T) {
 	}
 }
 
+func TestOpenDoesNotReportSubmittedControlsAsTasks(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	requireStoreOK(t, s.Save(Binding{Bot: 1, Chat: -10, Thread: 11, Workspace: "/w", Session: "/w/s.jsonl", SessionID: "id", Generation: 1, Running: true}))
+	requireStoreOK(t, s.Accept(1, []byte(`{"message":{"chat":{"id":-10},"message_thread_id":11,"text":"/help"}}`)))
+	requireStoreOK(t, s.Mark(1, InboxSubmitted))
+	requireStoreOK(t, s.Accept(2, []byte(`{"callback_query":{"message":{"chat":{"id":-10},"message_thread_id":11}}}`)))
+	requireStoreOK(t, s.Mark(2, InboxSubmitted))
+	requireStoreOK(t, s.Accept(3, []byte(`{"message":{"chat":{"id":-10},"message_thread_id":11,"text":"/btw"}}`)))
+	requireStoreOK(t, s.SubmitControl(3, 44))
+	requireStoreOK(t, s.Close())
+	s = openTestStore(t, dir)
+	got, err := s.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	count, err := s.Uncertain()
+	requireStoreOK(t, err)
+	if got.Interrupted || count != 3 {
+		t.Fatalf("control recovery: interrupted=%t uncertain=%d", got.Interrupted, count)
+	}
+}
+
+func TestSchema28PreservesInFlightWarning(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	requireStoreOK(t, s.Save(Binding{Bot: 1, Chat: -10, Thread: 11, Workspace: "/w", Session: "/w/s.jsonl", SessionID: "id", Generation: 1, Running: true}))
+	requireStoreOK(t, s.Accept(1, []byte(`{"message":{"chat":{"id":-10},"message_thread_id":11,"text":"run"}}`)))
+	requireStoreOK(t, s.Submit(1, 0))
+	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; PRAGMA user_version=28")
+	requireStoreOK(t, err)
+	requireStoreOK(t, s.Close())
+	s = openTestStore(t, dir)
+	got, err := s.Binding(1, -10, 11)
+	requireStoreOK(t, err)
+	count, err := s.Uncertain()
+	requireStoreOK(t, err)
+	if !got.Interrupted || count != 1 {
+		t.Fatalf("legacy recovery: interrupted=%t uncertain=%d", got.Interrupted, count)
+	}
+}
+
 func TestReopenSubmissionReturnsSubmittedPromptToPending(t *testing.T) {
 	s, err := Open(t.TempDir())
 	requireStoreOK(t, err)

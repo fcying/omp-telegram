@@ -160,26 +160,16 @@ func (w *worker) btwTerminal(r *btwRequest, frame omp.BtwFrame) {
 		// Only the native parsed field can authorize offering guidance. Never
 		// infer an action by parsing arbitrary assistant text or a live delta.
 		inject := strings.TrimSpace(frame.Inject)
-		if inject != "" {
-			start := strings.LastIndex(answer, "<inject>")
-			if start >= 0 && strings.HasSuffix(answer, "</inject>") {
-				inner := strings.TrimSuffix(answer[start+len("<inject>"):], "</inject>")
-				if strings.TrimSpace(inner) == inject {
-					answer = strings.TrimSpace(answer[:start])
-				}
-			}
-			// The exact proposed text must be visible, not interpreted as markup.
-			if utf16Length(inject) <= 3000 {
-				answer += "\n\n**" + w.tr(i18n.Msg.BtwSuggestion) + "**" + literalBlock(inject)
-				if r.owner.rootID != 0 && w.currentSteer(r.owner) && w.canSteer() && !strings.HasPrefix(inject, "/") {
-					link.owner, link.inject = r.owner, inject
-					link.buttons = &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{{
-						{Text: w.tr(i18n.Msg.BtwSteer), CallbackData: btwPrefix + r.token + ":send"},
-						{Text: w.tr(i18n.Msg.BtwClose), CallbackData: btwPrefix + r.token + ":close"},
-					}}}
-				}
-			} else {
-				answer = turn.Answer
+		// Only remove a marker when we can show the confirmed text in full.
+		if inject != "" && utf16Length(inject) <= 3000 {
+			answer = stripConfirmedBtwInject(answer, inject, turn.Question)
+			answer += "\n\n**" + w.tr(i18n.Msg.BtwSuggestion) + "**" + literalBlock(inject)
+			if r.owner.rootID != 0 && w.currentSteer(r.owner) && w.canSteer() && !strings.HasPrefix(inject, "/") {
+				link.owner, link.inject = r.owner, inject
+				link.buttons = &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{{
+					{Text: w.tr(i18n.Msg.BtwSteer), CallbackData: btwPrefix + r.token + ":send"},
+					{Text: w.tr(i18n.Msg.BtwClose), CallbackData: btwPrefix + r.token + ":close"},
+				}}}
 			}
 		}
 		if answer == "" {
@@ -188,6 +178,25 @@ func (w *worker) btwTerminal(r *btwRequest, frame omp.BtwFrame) {
 		}
 		w.endBtw(store.InboxDone, "**BTW**\n"+strings.TrimSpace(answer), link)
 	}
+}
+
+// OMP resolves an empty pair or <inject /> to the latest question. If we
+// cannot match a trailing marker to the RPC suggestion, keep the answer intact.
+func stripConfirmedBtwInject(answer, inject, question string) string {
+	if body, ok := strings.CutSuffix(answer, "</inject>"); ok {
+		if start := strings.LastIndex(body, "<inject>"); start >= 0 {
+			inner := strings.TrimSpace(body[start+len("<inject>"):])
+			if inner == inject || inner == "" && question == inject {
+				return strings.TrimSpace(body[:start])
+			}
+		}
+	}
+	if body, ok := strings.CutSuffix(answer, "/>"); ok && question == inject {
+		if before, ok := strings.CutSuffix(strings.TrimSpace(body), "<inject"); ok {
+			return strings.TrimSpace(before)
+		}
+	}
+	return answer
 }
 
 const btwPageSize = 5

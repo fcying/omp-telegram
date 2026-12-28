@@ -35,7 +35,7 @@ func fixtureBtw(cmd, resp map[string]any, emit func(any)) {
 		}
 		history[0] = map[string]any{
 			"id": "history-0", "question": "history question 0", "status": "interrupted", "answer": "PRIVATE draft",
-			"followUps": []any{turn("retry", "interrupted", "PRIVATE follow-up")},
+			"followUps": []any{turn("retry", "interrupted", "PRIVATE follow-up"), turn("saved", "complete", "<inject/>")},
 		}
 		resp["data"] = map[string]any{"records": history}
 		emit(resp)
@@ -56,10 +56,15 @@ func fixtureBtw(cmd, resp map[string]any, emit func(any)) {
 		case "suggest":
 			final["record"] = record("complete", "Use this.\n<inject>correct direction</inject>")
 			final["inject"] = "correct direction"
+		case "empty self":
+			final["record"] = record("complete", "Use this.\n<inject />")
+			final["inject"] = question
 		case "slash":
 			final["inject"] = "/new foreign"
 		case "no flag":
 			final["record"] = record("complete", "<inject>not a suggestion</inject>")
+		case "no empty flag":
+			final["record"] = record("complete", "<inject/>")
 		case "interrupted":
 			final["record"] = record("interrupted", "PRIVATE partial")
 		case "error":
@@ -231,6 +236,10 @@ func TestBtwInterruptedReleasesSideQuestionAndShowsHistory(t *testing.T) {
 	if strings.Count(body, "BTW 侧问已中断.") != 2 || strings.Contains(body, "PRIVATE") {
 		t.Fatalf("expected a notice instead of each interrupted draft: %q", body)
 	}
+	deliverReplies(t, w)
+	if !f.has(11, "&lt;inject/&gt;") || w.btw.links[len(w.btw.links)-1].buttons != nil {
+		t.Fatal("history without a native suggestion hid a marker or offered to steer")
+	}
 }
 
 func TestBtwButtonsInvalidatedDuringSend(t *testing.T) {
@@ -296,12 +305,15 @@ func TestBtwButtonsInvalidatedDuringSend(t *testing.T) {
 }
 
 func TestBtwSteerRequiresOriginalLiveOwner(t *testing.T) {
-	for _, action := range []string{"send", "close", "expired", "different-root", "no flag", "slash"} {
+	for _, action := range []string{"send", "empty self", "close", "expired", "different-root", "no flag", "no empty flag", "slash"} {
 		t.Run(action, func(t *testing.T) {
 			w, f := btwTestWorker(t, true)
-			question := "suggest"
-			if action == "no flag" || action == "slash" {
-				question = action
+			question, guidance := "suggest", "correct direction"
+			switch action {
+			case "empty self":
+				question, guidance = action, action
+			case "no flag", "no empty flag", "slash":
+				question, guidance = action, ""
 			}
 			nativeInput(t, w, 10, "/btw "+question, false)
 			nativeUntil(t, w, func() bool { return w.btw.active == nil })
@@ -309,13 +321,13 @@ func TestBtwSteerRequiresOriginalLiveOwner(t *testing.T) {
 			if w.active != 2 || w.steerFence.active || queueState(t, w, 2) != "submitted" {
 				t.Fatal("side question altered the root without confirmation")
 			}
-			if question != "suggest" {
+			if guidance == "" {
 				if len(w.btw.links) != 1 || w.btw.links[0].buttons != nil {
 					t.Fatal("non-native or slash suggestion became actionable")
 				}
 				return
 			}
-			if !f.has(11, "<pre>correct direction</pre>") || f.has(11, "&lt;inject&gt;") {
+			if !f.has(11, "<pre>"+guidance+"</pre>") || f.has(11, "&lt;inject") || strings.Count(researchBody(t, w, 10), guidance) != 1 {
 				t.Fatal("guidance not displayed verbatim exactly once")
 			}
 			mid, send := btwTestButton(t, f, 0, 0)
@@ -332,7 +344,7 @@ func TestBtwSteerRequiresOriginalLiveOwner(t *testing.T) {
 				w.btwTick(time.Now().Add(11 * time.Minute))
 			case "different-root":
 				w.turn++
-			case "send":
+			case "send", "empty self":
 				btwClick(t, w, 13, 7, mid, send)
 				if queueState(t, w, 13) != "submitted" || !w.steerFence.active {
 					t.Fatal("confirmed click did not own its steer")
@@ -342,13 +354,53 @@ func TestBtwSteerRequiresOriginalLiveOwner(t *testing.T) {
 			if queueState(t, w, 14) != "cancelled" || len(w.queue) != 0 {
 				t.Fatal("stale click became a new task")
 			}
-			if action == "send" {
+			if action == "send" || action == "empty self" {
 				nativeUntil(t, w, func() bool { return !w.taskActive() })
-				if queueState(t, w, 13) != "done" || researchBody(t, w, 2) != "answer: correct direction" {
+				if queueState(t, w, 13) != "done" || researchBody(t, w, 2) != "answer: "+guidance {
 					t.Fatal("suggestion did not steer the same main task")
 				}
 			} else if w.steerFence.active {
 				t.Fatal("closed or expired suggestion reached main task")
+			}
+		})
+	}
+}
+
+func TestBtwNativeInjectMarkersAreRenderedSafely(t *testing.T) {
+	for _, tc := range []struct {
+		marker, inject string
+		keep           bool
+	}{
+		{"<inject/>", "hold", false},
+		{"<inject></inject>", "hold", false},
+		{"<inject> \n</inject>", "hold", false},
+		{"<inject/>", "", true},
+		{"<inject></inject>", "", true},
+		{"<inject/>", "different", true},
+		{"<inject></inject>", "different", true},
+		{"<inject>other</inject>", "different", true},
+		{"<inject/ >", "hold", true},
+		{"<inject/> in prose", "hold", true},
+	} {
+		t.Run(tc.marker+"/"+tc.inject, func(t *testing.T) {
+			w, f := btwTestWorker(t, false)
+			nativeInput(t, w, 10, "/btw hold", false)
+			nativeUntil(t, w, func() bool { return w.btw.active != nil && w.btw.active.accepted })
+			answer := "Use this.\n" + tc.marker
+			frame, err := json.Marshal(map[string]any{
+				"type": "btw_record", "inject": tc.inject,
+				"record": map[string]any{"id": "side", "question": "hold", "status": "complete", "answer": answer},
+			})
+			requireStoreOK(t, err)
+			w.event(frame)
+			deliverReplies(t, w)
+			body := researchBody(t, w, 10)
+			if !strings.Contains(body, "Use this.") || strings.Contains(body, tc.marker) != tc.keep || f.has(11, "&lt;inject") != tc.keep {
+				t.Fatalf("incorrect marker display: %q", body)
+			}
+			if strings.Contains(body, w.tr(i18n.Msg.BtwSuggestion)) != (tc.inject != "") ||
+				tc.inject != "" && !f.has(11, "<pre>"+tc.inject+"</pre>") || w.btw.links[0].buttons != nil {
+				t.Fatalf("incorrect suggestion without a live main task: %q", body)
 			}
 		})
 	}
