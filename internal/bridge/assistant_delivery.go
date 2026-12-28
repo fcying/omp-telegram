@@ -106,9 +106,9 @@ func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalO
 	}
 	w.replyStatus.metrics.observe(m)
 	w.recordAssistantTerminal(m)
-	// OMP emits message_end before deciding whether to retry. No text or
-	// tool calls from a rejected schema attempt are a completed result.
-	if w.lastAssistant.SchemaFailed {
+	// OMP may retry rejected schema attempts or tool calls cut by the output limit.
+	// Their text is not a completed result.
+	if w.lastAssistant.SchemaFailed || m.cutToolCall() {
 		w.stream.Reset()
 		return true
 	}
@@ -124,6 +124,24 @@ func (w *worker) acceptAssistantMessage(m message, enforceInputBudget, terminalO
 		return w.stageAssistantText(text, enforceInputBudget)
 	}
 	return w.queueAssistantText(text, enforceInputBudget)
+}
+
+func (m message) cutToolCall() bool {
+	if m.StopReason != "length" {
+		return false
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		return false
+	}
+	for _, block := range blocks {
+		if block.Type == "toolCall" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m message) schemaFailed() bool {

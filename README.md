@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.8.12](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.12).
+  - Last tested OMP version: [v19.8.14](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.14).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.

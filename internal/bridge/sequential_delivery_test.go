@@ -785,8 +785,41 @@ func TestNewSteerPreservesAlreadyCommittedBody(t *testing.T) {
 	}
 }
 
+func TestCutToolCall(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		stopReason string
+		content    string
+		want       bool
+	}{
+		{"length with text and tool call", "length", `[{"type":"text","text":"partial"},{"type":"toolCall","id":"call","name":"write"}]`, true},
+		{"length with tool call", "length", `[{"type":"toolCall","id":"call","name":"write"}]`, true},
+		{"length with text", "length", `[{"type":"text","text":"partial"}]`, false},
+		{"tool use with tool call", "toolUse", `[{"type":"toolCall","id":"call","name":"write"}]`, false},
+		{"stop with text", "stop", `[{"type":"text","text":"complete"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := message{StopReason: tc.stopReason, Content: json.RawMessage(tc.content)}
+			if got := m.cutToolCall(); got != tc.want {
+				t.Fatalf("cutToolCall() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLengthWithTextPreservesPartialReplyAndNotice(t *testing.T) {
+	w, _, _, _ := replyStatusWorker(t)
+	const partial = `{"role":"assistant","stopReason":"length","content":[{"type":"text","text":"Partial text."}]}`
+	w.event([]byte(`{"type":"message_end","message":` + partial + `}`))
+	w.event([]byte(`{"type":"agent_end","isTerminal":true,"messages":[` + partial + `]}`))
+	rows := researchReplies(t, w, 2)
+	if len(rows) != 2 || replyBody(t, w, 2, 0) != "Partial text." || !strings.Contains(rows[1], "output limit") || !strings.Contains(rows[1], "may be incomplete") || queueState(t, w, 2) != "uncertain" {
+		t.Fatalf("length result lost its partial text or incomplete notice: rows=%q state=%s", rows, queueState(t, w, 2))
+	}
+}
+
 func TestStopAndFailurePreserveCommittedBodyAndTruthfulNotice(t *testing.T) {
-	for _, event := range []string{"stop", "failure", "teardown", "cancelled-teardown"} {
+	for _, event := range []string{"stop", "failure", "length", "teardown", "cancelled-teardown"} {
 		t.Run(event, func(t *testing.T) {
 			w, _, command, _ := replyStatusWorker(t)
 			stoppedAssistantMessage(t, w, "Whole committed body.")
@@ -795,6 +828,8 @@ func TestStopAndFailurePreserveCommittedBodyAndTruthfulNotice(t *testing.T) {
 				command("/stop")
 			case "failure":
 				w.event([]byte(`{"type":"agent_end","isTerminal":true,"messageCount":2,"messages":[{"role":"assistant","stopReason":"error","errorMessage":"Provider request failed"}]}`))
+			case "length":
+				w.event([]byte(`{"type":"agent_end","isTerminal":true,"messageCount":2,"messages":[{"role":"assistant","stopReason":"length"}]}`))
 			case "teardown":
 				w.teardownWorker(true)
 			case "cancelled-teardown":
@@ -807,6 +842,9 @@ func TestStopAndFailurePreserveCommittedBodyAndTruthfulNotice(t *testing.T) {
 			}
 			if replyBody(t, w, 2, 0) != "Whole committed body." || rows[1] == "" {
 				t.Fatalf("interruption lost immutable body, notice, or truthful status: %q", rows)
+			}
+			if event == "length" && !strings.Contains(rows[1], "output limit") {
+				t.Fatalf("length limit notice missing: %q", rows)
 			}
 			wantState := "uncertain"
 			if event == "stop" {

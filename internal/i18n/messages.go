@@ -610,6 +610,7 @@ var Msg = struct {
 	OmpDidNotRestoreSavedSessionFileInstanceClosed                            Message
 	OmpDidNotRestoreSavedSessionIdentityInstanceClosed                        Message
 	OmpEndedWithoutConfirmedTextResultTaskOutcomeUncertain                    Message
+	OmpOutputLimitReached                                                     Message
 	OmpExitedDuringAutoresearchTaskOutcomeUncertainWillNot                    Message
 	OmpExitedWhileSteeringTaskOutcomeUncertainWillNot                         Message
 	OmpExitedTaskOutcomeUncertainWillNotReplayedAutomatically                 Message
@@ -1269,6 +1270,7 @@ var Msg = struct {
 	OmpDidNotRestoreSavedSessionFileInstanceClosed:                        message("omp did not restore the saved session file. The instance has been closed.", "omp 未恢复已保存的会话文件. 实例已关闭."),
 	OmpDidNotRestoreSavedSessionIdentityInstanceClosed:                    message("omp did not restore the saved session identity. The instance has been closed.", "omp 未恢复已保存的会话标识. 实例已关闭."),
 	OmpEndedWithoutConfirmedTextResultTaskOutcomeUncertain:                message("omp ended without a confirmed text result. The task outcome is uncertain and will not be replayed automatically.", "omp 已结束, 但没有确认的文本结果. 任务结果不确定, 不会自动重放."),
+	OmpOutputLimitReached:                                                 message("omp stopped at the model output limit. The task may be incomplete and will not be replayed automatically.", "omp 因模型输出长度限制而停止. 任务可能未完成, 不会自动重放."),
 	OmpExitedDuringAutoresearchTaskOutcomeUncertainWillNot:                message("omp exited during autoresearch. The task outcome is uncertain and will not be replayed automatically.", "omp 在自动研究期间退出. 任务结果不确定, 不会自动重放."),
 	OmpExitedWhileSteeringTaskOutcomeUncertainWillNot:                     message("omp exited while steering. The task outcome is uncertain and will not be replayed automatically.", "omp 在引导期间退出. 任务结果不确定, 不会自动重放."),
 	OmpExitedTaskOutcomeUncertainWillNotReplayedAutomatically:             message("omp exited. The task outcome is uncertain and will not be replayed automatically. The session was kept open.", "omp 已退出. 任务结果不确定, 不会自动重放. 会话保持打开."),
