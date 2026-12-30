@@ -45,6 +45,45 @@ type detailedStatusState struct {
 	ComputerActive         omp.OptionalBool   `json:"computerActive"`
 	Advisors               statusAdvisorCount `json:"advisors"`
 	TodoPhases             statusTodoCounts   `json:"todoPhases"`
+	CompactionBoundaries   statusCompaction   `json:"compactionBoundaries"`
+	ModelPresets           statusModelPreset  `json:"modelPresets"`
+}
+
+// Optional metadata must not invalidate unrelated status fields on older or newer runtimes.
+type statusModelPreset struct {
+	active string
+}
+
+func (p *statusModelPreset) UnmarshalJSON(raw []byte) error {
+	var preset struct {
+		Active string `json:"active"`
+	}
+	p.active = ""
+	err := json.Unmarshal(raw, &preset)
+	if err == nil {
+		p.active = menuText(preset.Active, 128)
+	}
+	return nil
+}
+
+type statusCompaction struct {
+	Threshold float64  `json:"thresholdPercent"`
+	Prepare   *float64 `json:"speculationPercent"`
+}
+
+func (c *statusCompaction) UnmarshalJSON(raw []byte) error {
+	type bounds statusCompaction
+	var next bounds
+	err := json.Unmarshal(raw, &next)
+	if err != nil || next.Threshold <= 0 || next.Threshold > 100 {
+		*c = statusCompaction{}
+		return nil
+	}
+	if next.Prepare != nil && (*next.Prepare < 0 || *next.Prepare > next.Threshold) {
+		next.Prepare = nil
+	}
+	*c = statusCompaction(next)
+	return nil
 }
 
 type statusAdvisorCount struct {
@@ -101,12 +140,22 @@ func (c *statusTodoCounts) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+type statusView uint8
+
+const (
+	statusOverview statusView = iota
+	statusContext
+)
+
 type statusModeResult struct {
-	epoch     uint64
-	sessionID string
-	known     bool
-	enabled   bool
-	temporary bool
+	view         statusView
+	boundSession string
+	breakdown    json.RawMessage
+	epoch        uint64
+	sessionID    string
+	known        bool
+	enabled      bool
+	temporary    bool
 }
 
 func formatStatus(language i18n.Language, s statusState, workspace, sessionID, home string, queued int) string {
@@ -174,6 +223,16 @@ func (s statusState) speedText(language i18n.Language) string {
 
 func formatRuntimeStatus(language i18n.Language, s detailedStatusState, workspace, sessionID, home string, queued int, idle time.Duration, connected bool) string {
 	text := formatStatus(language, s.statusState, workspace, sessionID, home, queued)
+	if s.ModelPresets.active != "" {
+		text += "\n" + i18n.Text(language, i18n.Msg.StatusModelPreset, s.ModelPresets.active)
+	}
+	bounds := s.CompactionBoundaries
+	if bounds.Threshold > 0 {
+		text += "\n" + i18n.Text(language, i18n.Msg.StatusAutoCompact, statusDecimal(bounds.Threshold))
+		if bounds.Prepare != nil {
+			text += i18n.Text(language, i18n.Msg.StatusPrepareCompact, statusDecimal(*bounds.Prepare))
+		}
+	}
 	addFlag := func(label i18n.Message, flag omp.OptionalBool, yes, no i18n.Message) {
 		if flag.Value != nil {
 			text += "\n" + i18n.Text(language, label, statusBoolText(language, flag.Value, yes, no))

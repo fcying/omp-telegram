@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.8.15](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.15).
+  - Last tested OMP version: [v19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -231,7 +231,8 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/export` | Choose a saved session to export as its original main-session JSONL. Wait until the current session is idle before exporting it. |
 | `/export html` | Choose a saved session to export as a standalone HTML viewer. |
 | `/export <session ID>` | Export the specified session as the original OMP main-session `.jsonl` without opening a picker. Use `/export html <session ID>` to choose HTML explicitly. |
-| `/status` | Show the current workspace, session with its full native ID, model, thinking, fast-mode, context, runtime, queue status, and args preset for the next process start. Existing processes may use a different preset. |
+| `/status` | Show the workspace, session and ID, model, thinking, fast mode, context, runtime and queue. OMP 19.9.0+ also reports the active model preset and automatic compaction and preparation thresholds when available. The args preset is for the next process start. |
+| `/context` | Show OMP's estimated token usage by category, compaction reserve and free space without calling the model. If details are unavailable (including on OMP before 19.9.0), show the context total when known. |
 | `/args [preset-number]` | View preset labels or, while idle, select a preset and immediately apply it to this conversation's open session. The last saved choice sets the global default; with `omp.args_per_topic` enabled, it also saves this conversation's own choice. |
 | `/doctor` | Run safe bridge diagnostics without starting or changing the OMP session. |
 | `/update` | Compare the running bridge with the latest stable GitHub release. Read-only, even during a task. To install, run `omp-telegram update` on the host. |

@@ -96,6 +96,8 @@ func TestDetailedStatusShowsOnlyKnownFlagsAndCounts(t *testing.T) {
 	var state detailedStatusState
 	requireStoreOK(t, json.Unmarshal([]byte(`{
 		"model":{"id":"safe","provider":"fixture"},
+		"modelPresets":{"active":"Coding_1","names":["PRIVATE","Coding_1"]},
+		"compactionBoundaries":{"thresholdPercent":92.5,"speculationPercent":80},
 		"thinkingLevel":"medium","configuredThinkingLevel":"auto",
 		"planModeEnabled":false,"fastModeSupported":false,"fastModeEnabled":true,"fastModeActive":false,
 		"extendedContextEnabled":true,"computerActive":false,"advisorEnabled":true,
@@ -107,6 +109,8 @@ func TestDetailedStatusShowsOnlyKnownFlagsAndCounts(t *testing.T) {
 	for _, lang := range []i18n.Language{i18n.English, i18n.Chinese} {
 		text := formatRuntimeStatus(lang, state, "/work", "session", "", 0, 0, true)
 		for _, want := range []string{
+			i18n.Text(lang, i18n.Msg.StatusModelPreset, "Coding_1"),
+			i18n.Text(lang, i18n.Msg.StatusAutoCompact, "92.5") + i18n.Text(lang, i18n.Msg.StatusPrepareCompact, "80"),
 			i18n.Text(lang, i18n.Msg.StatusPlanMode, i18n.Text(lang, i18n.Msg.Off)),
 			i18n.Text(lang, i18n.Msg.StatusFastSupported, i18n.Text(lang, i18n.Msg.No)),
 			i18n.Text(lang, i18n.Msg.StatusExtendedContext, i18n.Text(lang, i18n.Msg.On)),
@@ -128,6 +132,9 @@ func TestDetailedStatusShowsOnlyKnownFlagsAndCounts(t *testing.T) {
 func TestDetailedStatusOmitsUnknownOrPartialCounts(t *testing.T) {
 	baseline := formatRuntimeStatus("en", detailedStatusState{}, "/work", "id", "", 0, 0, true)
 	for _, raw := range []string{
+		`{"modelPresets":{"active":null,"names":["PRIVATE"]},"compactionBoundaries":null}`,
+		`{"modelPresets":{"active":["PRIVATE"]},"compactionBoundaries":{"thresholdPercent":"PRIVATE"}}`,
+		`{"modelPresets":"PRIVATE","compactionBoundaries":{"thresholdPercent":101}}`,
 		`{"planModeEnabled":null,"fastModeSupported":null,"advisorEnabled":null,"advisors":null,"todoPhases":null}`,
 		`{"planModeEnabled":"false","fastModeSupported":0,"extendedContextEnabled":{},"advisorEnabled":[],"computerActive":"PRIVATE"}`,
 		`{"advisors":[null],"todoPhases":[{"tasks":[{"status":"completed"}]},{}]}`,
@@ -138,6 +145,15 @@ func TestDetailedStatusOmitsUnknownOrPartialCounts(t *testing.T) {
 		if got := formatRuntimeStatus("en", state, "/work", "id", "", 0, 0, true); got != baseline {
 			t.Fatalf("unknown fields were displayed as confirmed: %q", got)
 		}
+	}
+}
+
+func TestStatusCompactionWithoutPreparation(t *testing.T) {
+	var state detailedStatusState
+	requireStoreOK(t, json.Unmarshal([]byte(`{"compactionBoundaries":{"thresholdPercent":90,"speculationPercent":null},"modelPresets":false}`), &state))
+	text := formatRuntimeStatus("en", state, "/work", "id", "", 0, 0, true)
+	if statusFields(text)["Auto compact"] != "90%" || strings.Contains(text, "Model preset") {
+		t.Fatalf("invented optional status data: %q", text)
 	}
 }
 

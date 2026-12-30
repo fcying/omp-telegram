@@ -23,6 +23,13 @@ type languageMessages struct {
 	CommandDescription Message
 }
 
+type contextMessages struct {
+	Command, Help, Title, Unavailable               Message
+	System, Instructions, Skills, Builtin, Custom   Message
+	User, Assistant, Thinking, Calls, Output, Other Message
+	Buffer, Free                                    Message
+}
+
 type deliveryMessages struct {
 	Counts        Message
 	OldestPending Message
@@ -42,6 +49,7 @@ var Msg = struct {
 	Queue                     queueMessages
 	Language                  languageMessages
 	Delivery                  deliveryMessages
+	Context                   contextMessages
 	AskCustom                 Message
 	AskConfirm                Message
 	AskBack                   Message
@@ -212,6 +220,9 @@ var Msg = struct {
 	GoalTokensUsed                                                            Message
 	GoalTokensRemaining                                                       Message
 	GoalTimeUsed                                                              Message
+	StatusModelPreset                                                         Message
+	StatusAutoCompact                                                         Message
+	StatusPrepareCompact                                                      Message
 	StatusPlanMode                                                            Message
 	StatusFastSupported                                                       Message
 	StatusExtendedContext                                                     Message
@@ -1147,51 +1158,73 @@ var Msg = struct {
 	SessionCurrentlyActiveProcessedConversationNoDeletionStartedStop:      message("This session is currently active or being processed in this conversation. No deletion was started. Stop or close it, or wait for the operation to finish, then retry.", "此会话正在当前对话中运行或处理. 未开始删除. 请停止或关闭会话, 或等待操作完成后重试."),
 	SessionCurrentlyExportedTryAgainAfterExportFinishes:                   message("This session is currently being exported. Try again after that export finishes.", "此会话正在导出. 请等待导出完成后重试."),
 	TooManyCycleRolesTelegramMenuUseModelProvider:                         message("Too many cycle roles for a Telegram menu. Use /model provider/model.", "循环角色过多, 无法放入 Telegram 菜单. 请使用 /model provider/model."),
-	Tools:                                    message("**Tools:**", "**工具:**"),
-	Topic:                                    message("Topic %d", "话题 %d"),
-	Unpin:                                    message("Unpin", "取消置顶"),
-	Untitled:                                 message("Untitled", "无标题"),
-	Update:                                   message("Update", "更新"),
-	CommandUsage:                             message("Usage: %s", "用法: %s"),
-	InvalidPresetNumber:                      message("Invalid preset number.", "预设编号无效."),
-	HelpUnknown:                              message("No help available here. Use `/help` for Bridge commands. Native help requires an active session with a ready command list.", "当前没有可用的命令帮助. 用 `/help` 查看 Bridge 命令. 查询原生命令需要当前会话正在运行且命令列表已就绪."),
-	HelpDeliveryFailed:                       message("Could not confirm delivery of native command help. Try again later.", "无法确认原生命令帮助是否已送达. 请稍后重试."),
-	HelpPending:                              message("Native command help is still being sent. Try again shortly.", "上一条原生命令帮助仍在发送, 请稍后重试."),
-	HelpHelp:                                 message("`/help` lists Bridge commands. Use `/help goal` or `/help /goal` for details. Native commands and aliases are looked up in the active session only.", "`/help` 列出 Bridge 命令. 用 `/help goal` 或 `/help /goal` 查看详情. 原生命令和别名只查当前运行的会话."),
-	HelpNew:                                  message("Without arguments, reuse the last directory or the workspace root. Otherwise specify a workspace name, absolute path or `~/path`.", "不带参数时使用上次的目录或工作区根目录. 也可指定工作区名称, 绝对路径或 `~/path`."),
-	HelpStop:                                 message("Stops the current task and clears queued tasks. A paused goal is retained. Use `/goal resume` to continue it.", "中断当前任务并清空排队任务. 已暂停的目标会保留, 可用 `/goal resume` 继续."),
-	HelpFollowup:                             message("During a task, plain text may steer the current run. Use `/followup <message>` to queue a separate task instead.", "任务运行期间, 普通消息可能会引导当前任务. 用 `/followup <message>` 将消息作为独立任务排队."),
-	HelpQueue:                                message("Cancel removes only the selected waiting task. `/stop` interrupts the current task and clears the queue.", "取消按钮只移除选中的等待任务. `/stop` 会中断当前任务并清空队列."),
-	HelpReview:                               message("Queues a separate review task. Arguments are passed to OMP's `/review` command.", "审查作为独立任务排队. 参数转交给 OMP 原生 `/review` 命令."),
-	HelpClose:                                message("Closes this topic's OMP session without deleting the workspace or saved history. Use `/resume` to reopen a saved session.", "关闭当前对话的 OMP 会话, 不删除工作目录或已保存的历史. 用 `/resume` 重新打开已保存的会话."),
-	HelpName:                                 message("Renames only the OMP session. Use `/title <title>` to rename the Telegram topic.", "只修改 OMP 会话名称. 要修改 Telegram 话题标题, 请用 `/title <title>`."),
-	HelpTitle:                                message("Renames only the Telegram topic. In a supergroup, the bot needs permission to manage topics. Use `/name <name>` for the OMP session.", "只修改 Telegram 话题标题. 在超级群组中, 机器人需要有管理话题的权限. 要修改 OMP 会话名称, 请用 `/name <name>`."),
-	HelpThinking:                             message("Run `/thinking` while idle and choose a level with the buttons. A typed level is not accepted.", "空闲时发送 `/thinking`, 用按钮选择思考级别. 不支持直接输入级别参数."),
-	HelpCompact:                              message("While idle, `/compact` immediately asks OMP to compact this session's context. It does not start a new session.", "空闲时发送 `/compact` 会立即请求 OMP 压缩当前会话的上下文, 不会新建会话."),
-	HelpHandoff:                              message("Use `/handoff --local` to save a brief without calling a model. For a model summary, use `/handoff` with optional instructions instead. Both require an idle session and an empty queue. `/migrate` transfers context to a new session.", "空闲且队列为空时使用 `/handoff --local` 保存本地交接摘要, 不调用模型. 需要模型总结时使用 `/handoff`, 可附加要求. 两者不能混用. `/migrate` 将上下文迁入新会话."),
-	HelpGoal:                                 message("`/goal <objective>` - Start a goal. `/goal set <objective>` starts a goal or replaces an active one.\n`/goal`, `/goal show` or `/goal status` - Show the goal.\n`/goal pause` - Pause an active goal while idle. `/stop` interrupts running work and clears the queue.\n`/goal resume` - Continue a paused goal.\n`/goal budget <N>` or `/goal budget off` - Change or remove the token limit.\n`/goal off` or `/goal drop` - Remove the goal. Remove a paused goal before replacing it.\n\nGoal changes require an idle session, an empty queue and autoresearch off.", "`/goal <objective>` - 启动目标. `/goal set <objective>` 可启动或替换活动目标.\n`/goal`, `/goal show` 或 `/goal status` - 查看目标.\n`/goal pause` - 空闲时暂停活动目标. `/stop` 会中断正在运行的任务并清空队列.\n`/goal resume` - 继续已暂停的目标.\n`/goal budget <N>` 或 `/goal budget off` - 设置或移除 token 预算.\n`/goal off` 或 `/goal drop` - 移除目标. 替换已暂停的目标前须先移除它.\n\n变更目标时, 会话须空闲, 队列须为空且自动研究已关闭."),
-	GoalUsage:                                message("Usage: /goal <objective> | set <objective> | show | pause | resume | off | budget <N|off>", "用法: /goal <目标> | set <目标> | show | pause | resume | off | budget <N|off>"),
-	GoalNotActive:                            message("An active goal is required. Check /goal status.", "需要活动中的目标. 请检查 /goal status."),
-	GoalPaused:                               message("OMP goal paused.", "已暂停 OMP 目标."),
-	GoalBudget:                               message("OMP goal token budget: %s", "OMP 目标 token 预算: %s"),
-	ThinkingAuto:                             message("auto", "自动"),
-	ThinkingPersistent:                       message("persistent", "持续"),
-	NoThinkingLevels:                         message("This model has no adjustable thinking level.", "此模型没有可调的思考级别."),
-	ThinkingConfiguredEffective:              message("Thinking: %s\nCurrent effective level: %s", "思考: %s\n当前有效级别: %s"),
-	TodoProgress:                             message("**TODO:** %d/%d", "**待办:** %d/%d"),
-	HandoffLocalEmpty:                        message("No recorded task is available for a local handoff.", "当前会话没有可生成本地交接摘要的任务记录."),
-	PlanReset:                                message("Plan mode was reset. No pending work will be replayed. Choose `/plan on` for planning or `/plan off` for normal execution, then resend your task.", "计划模式已重置. 等待中的任务不会自动执行. 请发送 `/plan on` 重新制定计划, 或 `/plan off` 确认普通执行, 然后重新发送任务."),
-	PlanChoiceConfirmed:                      message("Confirmed `%s`. Please resend your task.", "已确认 `%s`. 请重新发送任务."),
-	PlanPreviewOutside:                       message("The session stores its plan outside this workspace. Approval canceled. For a new session, configure `--session-dir` inside the workspace.", "当前会话的计划存储在工作区外, 已取消审批. 如需预览, 请为新会话配置位于工作区内的 `--session-dir`."),
-	PlanConflict:                             message("Plan mode and autoresearch cannot run together. Disable the active mode and check `/status` first.", "计划模式和自动研究不能同时运行. 请先关闭已启用的模式并用 `/status` 确认."),
-	PlanPreview:                              message("Plan for review", "待审核计划"),
-	PlanPreviewPrompt:                        message("Review the full plan before deciding. Sending it here shares it with everyone in this conversation.", "决定前请查看完整计划. 发送后当前对话中的所有人都能看到计划内容."),
-	PlanPreviewSend:                          message("Show full plan here", "在此查看完整计划"),
-	PlanPreviewFailed:                        message("Cannot safely show the complete plan. Approval canceled.", "无法安全展示完整计划. 已取消审批."),
-	PlanPreviewChanged:                       message("The plan changed or is no longer available. Approval canceled.", "计划已变更或已不可用. 已取消审批."),
-	GoalTokensUsed:                           message("Tokens used: %d", "已用 token: %d"),
-	GoalTokensRemaining:                      message("Tokens remaining: %d", "剩余 token: %d"),
-	GoalTimeUsed:                             message("Cumulative time: %s", "累计用时: %s"),
+	Tools:                       message("**Tools:**", "**工具:**"),
+	Topic:                       message("Topic %d", "话题 %d"),
+	Unpin:                       message("Unpin", "取消置顶"),
+	Untitled:                    message("Untitled", "无标题"),
+	Update:                      message("Update", "更新"),
+	CommandUsage:                message("Usage: %s", "用法: %s"),
+	InvalidPresetNumber:         message("Invalid preset number.", "预设编号无效."),
+	HelpUnknown:                 message("No help available here. Use `/help` for Bridge commands. Native help requires an active session with a ready command list.", "当前没有可用的命令帮助. 用 `/help` 查看 Bridge 命令. 查询原生命令需要当前会话正在运行且命令列表已就绪."),
+	HelpDeliveryFailed:          message("Could not confirm delivery of native command help. Try again later.", "无法确认原生命令帮助是否已送达. 请稍后重试."),
+	HelpPending:                 message("Native command help is still being sent. Try again shortly.", "上一条原生命令帮助仍在发送, 请稍后重试."),
+	HelpHelp:                    message("`/help` lists Bridge commands. Use `/help goal` or `/help /goal` for details. Native commands and aliases are looked up in the active session only.", "`/help` 列出 Bridge 命令. 用 `/help goal` 或 `/help /goal` 查看详情. 原生命令和别名只查当前运行的会话."),
+	HelpNew:                     message("Without arguments, reuse the last directory or the workspace root. Otherwise specify a workspace name, absolute path or `~/path`.", "不带参数时使用上次的目录或工作区根目录. 也可指定工作区名称, 绝对路径或 `~/path`."),
+	HelpStop:                    message("Stops the current task and clears queued tasks. A paused goal is retained. Use `/goal resume` to continue it.", "中断当前任务并清空排队任务. 已暂停的目标会保留, 可用 `/goal resume` 继续."),
+	HelpFollowup:                message("During a task, plain text may steer the current run. Use `/followup <message>` to queue a separate task instead.", "任务运行期间, 普通消息可能会引导当前任务. 用 `/followup <message>` 将消息作为独立任务排队."),
+	HelpQueue:                   message("Cancel removes only the selected waiting task. `/stop` interrupts the current task and clears the queue.", "取消按钮只移除选中的等待任务. `/stop` 会中断当前任务并清空队列."),
+	HelpReview:                  message("Queues a separate review task. Arguments are passed to OMP's `/review` command.", "审查作为独立任务排队. 参数转交给 OMP 原生 `/review` 命令."),
+	HelpClose:                   message("Closes this topic's OMP session without deleting the workspace or saved history. Use `/resume` to reopen a saved session.", "关闭当前对话的 OMP 会话, 不删除工作目录或已保存的历史. 用 `/resume` 重新打开已保存的会话."),
+	HelpName:                    message("Renames only the OMP session. Use `/title <title>` to rename the Telegram topic.", "只修改 OMP 会话名称. 要修改 Telegram 话题标题, 请用 `/title <title>`."),
+	HelpTitle:                   message("Renames only the Telegram topic. In a supergroup, the bot needs permission to manage topics. Use `/name <name>` for the OMP session.", "只修改 Telegram 话题标题. 在超级群组中, 机器人需要有管理话题的权限. 要修改 OMP 会话名称, 请用 `/name <name>`."),
+	HelpThinking:                message("Run `/thinking` while idle and choose a level with the buttons. A typed level is not accepted.", "空闲时发送 `/thinking`, 用按钮选择思考级别. 不支持直接输入级别参数."),
+	HelpCompact:                 message("While idle, `/compact` immediately asks OMP to compact this session's context. It does not start a new session.", "空闲时发送 `/compact` 会立即请求 OMP 压缩当前会话的上下文, 不会新建会话."),
+	HelpHandoff:                 message("Use `/handoff --local` to save a brief without calling a model. For a model summary, use `/handoff` with optional instructions instead. Both require an idle session and an empty queue. `/migrate` transfers context to a new session.", "空闲且队列为空时使用 `/handoff --local` 保存本地交接摘要, 不调用模型. 需要模型总结时使用 `/handoff`, 可附加要求. 两者不能混用. `/migrate` 将上下文迁入新会话."),
+	HelpGoal:                    message("`/goal <objective>` - Start a goal. `/goal set <objective>` starts a goal or replaces an active one.\n`/goal`, `/goal show` or `/goal status` - Show the goal.\n`/goal pause` - Pause an active goal while idle. `/stop` interrupts running work and clears the queue.\n`/goal resume` - Continue a paused goal.\n`/goal budget <N>` or `/goal budget off` - Change or remove the token limit.\n`/goal off` or `/goal drop` - Remove the goal. Remove a paused goal before replacing it.\n\nGoal changes require an idle session, an empty queue and autoresearch off.", "`/goal <objective>` - 启动目标. `/goal set <objective>` 可启动或替换活动目标.\n`/goal`, `/goal show` 或 `/goal status` - 查看目标.\n`/goal pause` - 空闲时暂停活动目标. `/stop` 会中断正在运行的任务并清空队列.\n`/goal resume` - 继续已暂停的目标.\n`/goal budget <N>` 或 `/goal budget off` - 设置或移除 token 预算.\n`/goal off` 或 `/goal drop` - 移除目标. 替换已暂停的目标前须先移除它.\n\n变更目标时, 会话须空闲, 队列须为空且自动研究已关闭."),
+	GoalUsage:                   message("Usage: /goal <objective> | set <objective> | show | pause | resume | off | budget <N|off>", "用法: /goal <目标> | set <目标> | show | pause | resume | off | budget <N|off>"),
+	GoalNotActive:               message("An active goal is required. Check /goal status.", "需要活动中的目标. 请检查 /goal status."),
+	GoalPaused:                  message("OMP goal paused.", "已暂停 OMP 目标."),
+	GoalBudget:                  message("OMP goal token budget: %s", "OMP 目标 token 预算: %s"),
+	ThinkingAuto:                message("auto", "自动"),
+	ThinkingPersistent:          message("persistent", "持续"),
+	NoThinkingLevels:            message("This model has no adjustable thinking level.", "此模型没有可调的思考级别."),
+	ThinkingConfiguredEffective: message("Thinking: %s\nCurrent effective level: %s", "思考: %s\n当前有效级别: %s"),
+	TodoProgress:                message("**TODO:** %d/%d", "**待办:** %d/%d"),
+	HandoffLocalEmpty:           message("No recorded task is available for a local handoff.", "当前会话没有可生成本地交接摘要的任务记录."),
+	PlanReset:                   message("Plan mode was reset. No pending work will be replayed. Choose `/plan on` for planning or `/plan off` for normal execution, then resend your task.", "计划模式已重置. 等待中的任务不会自动执行. 请发送 `/plan on` 重新制定计划, 或 `/plan off` 确认普通执行, 然后重新发送任务."),
+	PlanChoiceConfirmed:         message("Confirmed `%s`. Please resend your task.", "已确认 `%s`. 请重新发送任务."),
+	PlanPreviewOutside:          message("The session stores its plan outside this workspace. Approval canceled. For a new session, configure `--session-dir` inside the workspace.", "当前会话的计划存储在工作区外, 已取消审批. 如需预览, 请为新会话配置位于工作区内的 `--session-dir`."),
+	PlanConflict:                message("Plan mode and autoresearch cannot run together. Disable the active mode and check `/status` first.", "计划模式和自动研究不能同时运行. 请先关闭已启用的模式并用 `/status` 确认."),
+	PlanPreview:                 message("Plan for review", "待审核计划"),
+	PlanPreviewPrompt:           message("Review the full plan before deciding. Sending it here shares it with everyone in this conversation.", "决定前请查看完整计划. 发送后当前对话中的所有人都能看到计划内容."),
+	PlanPreviewSend:             message("Show full plan here", "在此查看完整计划"),
+	PlanPreviewFailed:           message("Cannot safely show the complete plan. Approval canceled.", "无法安全展示完整计划. 已取消审批."),
+	PlanPreviewChanged:          message("The plan changed or is no longer available. Approval canceled.", "计划已变更或已不可用. 已取消审批."),
+	GoalTokensUsed:              message("Tokens used: %d", "已用 token: %d"),
+	GoalTokensRemaining:         message("Tokens remaining: %d", "剩余 token: %d"),
+	GoalTimeUsed:                message("Cumulative time: %s", "累计用时: %s"),
+	Context: contextMessages{
+		Command:      message("Show context token usage by category", "按类别查看上下文 token 用量"),
+		Help:         message("Show OMP's estimated token counts, compaction reserve and free space without calling the model. Category details require OMP 19.9.0 or later.", "查看 OMP 估算的分类 token 用量, 压缩预留和剩余空间, 不调用模型. 分类明细需要 OMP 19.9.0 或更高版本."),
+		Title:        message("Context: %s", "上下文: %s"),
+		Unavailable:  message("Category details unavailable. Requires OMP 19.9.0 or later and a known context window.", "分类明细不可用. 需要 OMP 19.9.0 或更高版本, 且模型上下文窗口已知."),
+		System:       message("System prompt", "系统提示词"),
+		Instructions: message("Instruction files", "指令文件"),
+		Skills:       message("Skills", "技能"),
+		Builtin:      message("Built-in tools", "内置工具"),
+		Custom:       message("Custom tools", "自定义工具"),
+		User:         message("User / developer messages", "用户和开发者消息"),
+		Assistant:    message("Assistant messages", "助手消息"),
+		Thinking:     message("Assistant thinking", "助手思考"),
+		Calls:        message("Tool calls", "工具调用"),
+		Output:       message("Tool output", "工具输出"),
+		Other:        message("Other", "其他"),
+		Buffer:       message("Compaction reserve", "压缩预留"),
+		Free:         message("Free", "剩余可用"),
+	},
+	StatusModelPreset:                        message("Model preset: %s", "模型预设: %s"),
+	StatusAutoCompact:                        message("Auto compact: %s%%", "自动压缩: %s%%"),
+	StatusPrepareCompact:                     message(" (prepare at %s%%)", " (在 %s%% 时开始准备)"),
 	StatusPlanMode:                           message("Plan mode: %s", "计划模式: %s"),
 	StatusFastSupported:                      message("Fast supported: %s", "支持快速模式: %s"),
 	StatusExtendedContext:                    message("Extended context: %s", "扩展上下文: %s"),

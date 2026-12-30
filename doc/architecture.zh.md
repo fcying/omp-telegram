@@ -474,6 +474,10 @@ Stop callback 确认和键盘清理在 actor 外的有界 UI 通道执行, 受 w
 
 ### 原生 status 投影
 
+`/context` 复用 `/status` 的控制, 取消和临时恢复规则. 按需请求 `get_context_breakdown` (上限 5 秒), 再用 `get_state` 核对会话身份, 判断能否释放进程并获取备用总用量. 分类快照不含会话 ID, 因此发起查询时, 返回状态中和当前绑定的会话 ID 必须一致. 只显示计数和本地化分类名. 未知分类合并为其他; 明细不可用或数值不一致时显示状态中的总用量和提示. 不发送 prompt, 不查询自动研究模式.
+
+详细 `/status` 从同一次 `get_state` 读取 `modelPresets.active` 和 `compactionBoundaries`. 空值或异常元数据不影响其他状态字段. 模型预设独立于 Bridge 的启动参数预设. 两个命令都不增加周期采样.
+
 [`status.go`](../internal/bridge/status.go) 只解码可安全展示字段, 不解码原始模型配置. 详细 `/status` 显示 workspace, session/name, provider/model, configured thinking, fast 设置/实际活动, 原生 context usage, streaming/compaction, 桥接队列长度, 原生速度, runtime 连接状态和空闲时长. 缺失/非法数据为 `n/a`, 不估算. `Running` 是原生 streaming, 不是桥接 active-root 判定. 检查已释放的 running binding 可临时恢复再释放已持久且空闲的 runtime; 新输入, pending work/UI 或缓冲输出会阻止过早释放.
 
 [`progress_status.go`](../internal/bridge/progress_status.go) 独立于变更通道采样已连接的运行 root: 初始 progress 延迟后至多每五秒一次 `get_state`, 仅一条在途, 三秒 deadline. 仅当已启用的 Progress 状态栏或中间状态栏选择了依赖原生数据的字段时运行. 它不启动进程, 不改变 idle-watchdog 证据. 结果须匹配 request/client/generation/root/turn/catalog epoch 和绑定/原生 session. 当前 scope 的读取完成后立即触发 preview 刷新, 仍受投递屏障限制. 同 session 的标题/metadata 更新保留在途及已完成样本; 真正的 scope 变化使其失效. 读取失败清除陈旧展示值, 不显示占位, 不结算或重放任务. 采样不受等待中的正式投递影响.

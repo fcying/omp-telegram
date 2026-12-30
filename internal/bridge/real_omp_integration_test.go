@@ -74,7 +74,7 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	models := fmt.Sprintf(`{"providers":{"openai":{"baseUrl":%q,"apiKey":"local-smoke-placeholder","api":"openai-completions","models":[{"id":"gpt-5","name":"Local smoke model","reasoning":true,"input":["text","image"],"contextWindow":128000,"maxTokens":4096,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"compat":{"supportsReasoningEffort":true}}]}}}`, server.URL+"/v1")
 	requireStoreOK(t, os.WriteFile(filepath.Join(root, "agent", "models.yml"), []byte(models), 0600))
 	nativeConfig := filepath.Join(root, "native.yml")
-	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
+	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"modelRoles":{"default":"openai/gpt-5"},"modelPreset":"smoke","modelPresets":{"smoke":{"modelRoles":{"default":"openai/gpt-5"}}},"defaultThinkingLevel":"off","prewalk":{"enabled":false},"task":{"crossInstance":false},"disabledProviders":["ollama","llama.cpp","lm-studio","apple"]}`), 0600))
 	skillDir := filepath.Join(root, "agent", "skills", "bridge-check")
 	requireStoreOK(t, os.MkdirAll(skillDir, 0700))
 	requireStoreOK(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: bridge-check\ndescription: Test native invocation\n---\nNative skill body marker.\n"), 0600))
@@ -140,6 +140,23 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	}
 	rootID, turn, owner := w.rootRequestID, w.turn, w.owner
 	input(101, "/followup smoke followup")
+	// Neither inspection may start a model turn or consume the waiting followup.
+	input(102, "/context")
+	until(func() bool { return !w.controlInProgress() })
+	breakdown := statusFields(latestLanguageOutput(t, w))
+	if breakdown["System prompt"] == "" || breakdown["Free"] == "" || breakdown["Compaction reserve"] == "" {
+		t.Fatal("/context did not show native token categories and remaining capacity while streaming")
+	}
+	input(103, "/status")
+	until(func() bool { return !w.controlInProgress() })
+	status := statusFields(latestLanguageOutput(t, w))
+	if status["Model preset"] != "smoke" || status["Auto compact"] == "" {
+		t.Fatalf("/status missing preset or auto-compaction threshold: preset matched=%t threshold present=%t", status["Model preset"] == "smoke", status["Auto compact"] != "")
+	}
+	if w.client != client || w.active != 100 || w.rootRequestID != rootID || len(w.queue) != 1 || queueState(t, w, 101) != "pending" || provider.count() != 1 {
+		t.Fatal("context inspection changed the streaming task or dispatched the followup")
+	}
+	t.Log("streaming /context and /status: native categories, preset and compaction threshold; root and queue preserved")
 	for i, command := range []string{"/fast", "/fast off", "/fast on"} {
 		id := int64(110 + i)
 		input(id, command)
