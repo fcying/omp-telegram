@@ -168,7 +168,7 @@ func drainStatusOutput(t *testing.T, w *worker) {
 func TestReleasedStatusQueriesSavedSessionAndReleasesRuntime(t *testing.T) {
 	t.Setenv("OMP_TELEGRAM_FIXTURE_CONFIGURED_THINKING", "auto")
 	w, _, _, before := releasedIdleWorker(t)
-	w.status()
+	w.status(statusOverview)
 	client := w.client
 	if client == nil || !w.controlInProgress() {
 		t.Fatal("released status did not start a temporary runtime query")
@@ -205,7 +205,7 @@ func TestReleasedStatusQueriesSavedSessionAndReleasesRuntime(t *testing.T) {
 
 func TestReleasedStatusPreservesRuntimeForIncomingPrompt(t *testing.T) {
 	w, _, _, before := releasedIdleWorker(t)
-	w.status()
+	w.status(statusOverview)
 	client := w.client
 	if client == nil {
 		t.Fatal("status did not restore the saved session")
@@ -243,7 +243,7 @@ func TestReleasedStatusRetainsUnsettledOrUnknownRuntime(t *testing.T) {
 
 func TestReleasedStatusQueryFailureReleasesTemporaryRuntime(t *testing.T) {
 	w, _, _, before := releasedIdleWorker(t)
-	w.status()
+	w.status(statusOverview)
 	client := w.client
 	if client == nil {
 		t.Fatal("status did not restore the saved session")
@@ -271,7 +271,7 @@ func TestReleasedStatusPreservesQueuedNativeDialog(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			w, f, _, before := releasedIdleWorker(t)
 			w.owner = 7
-			w.status()
+			w.status(statusOverview)
 			client := w.client
 			if client == nil {
 				t.Fatal("status did not restore the saved session")
@@ -323,7 +323,7 @@ func TestReleasedStatusDefersReleaseUntilMetadataDrains(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			w, _, _, before := releasedIdleWorker(t)
-			w.status()
+			w.status(statusOverview)
 			client := w.client
 			if client == nil {
 				t.Fatal("status did not restore the saved session")
@@ -378,7 +378,7 @@ func TestReleasedStatusCannotRetireNativeWorkStartedBeforeResult(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			w, _, _, before := releasedIdleWorker(t)
-			w.status()
+			w.status(statusOverview)
 			client := w.client
 			if client == nil {
 				t.Fatal("status did not restore the saved session")
@@ -416,7 +416,7 @@ func TestReleasedStatusCannotRetireNativeWorkStartedBeforeResult(t *testing.T) {
 
 func TestReleasedStatusCanReleaseAfterConsumedStartupMetadata(t *testing.T) {
 	w, _, _, before := releasedIdleWorker(t)
-	w.status()
+	w.status(statusOverview)
 	client := w.client
 	if client == nil {
 		t.Fatal("status did not restore the saved session")

@@ -808,6 +808,12 @@ func TestMain(m *testing.M) {
 					emit(map[string]any{"type": "message_update", "text": "PRIVATE_CONSUMER_RPC_PAYLOAD"})
 				}
 				continue
+			case "get_context_breakdown":
+				if fixtureRejectsRPC(typ) {
+					resp["success"], resp["error"] = false, "Unknown command: get_context_breakdown PRIVATE"
+				} else {
+					resp["data"] = json.RawMessage(fixtureContextBreakdown)
+				}
 			case "fixture_usage_mode":
 				usageMode, _ = cmd["mode"].(string)
 			case "fixture_usage_account":

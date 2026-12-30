@@ -662,6 +662,7 @@ var botCommands = []bridgeCommand{
 	{Command: "export", Usage: "[html] [id]", Description: i18n.Msg.ExportOmpSessionExportHtmlSessionId, Detail: i18n.Msg.HelpExport},
 	{Command: "bindings", Usage: "[old]", Description: i18n.Msg.ListSavedBindingsBindingsOld, Detail: i18n.Msg.HelpBindings},
 	{Command: "status", Description: i18n.Msg.ShowSessionModelContextSpeedQueue},
+	{Command: "context", Description: i18n.Msg.Context.Command, Detail: i18n.Msg.Context.Help},
 	{Command: "doctor", Description: i18n.Msg.RunSafeDiagnostics},
 	{Command: "update", Description: i18n.Msg.CheckBridgeVersion, Detail: i18n.Msg.HelpUpdate},
 	{Command: "name", Usage: "<name>", Description: i18n.Msg.NameOmpSessionNameTitle, Detail: i18n.Msg.HelpName},
@@ -2331,7 +2332,8 @@ func (w *worker) operationFinished(result operationResult) {
 		w.endControlOperation()
 		var state detailedStatusState
 		valid := result.err == nil && !result.cancelled && json.Unmarshal(result.data, &state) == nil
-		if mode, ok := result.meta.(*statusModeResult); ok && mode != nil && mode.sessionID != "" {
+		mode, _ := result.meta.(*statusModeResult)
+		if mode != nil && mode.sessionID != "" {
 			catalog := w.client.CommandCatalog()
 			if mode.epoch == catalog.Epoch && mode.sessionID == catalog.SessionID {
 				w.research.known = mode.known
@@ -2357,6 +2359,16 @@ func (w *worker) operationFinished(result operationResult) {
 		// A temporary /status process also needs positive evidence that Plan is off.
 		if w.plan.supported && (state.SessionID != w.binding.SessionID || state.PlanModeEnabled.Value == nil || *state.PlanModeEnabled.Value) {
 			w.statusReleaseClientID = 0
+		}
+		if mode != nil && mode.view == statusContext {
+			if state.SessionID == "" || state.SessionID != mode.boundSession || state.SessionID != w.binding.SessionID {
+				w.statusReleaseClientID = 0
+				w.say(w.tr(i18n.Msg.FailedReadSessionState))
+				return
+			}
+			w.releaseStatusRuntime(result, true)
+			w.say(formatContextBreakdown(w.b.language(), mode.breakdown, state.statusState))
+			return
 		}
 		research := w.researchStatus()
 		w.releaseStatusRuntime(result, true)
@@ -3798,7 +3810,13 @@ func (w *worker) handleSlash(in incoming, text string) {
 		}
 		w.showQueue(in.msg.From.ID)
 	case "/status":
-		w.status()
+		w.status(statusOverview)
+	case "/context":
+		if arg != "" {
+			w.say(w.commandUsage("context"))
+			return
+		}
+		w.status(statusContext)
 	case "/doctor":
 		if arg != "" {
 			w.say(w.commandUsage("doctor"))
@@ -3909,7 +3927,7 @@ func (w *worker) handoff(instructions string) {
 	}, 0, "", local)
 	w.say(w.tr(i18n.Msg.HandoffRequested))
 }
-func (w *worker) status() {
+func (w *worker) status(view statusView) {
 	if w.controlInProgress() {
 		w.say(w.tr(i18n.Msg.SessionOperationStillLoading))
 		return
@@ -3936,11 +3954,8 @@ func (w *worker) status() {
 			return
 		}
 	}
-	var mode *statusModeResult
-	queryResearch := w.researchAvailable(client)
-	if queryResearch || temporary {
-		mode = &statusModeResult{temporary: temporary}
-	}
+	mode := &statusModeResult{view: view, temporary: temporary, boundSession: w.binding.SessionID}
+	queryResearch := view == statusOverview && w.researchAvailable(client)
 	if !w.consumeFinalAction() {
 		return
 	}
@@ -3952,6 +3967,16 @@ func (w *worker) status() {
 		stop := context.AfterFunc(ctx, statusCancel)
 		defer stop()
 		ctx = statusCtx
+		if view == statusContext {
+			// This optional RPC has no session identity or idle evidence. Always
+			// finish with get_state, also used for totals on older runtimes.
+			detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			data, err := client.Call(detailCtx, "get_context_breakdown", nil)
+			cancel()
+			if err == nil {
+				mode.breakdown = data
+			}
+		}
 		if queryResearch {
 			catalog := client.CommandCatalog()
 			mode.epoch, mode.sessionID = catalog.Epoch, catalog.SessionID

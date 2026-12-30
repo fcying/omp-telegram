@@ -277,7 +277,7 @@ func TestAutoresearchPendingStatusDoesNotBlockStopOrClose(t *testing.T) {
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				w.status()
+				w.status(statusOverview)
 			}()
 			waitFixtureRPCTrace(t, trace, "entries_waiting", "")
 			select {
@@ -315,7 +315,7 @@ func TestAutoresearchProcessExitWithPendingStatusAllowsRecoveredRPC(t *testing.T
 	researchRoot(t, w, 100, "/autoresearch interrupted goal")
 	oldClient := w.client
 	nativeRPC(t, w, "fixture_autoresearch_metadata", map[string]any{"entriesMode": "hold"})
-	w.status()
+	w.status(statusOverview)
 	waitFixtureRPCTrace(t, trace, "entries_waiting", "")
 	requireStoreOK(t, oldClient.TerminateNow())
 	// Observe process exit before consuming the outstanding status result.
@@ -341,7 +341,7 @@ func TestAutoresearchOldStatusCannotRestoreEnabledMode(t *testing.T) {
 	w, _, _ := researchWorker(t, "autoresearch")
 	nativeInput(t, w, 100, "/autoresearch", false)
 	nativeUntil(t, w, func() bool { return queueState(t, w, 100) == "done" })
-	w.status()
+	w.status(statusOverview)
 	result := waitOperation(t, w)
 	oldClient := w.client
 	nativeInput(t, w, 101, "/autoresearch off", false)

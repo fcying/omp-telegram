@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.8.15](https://github.com/can1357/oh-my-pi/releases/tag/v19.8.15).
+  - 最近适配的 OMP 版本: [v19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -231,7 +231,8 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/export` | 选择已保存的 session, 导出原始 main-session JSONL. 导出当前 session 前需等待其空闲. |
 | `/export html` | 选择已保存的 session, 导出 standalone HTML viewer. |
 | `/export <session ID>` | 不打开 picker, 直接导出指定 session 的原始 OMP main session `.jsonl`. 使用 `/export html <session ID>` 显式选择 HTML. |
-| `/status` | 查看当前 workspace, session 及完整原生 ID, model, thinking, fast mode, context, runtime, 队列状态, 以及下次启动进程使用的参数预设. 已运行进程可能使用不同预设. |
+| `/status` | 查看工作区, 会话及完整 ID, 模型, 思考级别, 快速模式, 上下文, 运行状态和队列. OMP 19.9.0 起还会显示可用的当前模型预设, 自动压缩和后台准备阈值. 参数预设指下次启动进程时使用的预设. |
+| `/context` | 按类别查看 OMP 估算的 token 用量, 压缩预留和剩余可用空间, 不调用模型. 明细不可用时 (包括 OMP 低于 19.9.0), 仍会显示已知的上下文总用量. |
 | `/args [预设编号]` | 查看预设标签, 或在空闲时选择预设并立即应用于当前对话已开启的会话. 最后保存的选择成为全局默认; 启用 `omp.args_per_topic` 时还会保存当前对话自己的选择. |
 | `/doctor` | 运行安全的 bridge 诊断, 不启动或修改 OMP session. |
 | `/update` | 对比当前运行的 Bridge 和 GitHub 最新稳定版. 只读查询, 任务运行中也可使用. 如需安装, 请在主机上运行 `omp-telegram update`. |
