@@ -92,6 +92,32 @@ func TestCycleRolesPreservesNativeOrderAndDefaultFallback(t *testing.T) {
 	}
 }
 
+func TestCycleRolesAliasTargetsOutsideMenu(t *testing.T) {
+	t.Setenv("OMP_TEST_CONFIG_OVERLAYS", "1")
+	t.Setenv("PI_CONFIG_FILES", "")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "roles.json")
+	data := `{"cycleOrder":["default","broken","loop"],"modelRoles":{
+		"default":"@hidden","hidden":"@slow","broken":"@missing","loop":"@other","other":"@loop"}}`
+	err = os.WriteFile(path, []byte(data), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles, err := CycleRoles(context.Background(), Config{Binary: exe, CWD: root, Args: []string{"--config", path}})
+	want := []ModelRole{
+		{Role: "default", Selector: "@hidden", AliasTarget: "fixture/deep"},
+		{Role: "broken", Selector: "@missing"},
+		{Role: "loop", Selector: "@other"},
+	}
+	if err != nil || !reflect.DeepEqual(roles, want) {
+		t.Fatalf("unexpected display roles: %#v, err=%v", roles, err)
+	}
+}
+
 func TestCycleRolesRejectsUnqueryableOverrides(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {

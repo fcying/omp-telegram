@@ -10,6 +10,7 @@ import (
 
 	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
+	"omp-telegram/internal/store"
 )
 
 type modelSettings struct {
@@ -19,6 +20,32 @@ type modelSettings struct {
 	ThinkingLevels     json.RawMessage      `json:"thinkingLevels"`
 	IsStreaming        bool                 `json:"isStreaming"`
 	IsCompacting       bool                 `json:"isCompacting"`
+}
+
+// get_state reports the resolved model, not the role that selected it.
+type confirmedModelRole struct {
+	name  string
+	model omp.Model
+}
+
+// The saved choice only disambiguates aliases. Never send it to a resumed OMP.
+func (w *worker) restoreModelRole() {
+	saved, err := w.b.db.ModelRole(w.binding)
+	if err != nil {
+		w.b.storeLog.Warn("model role marker unavailable", "event", "binding_read_failed", "reason", "model_role", "error_kind", "persistence")
+		return
+	}
+	w.selectedRole = confirmedModelRole{name: saved.Role, model: omp.Model{Provider: saved.Provider, ID: saved.ModelID}}
+}
+
+func (w *worker) saveModelRole(role confirmedModelRole) bool {
+	w.selectedRole = role
+	err := w.b.db.SetModelRole(w.binding, store.ModelRoleSelection{Role: role.name, Provider: role.model.Provider, ModelID: role.model.ID})
+	if err != nil {
+		w.b.storeLog.Warn("model role marker not saved", "event", "binding_write_failed", "reason", "model_role", "error_kind", "persistence")
+		return false
+	}
+	return true
 }
 
 type modelOperationRequest struct {
@@ -143,6 +170,9 @@ func (w *worker) modelOperationFinished(result operationResult) {
 			w.finishMenuOrSay(request.messageID, w.modelOperationFailure(request.action))
 			return
 		}
+		if w.selectedRole.name != "" && state.Model.Provider != "" && state.Model.ID != "" && w.selectedRole.model != state.Model {
+			w.saveModelRole(confirmedModelRole{})
+		}
 		if state.IsStreaming || state.IsCompacting {
 			w.endControlOperation()
 			w.finishMenuOrSay(request.messageID, w.tr(i18n.Msg.WaitCurrentTaskFinishBeforeChangingModelSettings))
@@ -208,6 +238,11 @@ func (w *worker) modelOperationFinished(result operationResult) {
 		}
 		w.endControlOperation()
 		w.touchBinding()
+		var selected confirmedModelRole
+		if result.kind == "model_set_role" {
+			selected = confirmedModelRole{name: request.role, model: model.Model}
+		}
+		saved := w.saveModelRole(selected)
 		w.configuredThinking = model.ConfiguredThinking
 		text := w.tr(i18n.Msg.ModelSwitched, menuText(model.Provider+"/"+model.ID, 256))
 		stopping := client.Stopping()
@@ -225,6 +260,9 @@ func (w *worker) modelOperationFinished(result operationResult) {
 		}
 		if result.kind == "model_set_role" {
 			text += w.tr(i18n.Msg.Role, menuText(request.role, 120))
+		}
+		if !saved {
+			text += "\n" + w.tr(i18n.Msg.ModelRoleNotSaved)
 		}
 		w.finishMenuOrSay(request.messageID, text)
 	case "model_set_thinking":
@@ -302,21 +340,26 @@ func (w *worker) showModelPicker(user int64) {
 	w.beginModelState(modelOperationRequest{action: "model_picker", user: user})
 }
 
-func currentModelRoleIndex(current omp.Model, models []omp.ModelRole) int {
+func currentModelRoleIndex(current omp.Model, models []omp.ModelRole, selected confirmedModelRole) int {
 	if current.Provider == "" || current.ID == "" {
 		return -1
 	}
 	identity := current.Provider + "/" + current.ID
-	match := -1
-	for i, model := range models {
-		selector, _, _ := strings.Cut(model.Selector, ":")
-		if selector != identity {
-			continue
+	match, directMatches := -1, 0
+	for i, role := range models {
+		selector, _, _ := strings.Cut(role.Selector, ":")
+		// Local configuration can change without switching the running model.
+		matches := selector == identity || role.AliasTarget == identity
+		if role.Role == selected.name && selected.model == current && matches {
+			return i
 		}
-		if match != -1 {
-			return -1
+		if selector == identity {
+			match = i
+			directMatches++
 		}
-		match = i
+	}
+	if directMatches != 1 {
+		return -1
 	}
 	return match
 }
@@ -334,7 +377,7 @@ func (w *worker) showModelPickerReady(user int64, current omp.Model, models []om
 		return
 	}
 	entries := make([]askOption, len(models))
-	currentRole := currentModelRoleIndex(current, models)
+	currentRole := currentModelRoleIndex(current, models, w.selectedRole)
 	for i, model := range models {
 		label := model.Role
 		if model.Selector != "" {

@@ -117,6 +117,7 @@ func TestSchema28PreservesInFlightWarning(t *testing.T) {
 	requireStoreOK(t, s.Save(Binding{Bot: 1, Chat: -10, Thread: 11, Workspace: "/w", Session: "/w/s.jsonl", SessionID: "id", Generation: 1, Running: true}))
 	requireStoreOK(t, s.Accept(1, []byte(`{"message":{"chat":{"id":-10},"message_thread_id":11,"text":"run"}}`)))
 	requireStoreOK(t, s.Submit(1, 0))
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; PRAGMA user_version=28")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.Close())

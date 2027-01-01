@@ -339,6 +339,7 @@ var Msg = struct {
 	MigrationUnresolvedOperationPhaseSourceSession                            Message
 	MigrationNotConfirmedRuntimeStoppedBindingMigrationLockPreserved          Message
 	MigrationNotStartedCheckOmpTelegramMigrateV1Extension                     Message
+	ModelRoleNotSaved                                                         Message
 	ModelSwitched                                                             Message
 	NameOmpSessionNameTitle                                                   Message
 	RenameTelegramTopicTitle                                                  Message
@@ -944,6 +945,7 @@ var Msg = struct {
 	WorkspaceMoveNoChange:                                             message("OMP kept the session in %s. No topic binding change was made.", "OMP 保持 session 位于 %s. 话题 binding 未更改."),
 	WorkspaceMoveRequiresIdleTopic:                                    message("Workspace move requires an idle topic, an empty queue, and no active session controls.", "工作目录迁移要求当前话题空闲, 队列为空且没有正在进行的会话控制."),
 	WorkspaceMoveAlreadySubmittedCannotStop:                           message("The OMP move has already been submitted and cannot be stopped safely. Wait for confirmation; an uncertain result will not be retried automatically.", "OMP 迁移已提交, 无法安全中止. 请等待结果确认; 若结果不确定, 不会自动重试."),
+	ModelRoleNotSaved:                                                 message("Could not save the model role marker. It may be incorrect after restart.", "模型角色标记保存失败, 重启后标记可能不准确."),
 	ModelSwitched:                                                     message("Model switched to %s.", "模型已切换为 %s."),
 	NameOmpSessionNameTitle:                                           message("Name the OMP session", "命名 OMP 会话"),
 	RenameTelegramTopicTitle:                                          message("Rename the Telegram topic", "重命名 Telegram 话题"),

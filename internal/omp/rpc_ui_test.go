@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -339,6 +340,27 @@ func TestValidateArgsPreservesRPCUIOwnership(t *testing.T) {
 	if err := ValidateArgs([]string{"--model", "fixture/model", "--session-dir", "/isolated/sessions", "--no-ui"}); err != nil {
 		t.Fatal("unrelated runtime options were rejected")
 	}
+}
+
+func TestRPCUIStartupExitBeforeReaderDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger, logs := bufferedRPCLogger("json")
+		c := &Client{log: logger, stop: make(chan struct{}), done: make(chan struct{}), readDone: make(chan struct{})}
+		tracker := &startupUITracker{}
+		c.startupUI.Store(tracker)
+		// Force the supervisor's exit notification ahead of the last stdout frame.
+		c.fail(&classifiedError{kind: "process_exit", err: errors.New("exited")})
+		finished := make(chan error, 1)
+		go func() { finished <- c.finishStartupFailure(t.Context(), t.Context(), "set_ask_dialog", c.failure()) }()
+		synctest.Wait()
+		tracker.observe("SECRET", []byte(`{"method":"confirm"}`))
+		close(c.readDone)
+		close(c.done)
+		err := <-finished
+		if ClassifyError(err) != "process_exit" || !strings.Contains(logs.String(), `"pending_ui_methods":["confirm"]`) || strings.Contains(logs.String(), "SECRET") {
+			t.Fatalf("lost buffered startup diagnostics: %v, %s", err, logs.String())
+		}
+	})
 }
 
 func TestRPCUIStartupDiagnostics(t *testing.T) {

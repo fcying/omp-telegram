@@ -20,6 +20,7 @@ import (
 // Default may have no selector when native model resolution supplies it.
 type ModelRole struct {
 	Role, Selector string
+	AliasTarget    string `json:",omitempty"` // Display check only; never used to select a model.
 }
 
 // Model contains only the native model identity, not provider configuration.
@@ -83,9 +84,27 @@ func CycleRoles(ctx context.Context, cfg Config) ([]ModelRole, error) {
 		if selector == "" && role != "default" {
 			continue
 		}
-		roles = append(roles, ModelRole{Role: role, Selector: selector})
+		entry := ModelRole{Role: role, Selector: selector}
+		if strings.HasPrefix(selector, "@") {
+			entry.AliasTarget = roleAliasTarget(selector, selectors)
+		}
+		roles = append(roles, entry)
 	}
 	return roles, nil
+}
+
+// Follow plain @role references in the same settings snapshot, including roles
+// outside cycleOrder. A longer chain than the role map must contain a cycle.
+func roleAliasTarget(selector string, selectors map[string]string) string {
+	for hops := 0; strings.HasPrefix(selector, "@"); hops++ {
+		if hops >= len(selectors) {
+			return ""
+		}
+		role, _, _ := strings.Cut(selector[1:], ":")
+		selector = selectors[role]
+	}
+	identity, _, _ := strings.Cut(selector, ":")
+	return identity
 }
 
 func cycleConfigFiles(cfg Config) ([]string, error) {

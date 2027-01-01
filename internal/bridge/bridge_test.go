@@ -412,7 +412,12 @@ func TestMain(m *testing.M) {
 		case "cycleOrder":
 			value = []string{"smol", "default", "slow", "free"}
 		case "modelRoles":
-			value = map[string]string{"smol": "fixture/quick:low", "default": "fixture/safe:medium", "slow": "fixture/deep:high", "free": "fixture/free:off"}
+			defaultSelector := "fixture/safe:medium"
+			alias := os.Getenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS")
+			if alias != "" {
+				defaultSelector = "@" + alias
+			}
+			value = map[string]string{"smol": "fixture/quick:low", "default": defaultSelector, "slow": "fixture/deep:high", "free": "fixture/free:off"}
 		default:
 			os.Exit(2)
 		}
@@ -552,6 +557,9 @@ func TestMain(m *testing.M) {
 		emit(map[string]any{"type": "ready", "protocolVersion": 1, "supportedProtocolVersions": []int{1, 2}, "maxFrameBytes": 1048576, "maxReassembledFrameBytes": 67108864})
 		var streaming atomic.Bool
 		modelProvider, modelID := "fixture", "safe"
+		if resume != "" && os.Getenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL") != "" {
+			modelID = os.Getenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL")
+		}
 		usageAccount := "PRIVATE_USAGE_ACCOUNT"
 		usageAccountReads, usageFlipAfter := 0, 0
 		thinkingLevel := "medium"
@@ -1727,7 +1735,11 @@ func TestMain(m *testing.M) {
 						resp["success"] = false
 						break
 					}
-					id, ok := map[string]string{"smol": "quick", "default": "safe", "slow": "deep", "free": "free"}[strings.TrimPrefix(text, "/model @")]
+					role := strings.TrimPrefix(text, "/model @")
+					if role == "default" && os.Getenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS") == "slow" {
+						role = "slow"
+					}
+					id, ok := map[string]string{"smol": "quick", "default": "safe", "slow": "deep", "free": "free"}[role]
 					if !ok {
 						os.Exit(2)
 					}

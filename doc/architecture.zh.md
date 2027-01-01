@@ -182,7 +182,7 @@ outbox 将答案回复到原问题. worker 为当前运行时和会话最多保�
 
 启动仍是同步流程: worker 仅在 `Start` 完成协商后接管 UI 事件. 不支持在接管前阻塞 `session_start` 的对话; 协商超时后启动失败, Telegram 不会出现可操作的对话. Bridge 不自动回答. 连接后的无 root UI 不会仅因没有活动任务而拒绝.
 
-在启动接管前, reader 旁观未应答的 `ask`/`confirm`/`select`/`input`/`editor` 请求, 不消费或回答事件. 仅启动期使用的 tracker 最多保留 128 个 SHA-256 ID 键和 allowlist 方法名; `cancel.targetId` 只移除对应请求. 失败时先冻结证据, 再读取终态错误并关闭进程; 冻结期间发布的协议/传输错误优先于 deadline, 由父 deadline 触发的 teardown 取消仍保留原超时分类. 启动成功即丢弃 tracker. 只有超时且仍有 pending 证据时, 才分类为 `startup_timeout_pending_confirm` (确认优先) 或 `startup_timeout_pending_ui`; 拒绝, 协议失败, 断连及正常取消不会借用该诊断. Pending UI 是线索, 不能证明它是超时的唯一原因. Allowlist 包含原生 `form` 请求.
+在启动接管前, reader 旁观未应答的 `ask`/`confirm`/`select`/`input`/`editor` 请求, 不消费或回答事件. 仅启动期使用的 tracker 最多保留 128 个 SHA-256 ID 键和 allowlist 方法名; `cancel.targetId` 只移除对应请求. 进程退出时立即通知停止, 等有界 stdout 排空后再冻结诊断. 其他失败在清理前冻结证据, 避免清理阶段取消请求而抹掉记录. 冻结期间发布的协议/传输错误优先于 deadline, 由父 deadline 触发的 teardown 取消仍保留原超时分类. 启动成功即丢弃 tracker. 只有超时且仍有 pending 证据时, 才分类为 `startup_timeout_pending_confirm` (确认优先) 或 `startup_timeout_pending_ui`; 拒绝, 协议失败, 断连及正常取消不会借用该诊断. Pending UI 是线索, 不能证明它是超时的唯一原因. Allowlist 包含原生 `form` 请求.
 
 `rpc_startup_failed` 记录 `client_id`, `stage` (`ready`, `set_ask_dialog`, `negotiate_protocol`), 安全 `reason`, `pending_ui_count` 和 allowlist `pending_ui_methods`. Bridge 的 `runtime_start_failed` 补充对话/generation 关联, 并根据错误分类选择本地化恢复提示. 两类诊断均不包含原始 UI ID, 标题, 问题, 选项, 默认值, 输入值或 RPC 帧; 正常 context cancellation 不产生这些失败日志. 启动 deadline, 协议回退规则和 startup intent 恢复规则不变.
 
@@ -939,7 +939,7 @@ Bridge 先取得 SQLite 写预留, 再接受文件系统证明. 事务中逐路�
 
 | 控制 | 原生边界 |
 | --- | --- |
-| `/model` | 原生只读配置查询取得 `cycleOrder` 和 `modelRoles`; 选择时执行原生 `/model @role`. |
+| `/model` | 每次打开时读取 `cycleOrder` 和 `modelRoles`. 原生会话保存的角色 (包括 `/args` 选择的 `default`) 在选中时的模型与最新配置指向的模型 (沿 `@role` 引用查找) 均匹配 `get_state` 的 provider/model 时, 才优先标记. 否则仅标记唯一直接匹配项. 选择仍执行原生 `/model @role`, 直接指定模型后清除此偏好. |
 | `/model provider/model` | 调用 `set_model`, 使用原生返回身份. |
 | `/thinking` | 优先使用 `get_state.thinkingLevels`. 选择时复查模型和选项. `set_thinking_level` 后区分 `configuredThinkingLevel` 与实际 `thinkingLevel`. 仅缺少选项列表时使用旧菜单. |
 | `/fast [on\|ultra\|off]` | 通过 RPC `prompt` 提交原生 `/fast` 命令; 要求明确 `agentInvoked=false`. 裸 `/fast` 直接切换, 不弹选择器. |
@@ -990,7 +990,9 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 
 ### Schema 与迁移边界
 
-`PRAGMA user_version` 当前为 **29**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-28 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用, 版本 29 区分任务提交和控制操作. 仅支持 schema 28 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
+`PRAGMA user_version` 当前为 **30**, 与应用版本独立变化. 新空库在一个事务中创建 schema, 索引和版本号. 版本 1-29 按内置迁移链升级; 版本 19 增加持久化上下文迁移, 版本 20 增加全局界面语言单例, 版本 21 增加用于自动命名条件后缀的 Topic 标题记录, 版本 22 增加独立 progress/header 交付, 版本 23 增加 header 可编辑性, 版本 24 增加持久化完成快捷动作和后续输入请求 metadata, 版本 27 增加原生 session 自动命名 pending 标记, 版本 28 增加对话级参数选择表, 不论对话级模式是否启用, 版本 29 区分任务提交和控制操作. 仅支持 schema 29 的旧二进制无法打开已升级的数据库. 已有内容但没有版本的数据库, 负版本和未来版本均拒绝打开. Schema 迁移, session ID 回填和在途状态整理在同一事务中提交.
+
+版本 30 新增原生会话的模型角色标记. 已有会话不补填标记. 运行中的绑定和代次只用于校验写入权限. 切换或移除绑定不清除标记. 已验证的移动操作在同一事务内迁移标记, 删除会话时只清理确认删除的路径. 恢复只读取显示偏好, 不覆盖模型. 标记写入失败不会撤销已确认的原生模型切换.
 
 | 表 | 身份与保留内容 | 职责 |
 | --- | --- | --- |
@@ -1000,6 +1002,7 @@ Status 字段投影见前文 progress 与最终回复章节. 详细 `/status` �
 | `migrations` | `(bot,chat,thread)` 和唯一操作 ID; 不可变源/配置, 阶段/错误, 源摘要 entry/hash, 可选候选身份, 原始 inbox | 持久迁移锁与显式恢复证据; 不保存摘要副本或 PID, 不自动过期 |
 | `history` | Bot/对话, workspace, session 路径, generation | 旧 binding 快照, 不是原生 session 索引或对话 transcript |
 | `session_favorites` | `(bot,chat,thread,workspace,session_id)` | 当前对话收藏的原生 session identity |
+| `session_model_roles` | `(bot,session_id,session)`; 已确认的角色名, provider 和模型 ID | 跨话题保留的会话显示偏好, 按完整原生 ID 和精确文件路径隔离 |
 | `omp_args_selection` | 单行预设索引和参数指纹 | 全局启动预设选择, 不保存原始参数 |
 | `omp_topic_args_selection` | `(bot,chat,thread)`; 预设索引和参数指纹 | 可选的对话级启动预设选择, 不依赖会话绑定 |
 | `interface_language` | 单行 `id=1`, 语言为 `en` 或 `zh` | 全局 Bridge 界面语言; 没有记录时使用英文 |

@@ -465,7 +465,10 @@ func (c *Client) failure() error {
 }
 
 func (c *Client) fail(err error) {
-	if tracker := c.startupUI.Load(); tracker != nil {
+	// Wait can beat the reader to a child's last buffered UI frames. Signal
+	// stop immediately, but let the reader finish collecting exit diagnostics.
+	tracker := c.startupUI.Load()
+	if tracker != nil && ClassifyError(err) != "process_exit" {
 		tracker.finish()
 	}
 	c.failureStop.Store(true)
