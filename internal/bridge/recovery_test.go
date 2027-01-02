@@ -695,6 +695,59 @@ func TestDaemonRecoveryMissingSessionAfterStartupReportsOnce(t *testing.T) {
 	}
 }
 
+func TestDaemonRecoveryRestoresArgsDefaultRoleWithoutSwitchingModel(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+	d := newRecoveryDaemon(t, 1)
+	d.command(11, "/new "+t.TempDir())
+	before := d.binding(11)
+	d.stop()
+	d.cfg.OMPArgs = [][]string{{}, {"--config", testConfigOverlay(t)}}
+	d.start()
+	d.command(11, "/args 2")
+	waitFor(t, func() bool { return d.fake.has(11, "Applied OMP argument preset 2") })
+	d.stop()
+	// OMP restores the concrete model. Reapplying @default would fail.
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "deep")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", "model_role")
+	d.start()
+	d.command(11, "/model")
+	waitFor(t, func() bool { return d.fake.has(11, "* default - @slow") })
+	if !d.fake.has(11, "Current model: fixture/deep") || !sameBindingIdentity(before, d.binding(11)) {
+		t.Fatal("recovery changed the model or session instead of restoring the role marker")
+	}
+}
+
+func TestModelRoleSurvivesTopicDeletionAndResumeElsewhere(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_SESSION_ROOT", t.TempDir())
+	d := newRecoveryDaemon(t, 1)
+	d.command(11, "/new "+t.TempDir())
+	original := d.binding(11)
+	d.stop()
+	d.cfg.OMPArgs = [][]string{{}, {"--config", testConfigOverlay(t)}}
+	d.start()
+	d.command(11, "/args 2")
+	waitFor(t, func() bool { return d.fake.has(11, "Applied OMP argument preset 2") })
+	d.command(11, "/close")
+	waitFor(t, func() bool { return !d.binding(11).Running })
+	removed, err := d.db.DeleteClosedBinding(original.Bot, original.Chat, original.Thread, original.Generation)
+	requireStoreOK(t, err)
+	if !removed {
+		t.Fatal("old topic binding was not removed")
+	}
+	d.stop()
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "deep")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", "model_role")
+	d.start()
+	d.command(22, "/resume "+original.SessionID)
+	d.command(22, "/model")
+	waitFor(t, func() bool { return d.fake.has(22, "* default - @slow") })
+	if d.binding(22).Session != original.Session || !d.fake.has(22, "Current model: fixture/deep") {
+		t.Fatal("the new topic did not recover the original session and resolved model")
+	}
+}
+
 func TestDaemonRecoveryStartsProcessesOnlyOnDemand(t *testing.T) {
 	starts := filepath.Join(t.TempDir(), "starts.jsonl")
 	sessions := t.TempDir()

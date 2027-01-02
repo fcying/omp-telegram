@@ -106,6 +106,11 @@ func (c *Client) discardStartupUI() {
 }
 
 func (c *Client) finishStartupFailure(parent, startup context.Context, stage string, cause error) error {
+	// Only an already-exited process can be drained before freezing. For a
+	// timeout, freeze first so cancellation during cleanup cannot erase evidence.
+	if ClassifyError(cause) == "process_exit" {
+		<-c.readDone // The supervisor bounds stdout drain even for inherited pipes.
+	}
 	snapshot := c.releaseStartupUI()
 	// A terminal protocol/transport error takes precedence over a racing timeout.
 	c.mu.Lock()

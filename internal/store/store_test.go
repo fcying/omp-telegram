@@ -38,8 +38,15 @@ func requireNoActivityTable(t *testing.T, s *Store) {
 	}
 }
 
+func restoreSchema29(t *testing.T, s *Store) {
+	t.Helper()
+	_, err := s.DB.Exec(`DROP TABLE session_model_roles; PRAGMA user_version=29;`)
+	requireStoreOK(t, err)
+}
+
 func restoreProgressSchema24(t *testing.T, s *Store) {
 	t.Helper()
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec(`ALTER TABLE inbox DROP COLUMN task_submission;
 DROP TABLE omp_topic_args_selection;
 ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
@@ -52,6 +59,7 @@ ALTER TABLE progress_messages DROP COLUMN last_outbox_id;`)
 
 func restoreLegacyProgressSchema(t *testing.T, s *Store) {
 	t.Helper()
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec(`ALTER TABLE inbox DROP COLUMN task_submission;
 DROP TABLE omp_topic_args_selection;
 ALTER TABLE bindings DROP COLUMN auto_session_name_pending;
@@ -66,6 +74,95 @@ ALTER TABLE outbox DROP COLUMN message_id;
 ALTER TABLE outbox DROP COLUMN header_pending;
 ALTER TABLE outbox DROP COLUMN header_editable;`)
 	requireStoreOK(t, err)
+}
+
+func TestBindingModelRoleUpgradeAndReplacement(t *testing.T) {
+	dir := t.TempDir()
+	s := openTestStore(t, dir)
+	b := Binding{Bot: 1, Chat: -2, Thread: 3, Generation: 1, Running: true, Workspace: "/work", Session: "/sessions/a.jsonl", SessionID: "a"}
+	requireStoreOK(t, s.Save(b))
+	restoreSchema29(t, s)
+	requireStoreOK(t, s.Close())
+	s = openTestStore(t, dir)
+	check := func(binding Binding, want ModelRoleSelection) {
+		t.Helper()
+		got, err := s.ModelRole(binding)
+		requireStoreOK(t, err)
+		if got != want {
+			t.Fatalf("saved role = %+v, want %+v", got, want)
+		}
+	}
+	empty := ModelRoleSelection{}
+	selected := ModelRoleSelection{Role: "default", Provider: "fixture", ModelID: "deep"}
+	check(b, empty)
+	requireStoreOK(t, s.SetModelRole(b, selected))
+	peer := b
+	peer.Thread++
+	requireStoreOK(t, s.Save(peer))
+	check(peer, selected)
+	otherBot := b
+	otherBot.Bot++
+	check(otherBot, empty)
+	next := b
+	next.Generation++
+	requireStoreOK(t, s.Save(next))
+	check(next, selected)
+	err := s.SetModelRole(b, empty)
+	if !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("stale clear: %v", err)
+	}
+	check(next, selected)
+	other := next
+	other.Session = "/other/a.jsonl"
+	requireStoreOK(t, s.Save(other))
+	check(other, empty)
+	err = s.SetModelRole(next, empty)
+	if !errors.Is(err, ErrStaleBinding) {
+		t.Fatalf("old path changed the new selection: %v", err)
+	}
+	manual := ModelRoleSelection{Role: "slow", Provider: "fixture", ModelID: "deep"}
+	requireStoreOK(t, s.SetModelRole(other, manual))
+	requireStoreOK(t, s.Save(next))
+	check(next, selected)
+	check(other, manual)
+	otherID := next
+	otherID.SessionID = "another"
+	check(otherID, empty)
+	requireStoreOK(t, s.SetModelRole(next, empty))
+	check(peer, empty)
+	check(other, manual)
+}
+
+func TestSessionRoleCleanupAfterBindingRemoval(t *testing.T) {
+	s := openTestStore(t, t.TempDir())
+	b := Binding{Bot: 1, Chat: -2, Thread: 3, Generation: 1, Running: true, Workspace: "/w", Session: "/a.jsonl", SessionID: "abc"}
+	selected := ModelRoleSelection{Role: "default", Provider: "fixture", ModelID: "deep"}
+	other := b
+	other.Session = "/copy/a.jsonl"
+	for _, binding := range []Binding{b, other} {
+		requireStoreOK(t, s.Save(binding))
+		requireStoreOK(t, s.SetModelRole(binding, selected))
+		requireStoreOK(t, s.SetRunning(binding, false))
+		removed, err := s.DeleteClosedBinding(binding.Bot, binding.Chat, binding.Thread, binding.Generation)
+		requireStoreOK(t, err)
+		if !removed {
+			t.Fatal("closed binding was not removed")
+		}
+	}
+	paths, err := s.SessionReferencePaths(t.Context(), b.Bot, "ABC", b.Session)
+	requireStoreOK(t, err)
+	if !slices.Contains(paths, b.Session) || !slices.Contains(paths, other.Session) {
+		t.Fatal("role-only paths not considered for verified deletion")
+	}
+	_, err = s.DeleteSessionReferences(b.Bot, "ABC", []string{b.Session})
+	requireStoreOK(t, err)
+	deleted, err := s.ModelRole(b)
+	requireStoreOK(t, err)
+	preserved, err := s.ModelRole(other)
+	requireStoreOK(t, err)
+	if deleted != (ModelRoleSelection{}) || preserved != selected {
+		t.Fatalf("session cleanup crossed file boundaries: deleted=%+v preserved=%+v", deleted, preserved)
+	}
 }
 
 func TestSchemaVersionSurvivesReopen(t *testing.T) {
@@ -112,6 +209,7 @@ func TestSchemaVersionSurvivesReopen(t *testing.T) {
 func TestTopicArgsSelectionMigratesAndInheritsOnlyMissingChoices(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; PRAGMA user_version=27")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.SetOMPArgsSelection(2, "original", 3))
@@ -161,6 +259,7 @@ func TestTopicArgsSelectionMigratesAndInheritsOnlyMissingChoices(t *testing.T) {
 func TestTopicArgsSelectionMigrationRejectsConflictingTable(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
+	restoreSchema29(t, s)
 	const conflictingTable = "CREATE TABLE omp_topic_args_selection(bot INTEGER,chat INTEGER,thread INTEGER,preset_index INTEGER)"
 	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; " + conflictingTable + `;
 INSERT INTO omp_topic_args_selection VALUES(99,-10,22,2);
@@ -2838,7 +2937,16 @@ func TestMoveBindingUpdatesWorkspaceSessionHistoryAndFavorite(t *testing.T) {
 	requireStoreOK(t, s.SetPinnedSession(previous.Bot, previous.Chat, previous.Thread, previous.Workspace, previous.SessionID, true))
 	next := previous
 	next.Workspace, next.Session, next.Generation, next.LastUsedAt = "/workspace/new", "/sessions/new/old.jsonl", 5, 11
+	selected := ModelRoleSelection{Role: "default", Provider: "fixture", ModelID: "deep"}
+	requireStoreOK(t, s.SetModelRole(previous, selected))
 	requireStoreOK(t, s.MoveBinding(previous, next))
+	oldRole, err := s.ModelRole(previous)
+	requireStoreOK(t, err)
+	newRole, err := s.ModelRole(next)
+	requireStoreOK(t, err)
+	if oldRole != (ModelRoleSelection{}) || newRole != selected {
+		t.Fatalf("move roles: old=%+v new=%+v", oldRole, newRole)
+	}
 	got, err := s.Binding(next.Bot, next.Chat, next.Thread)
 	requireStoreOK(t, err)
 	if got != next {

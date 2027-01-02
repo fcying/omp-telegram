@@ -312,6 +312,7 @@ type worker struct {
 	sessionRuntimeActive   atomic.Bool
 	sessionRuntimeStarting atomic.Bool
 	launchArgs             []string
+	selectedRole           confirmedModelRole
 	configuredThinking     string
 	plan                   planGuard
 	modelFallbackNoticeID  uint64
@@ -1658,6 +1659,7 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 	w.client = client
 	w.launchArgs = args
 	w.resetProviderUsage(args)
+	w.selectedRole = confirmedModelRole{}
 	w.configuredThinking = ""
 	w.runtime = runtimeConnected
 	w.resumeFailed = false
@@ -1696,6 +1698,7 @@ func (w *worker) runtimeStopped() {
 	w.commitPendingReplyStatus()
 	w.cancelProgressNative()
 	w.invalidateResearchSettlement()
+	w.selectedRole = confirmedModelRole{}
 	w.configuredThinking = ""
 	w.statusReleaseClientID = 0
 	w.research.known, w.research.enabled = false, false
@@ -3411,9 +3414,10 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.OmpSessionUnavailableAlreadyUseAnotherConversation)
 	}
+	var defaultModel omp.Model
 	if w.argsResuming {
 		ctx, cancel = context.WithTimeout(w.ctx, 30*time.Second)
-		_, info.Thinking, e = c.SetModelRole(ctx, "default")
+		defaultModel, info.Thinking, e = c.SetModelRole(ctx, "default")
 		cancel()
 		if e != nil {
 			w.closeFailedStart()
@@ -3462,6 +3466,14 @@ func (w *worker) startInternalWithArgs(resume bool, target, expectedCWD string, 
 	if !planReady {
 		w.closeFailedStart()
 		return w.tr(i18n.Msg.FailedReadSessionState)
+	}
+	if w.argsResuming {
+		saved := w.saveModelRole(confirmedModelRole{name: "default", model: defaultModel})
+		if !saved {
+			w.say(w.tr(i18n.Msg.ModelRoleNotSaved))
+		}
+	} else if resume {
+		w.restoreModelRole()
 	}
 	w.configuredThinking = configuredThinking
 	w.startIntent = nil

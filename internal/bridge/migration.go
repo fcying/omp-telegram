@@ -500,6 +500,10 @@ func (w *worker) commitMigration(info omp.SessionInfo, planSnapshot omp.PlanSnap
 		return
 	}
 	w.binding = target
+	w.selectedRole = confirmedModelRole{}
+	if run.old {
+		w.restoreModelRole()
+	}
 	w.configuredThinking = m.Thinking
 	w.migration, w.migrationRun = nil, nil
 	if w.migrationCancel != nil {

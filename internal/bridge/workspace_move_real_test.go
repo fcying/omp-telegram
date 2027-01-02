@@ -14,7 +14,7 @@ import (
 	"omp-telegram/internal/telegram"
 )
 
-func TestRealOMPWorkspaceMoveUpdatesTopicBinding(t *testing.T) {
+func TestRealOMPWorkspaceMoveCompatibility(t *testing.T) {
 	binary := realOMPBinary(t)
 	root, err := filepath.Abs(t.TempDir())
 	requireStoreOK(t, err)
@@ -37,9 +37,12 @@ func TestRealOMPWorkspaceMoveUpdatesTopicBinding(t *testing.T) {
 		"HOME", "PI_CODING_AGENT_DIR", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PATH",
 	}, nil)
 	requireStoreOK(t, err)
+	// Keep background discovery and cross-instance agents out of this isolated move.
+	nativeConfig := filepath.Join(root, "native.yml")
+	requireStoreOK(t, os.WriteFile(nativeConfig, []byte(`{"prewalk":{"enabled":false},"task":{"crossInstance":false}}`), 0600))
 	args := []string{
 		"--session-dir", dirs["sessions"], "--model", "openai/gpt-4o", "--no-title",
-		"--no-extensions", "--no-skills", "--no-rules", "--no-lsp",
+		"--config", nativeConfig, "--no-tools", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-ui",
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	db, err := store.Open(dirs["data"])
@@ -67,6 +70,11 @@ func TestRealOMPWorkspaceMoveUpdatesTopicBinding(t *testing.T) {
 	}
 	nativeCatalogReady(t, w)
 	before := w.binding
+	marker := confirmedModelRole{name: "default", model: omp.Model{Provider: "openai", ID: "gpt-4o"}}
+	savedMarker := w.saveModelRole(marker)
+	if !savedMarker {
+		t.Fatal("failed to record the original session role")
+	}
 	requireStoreOK(t, os.Rename(oldWorkspace, newWorkspace))
 
 	nativeInput(t, w, 2, "/move "+newWorkspace, false)
@@ -79,6 +87,15 @@ func TestRealOMPWorkspaceMoveUpdatesTopicBinding(t *testing.T) {
 		saved.Workspace != newWorkspace || nativeInfo.ID != before.SessionID || nativeInfo.CWD != newWorkspace || nativeInfo.File != saved.Session {
 		t.Fatalf("real OMP move did not reconcile the topic binding: saved=%+v runtime=%+v err=%v", saved, nativeInfo, err)
 	}
+	if w.selectedRole != marker {
+		t.Fatal("/move lost the live role marker")
+	}
+	w.selectedRole = confirmedModelRole{}
+	w.restoreModelRole()
+	if w.selectedRole != marker {
+		t.Fatal("/move lost the session's saved role marker")
+	}
+	t.Logf("native /move kept session ID and role marker; file path changed: %t", before.Session != saved.Session)
 }
 
 func sameBindingIdentityExceptGeneration(left, right store.Binding) bool {

@@ -19,7 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 29
+const schemaVersion = 30
 const messageCleanupBatchSize = 1000
 const pendingIDQueryBatchSize = 500
 
@@ -513,6 +513,16 @@ preset_index INTEGER NOT NULL CHECK(preset_index>=1),args_fingerprint TEXT NOT N
 		// their existing restart warning on the first open after upgrade.
 		_, e = tx.Exec(`ALTER TABLE inbox ADD COLUMN task_submission INTEGER NOT NULL DEFAULT 0 CHECK(task_submission IN (0,1));
 UPDATE inbox SET task_submission=1 WHERE state='submitted';`)
+		if e != nil {
+			return e
+		}
+		version = 29
+	}
+	if version == 29 {
+		_, e = tx.Exec(`CREATE TABLE session_model_roles(
+ bot INTEGER NOT NULL, session_id TEXT NOT NULL COLLATE NOCASE, session TEXT NOT NULL,
+ model_role TEXT NOT NULL, provider TEXT NOT NULL, model_id TEXT NOT NULL,
+ PRIMARY KEY(bot,session_id,session))`)
 		if e != nil {
 			return e
 		}
@@ -1077,6 +1087,55 @@ func scanBinding(scanner interface{ Scan(...any) error }) (Binding, error) {
 	return b, err
 }
 
+// ModelRoleSelection is display metadata, not a request to configure OMP.
+// The native ID and path identify the session, even after its last topic is deleted.
+type ModelRoleSelection struct {
+	Role, Provider, ModelID string
+}
+
+func (s *Store) ModelRole(b Binding) (ModelRoleSelection, error) {
+	var selected ModelRoleSelection
+	err := s.DB.QueryRow(`SELECT model_role,provider,model_id FROM session_model_roles
+ WHERE bot=? AND session_id=? AND session=?`, b.Bot, b.SessionID, b.Session).Scan(&selected.Role, &selected.Provider, &selected.ModelID)
+	if err == sql.ErrNoRows {
+		return ModelRoleSelection{}, nil
+	}
+	return selected, err
+}
+
+// The running binding authorizes a write but does not own the marker. A direct
+// model selection (zero value) clears it for all future resumes of this session.
+func (s *Store) SetModelRole(b Binding, selected ModelRoleSelection) error {
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var current bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM bindings
+ WHERE bot=? AND chat=? AND thread=? AND generation=? AND session=? AND session_id=? AND running=1
+ AND session<>'' AND session_id<>'' AND NOT EXISTS (SELECT 1 FROM migrations WHERE bot=? AND chat=? AND thread=?))`,
+		b.Bot, b.Chat, b.Thread, b.Generation, b.Session, b.SessionID, b.Bot, b.Chat, b.Thread).Scan(&current)
+	if err != nil {
+		return err
+	}
+	if !current {
+		return ErrStaleBinding
+	}
+	if selected == (ModelRoleSelection{}) {
+		_, err = tx.Exec(`DELETE FROM session_model_roles WHERE bot=? AND session_id=? AND session=?`, b.Bot, b.SessionID, b.Session)
+	} else {
+		_, err = tx.Exec(`INSERT INTO session_model_roles(bot,session_id,session,model_role,provider,model_id)
+ VALUES(?,?,?,?,?,?) ON CONFLICT(bot,session_id,session) DO UPDATE SET
+ model_role=excluded.model_role,provider=excluded.provider,model_id=excluded.model_id`,
+			b.Bot, b.SessionID, b.Session, selected.Role, selected.Provider, selected.ModelID)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ConsumeAutoSessionName claims the current binding's one-shot naming eligibility.
 func (s *Store) ConsumeAutoSessionName(b Binding) (bool, error) {
 	if !b.AutoSessionNamePending {
@@ -1150,7 +1209,8 @@ func checkSessionReferencePath(row *sql.Row) error {
 func (s *Store) SessionReferencePaths(ctx context.Context, bot int64, sessionID, sessionFile string) ([]string, error) {
 	suffix := string(filepath.Separator) + filepath.Base(sessionFile)
 	rows, err := s.DB.QueryContext(ctx, `SELECT session FROM bindings WHERE bot=? AND session_id=? COLLATE NOCASE
-UNION SELECT session FROM history WHERE bot=? AND substr(session, -length(?))=? COLLATE NOCASE`, bot, sessionID, bot, suffix, suffix)
+UNION SELECT session FROM session_model_roles WHERE bot=? AND session_id=?
+UNION SELECT session FROM history WHERE bot=? AND substr(session, -length(?))=? COLLATE NOCASE`, bot, sessionID, bot, sessionID, bot, suffix, suffix)
 	if err != nil {
 		return nil, err
 	}
@@ -1353,6 +1413,10 @@ func removeSessionReferences(ctx context.Context, tx *sql.Tx, bot int64, session
 	if _, err := tx.ExecContext(ctx, cleanupSessionFilesCTE+`DELETE FROM history WHERE bot=?2 AND session IN (SELECT path FROM files)`, paths, bot); err != nil {
 		return 0, err
 	}
+	_, err := tx.ExecContext(ctx, cleanupSessionFilesCTE+`DELETE FROM session_model_roles WHERE bot=?2 AND session_id=?3 AND session IN (SELECT path FROM files)`, paths, bot, sessionID)
+	if err != nil {
+		return 0, err
+	}
 	result, err := tx.ExecContext(ctx, cleanupSessionFilesCTE+`DELETE FROM bindings WHERE bot=?2 AND session_id=?3 COLLATE NOCASE AND session IN (SELECT path FROM files)`, paths, bot, sessionID)
 	if err != nil {
 		return 0, err
@@ -1468,6 +1532,18 @@ func (s *Store) MoveBinding(previous, next Binding) error {
 	}
 	if err = carryPlan(tx, previous.Generation, next); err != nil {
 		return err
+	}
+	if previous.Session != next.Session {
+		// A historical record at the destination must not override the moved session.
+		_, err = tx.Exec(`DELETE FROM session_model_roles WHERE bot=? AND session_id=? AND session=?`, next.Bot, next.SessionID, next.Session)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE session_model_roles SET session=? WHERE bot=? AND session_id=? AND session=?`,
+			next.Session, previous.Bot, previous.SessionID, previous.Session)
+		if err != nil {
+			return err
+		}
 	}
 	if _, err = tx.Exec(`INSERT INTO session_favorites(bot,chat,thread,workspace,session_id)
 SELECT bot,chat,thread,?,session_id FROM session_favorites WHERE bot=? AND chat=? AND thread=? AND workspace=? AND session_id=? COLLATE NOCASE

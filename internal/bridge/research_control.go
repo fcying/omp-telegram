@@ -360,6 +360,7 @@ func (w *worker) researchControlFinished(result operationResult) {
 		// A closed binding only borrows a process to disable research. Its
 		// Plan marker belongs to the next explicit resume, not this control.
 		if c.coldStart && w.binding.Running {
+			w.restoreModelRole()
 			if !w.initRuntimePlan(info.PlanSnapshot, true) {
 				w.researchControlFailed(c)
 				return

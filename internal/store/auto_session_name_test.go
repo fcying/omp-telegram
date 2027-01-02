@@ -198,6 +198,7 @@ func TestAutoSessionNameSchema26UpgradeDoesNotGrantEligibility(t *testing.T) {
 	b := autoSessionNameBinding()
 	b.AutoSessionNamePending = false
 	requireStoreOK(t, s.Save(b))
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; ALTER TABLE bindings DROP COLUMN auto_session_name_pending; PRAGMA user_version=26")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.Close())

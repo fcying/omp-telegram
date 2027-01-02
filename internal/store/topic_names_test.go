@@ -312,6 +312,7 @@ func TestExplicitTopicNameSurvivesSchemaUpgradeAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	s := openTestStore(t, dir)
 	requireStoreOK(t, s.ObserveTopicName(1, 2, 3, "existing title"))
+	restoreSchema29(t, s)
 	_, err := s.DB.Exec("ALTER TABLE inbox DROP COLUMN task_submission; DROP TABLE omp_topic_args_selection; ALTER TABLE bindings DROP COLUMN auto_session_name_pending; ALTER TABLE topic_names DROP COLUMN explicit; PRAGMA user_version=25")
 	requireStoreOK(t, err)
 	requireStoreOK(t, s.Close())

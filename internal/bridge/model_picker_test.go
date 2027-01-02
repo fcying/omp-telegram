@@ -136,6 +136,143 @@ func TestModelPickerUsesCycleRolesAndOwner(t *testing.T) {
 	assertSettingsMenuNeverInterrupted(t, f, messageID)
 }
 
+func TestModelPickerMarksSelectedAliasAfterArgsSwitch(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	w, f, command := setupWorkspaceWorker(t)
+	presets := [][]string{{}, {"--config", testConfigOverlay(t)}}
+	configureTestArgPresets(w.b, presets, strings.Repeat("2", 64), 1)
+	command("/new " + t.TempDir())
+	command("/args 2")
+	requireArgsSelection(t, w.b, 2)
+	checkPicker := func(want string) {
+		t.Helper()
+		command("/model")
+		text, _ := pickerView(t, f)
+		if !strings.Contains(text, "Current model: fixture/deep") || !strings.Contains(text, "* "+want) || strings.Count(text, "* ") != 1 {
+			t.Fatalf("expected only %q marked for fixture/deep: %q", want, text)
+		}
+	}
+	choose := func(index int) {
+		t.Helper()
+		buttons := pickerButtons(t, f)
+		clickKeyboard(w, 7, buttons[index]["callback_data"].(string))
+	}
+	checkPicker("default - @slow")
+	choose(4)
+	// Only the next config query sees this edit. The running OMP still uses deep.
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "smol")
+	checkPicker("slow - fixture/deep:high")
+	choose(4)
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	checkPicker("default - @slow")
+	choose(2) // Explicitly select the target, without changing the model.
+	checkPicker("slow - fixture/deep:high")
+	choose(1)
+	checkPicker("default - @slow")
+	choose(4) // Cancel, then select the same model without a role.
+	command("/model fixture/deep")
+	checkPicker("slow - fixture/deep:high")
+	assertPickerModel(t, w, "fixture", "deep")
+}
+
+func TestModelPickerRoleSurvivesIdleRelease(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "deep")
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	command("/model")
+	clickKeyboard(w, 7, pickerButtons(t, f)[1]["callback_data"].(string))
+	checkResume := func(want string) {
+		t.Helper()
+		w.releaseRuntime(true)
+		command("/model")
+		text, _ := pickerView(t, f)
+		if !strings.Contains(text, "* "+want) || strings.Count(text, "* ") != 1 {
+			t.Fatalf("restored menu: %q, want %s", text, want)
+		}
+		clickKeyboard(w, 7, pickerButtons(t, f)[4]["callback_data"].(string))
+	}
+	checkResume("default - @slow")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "smol")
+	checkResume("slow - fixture/deep:high")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	checkResume("default - @slow")
+	command("/model fixture/deep")
+	checkResume("slow - fixture/deep:high")
+	command("/model")
+	clickKeyboard(w, 7, pickerButtons(t, f)[1]["callback_data"].(string))
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "quick")
+	checkResume("smol - fixture/quick:low")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "deep")
+	checkResume("slow - fixture/deep:high")
+}
+
+func TestModelPickerRoleFollowsSessionNotTopic(t *testing.T) {
+	t.Setenv("OMP_TELEGRAM_FIXTURE_DEFAULT_ALIAS", "slow")
+	t.Setenv("OMP_TELEGRAM_FIXTURE_RESTORED_MODEL", "deep")
+	w, f, command := setupWorkspaceWorker(t)
+	workspace := t.TempDir()
+	command("/new " + workspace)
+	first := w.binding.SessionID
+	command("/model")
+	clickKeyboard(w, 7, pickerButtons(t, f)[1]["callback_data"].(string))
+	command("/close")
+	command("/new " + workspace)
+	second := w.binding.SessionID
+	command("/model")
+	clickKeyboard(w, 7, pickerButtons(t, f)[2]["callback_data"].(string))
+	for _, tc := range []struct{ id, want string }{{first, "* default - @slow"}, {second, "* slow - fixture/deep:high"}} {
+		command("/close")
+		command("/resume " + tc.id)
+		command("/model")
+		text, _ := pickerView(t, f)
+		if w.binding.SessionID != tc.id || !strings.Contains(text, tc.want) || strings.Count(text, "* ") != 1 {
+			t.Fatalf("restored menu: %q, want %s", text, tc.want)
+		}
+		clickKeyboard(w, 7, pickerButtons(t, f)[4]["callback_data"].(string))
+	}
+}
+
+func TestModelPickerRoleSaveFailureReportsConfirmedSwitch(t *testing.T) {
+	w, f, command := setupWorkspaceWorker(t)
+	command("/new " + t.TempDir())
+	_, err := w.b.db.DB.Exec(`CREATE TRIGGER reject_marker BEFORE INSERT ON session_model_roles BEGIN SELECT RAISE(ABORT,'PRIVATE'); END`)
+	requireStoreOK(t, err)
+	command("/model")
+	id := f.messageCount()
+	clickKeyboard(w, 7, pickerButtons(t, f)[2]["callback_data"].(string))
+	text := settingsMenuResult(t, f, id)
+	if !strings.Contains(text, "fixture/deep") || !strings.Contains(text, w.tr(i18n.Msg.ModelRoleNotSaved)) || strings.Contains(text, "PRIVATE") {
+		t.Fatalf("incorrect switch result: %q", text)
+	}
+	assertPickerModel(t, w, "fixture", "deep")
+}
+
+func TestModelPickerRequiresMatchingRoleAndModel(t *testing.T) {
+	deep := omp.Model{Provider: "fixture", ID: "deep"}
+	quick := omp.Model{Provider: "fixture", ID: "quick"}
+	selected := confirmedModelRole{name: "default", model: deep}
+	roles := []omp.ModelRole{
+		{Role: "default", Selector: "fixture/safe:high"},
+		{Role: "slow", Selector: "fixture/deep:high"},
+		{Role: "smol", Selector: "fixture/quick:low"},
+	}
+	if currentModelRoleIndex(deep, roles, selected) != 1 {
+		t.Fatal("edited default hid the actual slow model")
+	}
+	if currentModelRoleIndex(quick, roles, selected) != 2 {
+		t.Fatal("runtime model change retained the old role")
+	}
+	roles = append(roles, omp.ModelRole{Role: "other", Selector: "fixture/deep:low"})
+	if currentModelRoleIndex(deep, roles, selected) != -1 {
+		t.Fatal("ambiguous direct matches must not mark a role")
+	}
+	roles = append(roles[1:], omp.ModelRole{Role: "default", Selector: "fixture/deep:high"})
+	if currentModelRoleIndex(deep, roles, selected) != 3 {
+		t.Fatal("duplicate matches hid a confirmed matching role")
+	}
+}
+
 func TestModelPickerRejectsUnavailableSelection(t *testing.T) {
 	for _, scenario := range []string{"generation", "busy", "compacting", "finishing", "queued", "exporting"} {
 		t.Run(scenario, func(t *testing.T) {
