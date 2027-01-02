@@ -50,8 +50,9 @@ func TestThinkingPickerAdvertisedSelectorsAndAuto(t *testing.T) {
 	}
 	assertThinkingLevel(t, w, "medium")
 	command("/status")
-	if got := nativeOutputs(t, w); !strings.Contains(got, "Thinking: auto\n") {
-		t.Fatalf("status lost the configured selector: %q", got)
+	configured := statusFields(nativeOutputs(t, w))["Thinking"]
+	if configured != "auto" {
+		t.Fatalf("status reported Thinking %q, want the configured selector auto", configured)
 	}
 	w.b.setLanguage(i18n.Chinese)
 	command("/thinking")

@@ -152,7 +152,7 @@ func TestIdleArgsSwitchResumesSameSessionAndLeavesPeersAlone(t *testing.T) {
 			requireArgsSelection(t, w.b, 2)
 			peerConfig := two
 			if tc.perTopic {
-				if !strings.Contains(w.statusArgsPreset(), "next start: 2") || !strings.Contains(peer.statusArgsPreset(), "next start: 1") {
+				if !strings.Contains(w.statusArgsPreset(), "Next args: 2") || !strings.Contains(peer.statusArgsPreset(), "Next args: 1") {
 					t.Fatal("status did not report independent choices")
 				}
 				peerConfig = one

@@ -1224,6 +1224,22 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 				return
 			}
 			if scenario == "commands" {
+				checkStatus := func(id int64, want string) {
+					t.Helper()
+					before := nativeOutputs(t, w)
+					input(id, "/status")
+					until(func() bool { return done(id) && !w.controlInProgress() })
+					reply := strings.TrimPrefix(nativeOutputs(t, w), before)
+					fields := statusFields(reply)
+					state, _, _ := strings.Cut(fields["Goal"], " (")
+					if fields["Todo"] != "0" {
+						t.Fatal("expected an empty todo list in a fresh native session")
+					}
+					if state != want || strings.Contains(reply, "original") {
+						t.Fatalf("unexpected /status goal summary, expected %s", want)
+					}
+				}
+				checkStatus(10, "off")
 				// With RPC continuation disabled, seed an active idle goal and
 				// restore it between commands after the bridge's automatic pause.
 				readGoal := func() *nativeGoal {
@@ -1239,6 +1255,7 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 				_, err := w.client.Call(ctx, "goal", map[string]any{"op": "create", "objective": "original"})
 				requireStoreOK(t, err)
 				old := readGoal()
+				checkStatus(11, "Active")
 				for i, command := range []string{"budget 5000", "budget off", "pause", "set replacement"} {
 					if i != 0 {
 						_, err = w.client.Call(ctx, "goal", map[string]any{"op": "resume"})
@@ -1250,6 +1267,9 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 					g := readGoal()
 					if g.Status != "paused" {
 						t.Fatalf("%s left an active objective after releasing the queue", command)
+					}
+					if i == 0 {
+						checkStatus(12, "Paused")
 					}
 					if command == "set replacement" {
 						if g.ID == old.ID || g.Objective != "replacement" || harness.count() != 1 || researchBody(t, w, id) != "replacement answer" {

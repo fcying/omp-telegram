@@ -452,10 +452,10 @@ func TestManagedFollowupDoesNotDisplacePreflight(t *testing.T) {
 }
 
 func TestLoopSnapshotDoesNotExposeCondition(t *testing.T) {
-	var state statusState
+	var state detailedStatusState
 	err := json.Unmarshal([]byte(`{"loop":{"state":"running","limit":{"kind":"iterations","remaining":3},"condition":{"command":"private"}}}`), &state)
 	requireStoreOK(t, err)
-	status := formatStatus(i18n.English, state, "workspace", "session", "", 1)
+	status := formatRuntimeStatus(i18n.English, state, "workspace", "session", "", 1, 0, true)
 	if !strings.Contains(status, "Loop: running - 3 remaining") || strings.Contains(status, "private") {
 		t.Fatal(status)
 	}

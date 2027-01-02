@@ -2399,20 +2399,21 @@ func (w *worker) operationFinished(result operationResult) {
 			w.say(formatContextBreakdown(w.b.language(), mode.breakdown, state.statusState))
 			return
 		}
-		research := w.researchStatus()
+		state.research = w.researchStatus()
+		if w.pause.active() && !w.pause.unknown {
+			state.paused = time.Since(w.pause.since).Truncate(time.Second).String()
+		}
 		w.releaseStatusRuntime(result, true)
 		home, _ := os.UserHomeDir()
 		text := formatRuntimeStatus(w.b.language(), state, w.binding.Workspace, w.sessionID, home, len(w.queue), time.Since(w.lastActivity), w.runtime == runtimeConnected)
 		if w.pause.unknown {
 			text += "\n" + w.tr(i18n.Pause.Unconfirmed)
-		} else if w.pause.active() {
-			text += "\n" + w.tr(i18n.Pause.Duration, time.Since(w.pause.since).Truncate(time.Second).String())
 		}
 		count := w.tanCount()
 		if count != 0 {
 			text += "\n" + w.tr(i18n.Msg.BackgroundTans, count)
 		}
-		w.say(text + w.statusArgsPreset() + research)
+		w.say(text + w.statusArgsPreset())
 	case "name":
 		w.nameStopDeadline = time.Time{}
 		if w.controlOp == controlName {
