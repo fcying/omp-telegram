@@ -141,6 +141,7 @@ var Msg = struct {
 	AutoresearchCouldNotConfirmedDisabledQueuedWorkPaused                     Message
 	AutoresearchCouldNotConfirmedDisabledRuntimeClosedQueuedWork              Message
 	AutoresearchEndedInterruptedFailedRoundWillNotReplayedAutomatically       Message
+	AutoresearchCheckTimedOut                                                 Message
 	AutoresearchModeCouldNotConfirmedNoWaitingInputSubmitted                  Message
 	AutoresearchModeCouldNotConfirmedCurrentOrdinaryTaskLeft                  Message
 	AutoresearchModeCouldNotConfirmedOldTaskInterruptedWill                   Message
@@ -788,7 +789,8 @@ var Msg = struct {
 	AutoresearchCouldNotConfirmedDisabledQueuedWorkPaused:                     message("Autoresearch could not be confirmed disabled. Queued work is paused: %s", "无法确认自动研究已禁用. 排队任务已暂停: %s"),
 	AutoresearchCouldNotConfirmedDisabledRuntimeClosedQueuedWork:              message("Autoresearch could not be confirmed disabled. The runtime is closed and queued work is paused. Use /autoresearch off to retry or /close; nothing will be replayed automatically.", "无法确认自动研究已禁用. 运行时已关闭, 排队任务已暂停. 使用 /autoresearch off 重试或使用 /close; 不会自动重放任何操作."),
 	AutoresearchEndedInterruptedFailedRoundWillNotReplayedAutomatically:       message("Autoresearch ended with an interrupted or failed round. It will not be replayed automatically.", "自动研究因某轮中断或失败而结束. 不会自动重放."),
-	AutoresearchModeCouldNotConfirmedNoWaitingInputSubmitted:                  message("Autoresearch mode could not be confirmed. No waiting input was submitted. Use /autoresearch off to safely disable it, or /close.", "无法确认自动研究模式. 未提交等待中的输入. 使用 /autoresearch off 安全禁用, 或使用 /close."),
+	AutoresearchCheckTimedOut:                                                 message("Autoresearch status check timed out twice. This does not mean it is enabled. Input cancelled before submission. Use /autoresearch off to disable it and resume the queue, then resend this input, or /close.", "自动研究状态检查两次超时, 不代表已开启. 本条输入已取消, 未提交. 可用 /autoresearch off 关闭自动研究并恢复队列, 再重发本条输入, 或用 /close 关闭会话."),
+	AutoresearchModeCouldNotConfirmedNoWaitingInputSubmitted:                  message("Autoresearch mode could not be confirmed. This does not mean it is enabled. Input cancelled before submission. Use /autoresearch off to disable it and resume the queue, then resend this input, or /close.", "无法确认自动研究状态, 不代表已开启. 本条输入已取消, 未提交. 可用 /autoresearch off 关闭自动研究并恢复队列, 再重发本条输入, 或用 /close 关闭会话."),
 	AutoresearchModeCouldNotConfirmedCurrentOrdinaryTaskLeft:                  message("Autoresearch mode could not be confirmed. The current ordinary task was left running; queued work is paused. Use /autoresearch off to retry or /close.", "无法确认自动研究模式. 当前普通任务继续运行; 排队任务已暂停. 使用 /autoresearch off 重试或使用 /close."),
 	AutoresearchModeCouldNotConfirmedOldTaskInterruptedWill:                   message("Autoresearch mode could not be confirmed. The old task was interrupted and will not be replayed automatically.", "无法确认自动研究模式. 旧任务已中断, 不会自动重放."),
 	AutoresearchModeDisabledOldResearchTaskNotReplayed:                        message("Autoresearch mode disabled. The old research task was not replayed.", "自动研究模式已禁用. 未重放旧研究任务."),

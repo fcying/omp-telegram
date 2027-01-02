@@ -25,6 +25,10 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: omp-compatibility-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   compatibility:
     name: Latest stable OMP

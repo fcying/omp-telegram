@@ -289,6 +289,18 @@ func TestRealOMPBridgeCompatibility(t *testing.T) {
 	}
 	t.Log("video caption: provider received the expanded skill and local video path without inline media")
 
+	// The attachment history includes media. Repeated metadata probes must
+	// resolve the native leaf without transferring or replaying the transcript.
+	for range 2 {
+		modeCtx, cancelMode := context.WithTimeout(ctx, 10*time.Second)
+		enabled, modeErr := w.client.AutoresearchMode(modeCtx)
+		cancelMode()
+		requireStoreOK(t, modeErr)
+		if enabled || provider.count() != 9 {
+			t.Fatal("reading mode from ordinary native history enabled research or triggered a provider call")
+		}
+	}
+
 	// Discover a new skill without restarting the native session or calling the model.
 	catalog := w.client.CommandCatalog()
 	for name := range catalog.ExecutableCommands {

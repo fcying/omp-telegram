@@ -357,6 +357,7 @@ Requires OMP to advertise its native `autoresearch` extension. Send `/autoresear
 - `/autoresearch <goal>` enables research and starts the native goal.
 - `/autoresearch` toggles mode. When enabling a new experiment, it confirms the mode; the next ordinary message supplies the goal.
 - `/autoresearch off` disables research and interrupts an active research run; waiting bridge tasks remain queued. Use `/stop` to clear the queue.
+- A failed pre-submission mode check does not mean research is on. The affected input was not sent. After `/autoresearch off` confirms the mode is off, resend that input only; other queued work resumes automatically.
 - `/autoresearch clear [--keep-tree] [--reset-tree]` requires an idle instance, an empty queue, and confirmation. OMP removes research artifacts and may reset tracked files or delete untracked files. `--keep-tree` skips the worktree reset/clean, but still allows artifact deletion; it is not a backup or a nondestructive mode. Use only where those changes are acceptable.
 
 Two-step usage:

@@ -53,8 +53,13 @@ func catalogSupportsResearch(catalog omp.CommandCatalog) bool {
 	return catalog.HasExtensionCommand("autoresearch") && catalog.HasExecutableCommand("autoresearch")
 }
 
-func (w *worker) researchModeFailure() {
+func (w *worker) researchModeFailure(inbox int64, reason string) {
 	w.resumeFailed = true
+	w.log.Warn("input cancelled before submission", "event", "research_admission_failed", "inbox_id", inbox, "error_kind", reason)
+	if reason == "timeout" {
+		w.say(w.tr(i18n.Msg.AutoresearchCheckTimedOut))
+		return
+	}
 	w.say(w.tr(i18n.Msg.AutoresearchModeCouldNotConfirmedNoWaitingInputSubmitted))
 }
 
