@@ -38,6 +38,9 @@ type statusState struct {
 // the advisor roster or task lists, and neither view needs their text.
 type detailedStatusState struct {
 	statusState
+	Goal                   statusGoal `json:"goal"`
+	research               string
+	paused                 string
 	PlanModeEnabled        omp.OptionalBool   `json:"planModeEnabled"`
 	FastModeSupported      omp.OptionalBool   `json:"fastModeSupported"`
 	ExtendedContextEnabled omp.OptionalBool   `json:"extendedContextEnabled"`
@@ -86,6 +89,56 @@ func (c *statusCompaction) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// Only explicit null means no goal. Ignore the objective and keep malformed
+// accounting independent of the state and the rest of /status.
+type statusGoal struct {
+	label *i18n.Message
+	usage string
+}
+
+func (g *statusGoal) UnmarshalJSON(raw []byte) error {
+	*g = statusGoal{}
+	var mode *goalMode[struct {
+		Status      string          `json:"status"`
+		TokensUsed  json.RawMessage `json:"tokensUsed"`
+		TokenBudget json.RawMessage `json:"tokenBudget"`
+	}]
+	err := json.Unmarshal(raw, &mode)
+	if err != nil {
+		return nil
+	}
+	if mode == nil {
+		g.label = &i18n.Msg.Off
+		return nil
+	}
+	if mode.Goal == nil {
+		return nil
+	}
+	switch mode.Goal.Status {
+	case "active":
+		g.label = &i18n.Msg.StatusGoalActive
+	case "paused":
+		g.label = &i18n.Pause.Paused
+	case "budget-limited":
+		g.label = &i18n.Msg.StatusGoalLimited
+	case "complete":
+		g.label = &i18n.Msg.StatusGoalComplete
+	case "dropped":
+		g.label = &i18n.Msg.StatusGoalDropped
+	default:
+		return nil
+	}
+	used, ok := goalCounter(mode.Goal.TokensUsed)
+	if ok {
+		g.usage = statusTokens(used)
+		budget, valid := goalCounter(mode.Goal.TokenBudget)
+		if valid && budget > 0 {
+			g.usage += " / " + statusTokens(budget)
+		}
+	}
+	return nil
+}
+
 type statusAdvisorCount struct {
 	count, reviewing      int
 	known, reviewingKnown bool
@@ -116,7 +169,8 @@ func (c *statusAdvisorCount) UnmarshalJSON(raw []byte) error {
 }
 
 type statusTodoCounts struct {
-	phases, closed, total int
+	closed, total int
+	known         bool
 }
 
 func (c *statusTodoCounts) UnmarshalJSON(raw []byte) error {
@@ -126,10 +180,11 @@ func (c *statusTodoCounts) UnmarshalJSON(raw []byte) error {
 			Status string `json:"status"`
 		} `json:"tasks"`
 	}
-	if json.Unmarshal(raw, &phases) != nil {
+	err := json.Unmarshal(raw, &phases)
+	if err != nil || phases == nil {
 		return nil
 	}
-	next := statusTodoCounts{phases: len(phases)}
+	next := statusTodoCounts{known: true}
 	for _, phase := range phases {
 		if phase.Tasks == nil {
 			return nil
@@ -167,7 +222,7 @@ type statusModeResult struct {
 	temporary    bool
 }
 
-func formatStatus(language i18n.Language, s statusState, workspace, sessionID, home string, queued int) string {
+func (s statusState) sessionText(language i18n.Language, sessionID string) string {
 	if s.SessionID != "" {
 		sessionID = s.SessionID
 	}
@@ -175,19 +230,11 @@ func formatStatus(language i18n.Language, s statusState, workspace, sessionID, h
 	if session == "" {
 		session = i18n.Text(language, i18n.Msg.Unavailable)
 	}
-	if name := menuText(s.SessionName, 160); name != "" {
+	name := menuText(s.SessionName, 160)
+	if name != "" {
 		session = i18n.Text(language, i18n.Msg.NamedSessionIdentity, name, session)
 	}
-	text := i18n.Text(language, i18n.Msg.DetailedStatus,
-		clipUTF16(statusWorkspace(workspace, home), 1024), session, s.modelText(language), s.thinkingText(language), s.fastText(language), s.contextText(language),
-		statusBoolText(language, s.IsStreaming, i18n.Msg.Yes, i18n.Msg.No), statusBoolText(language, s.IsCompacting, i18n.Msg.Yes, i18n.Msg.No), queued, s.speedText(language))
-	if s.Loop != nil {
-		text += "\n" + i18n.Text(language, i18n.Msg.LoopStatus, menuText(s.Loop.State, 32))
-		if limit := s.Loop.Limit; limit != nil && limit.Kind == "iterations" {
-			text += " - " + i18n.Text(language, i18n.Msg.LoopRemaining, limit.Remaining)
-		}
-	}
-	return text
+	return session
 }
 
 func (s statusState) modelText(language i18n.Language) string {
@@ -230,46 +277,114 @@ func (s statusState) speedText(language i18n.Language) string {
 	return i18n.Text(language, i18n.Msg.Unavailable)
 }
 
+func (s detailedStatusState) activityText(language i18n.Language, idle time.Duration) string {
+	compacting := s.IsCompacting != nil && *s.IsCompacting
+	var activity string
+	switch {
+	case s.paused != "":
+		activity = i18n.Text(language, i18n.Pause.Duration, s.paused)
+	case s.IsStreaming != nil && *s.IsStreaming:
+		activity = i18n.Text(language, i18n.Msg.StatusRunning)
+	case compacting:
+		return i18n.Text(language, i18n.Msg.StatusCompacting)
+	case s.IsStreaming == nil || s.IsCompacting == nil:
+		return i18n.Text(language, i18n.Msg.StatusUnknownActivity)
+	default:
+		return i18n.Text(language, i18n.Msg.StatusIdle, statusIdle(language, idle))
+	}
+	if compacting {
+		activity += " | " + i18n.Text(language, i18n.Msg.StatusCompacting)
+	}
+	return activity
+}
+
 func formatRuntimeStatus(language i18n.Language, s detailedStatusState, workspace, sessionID, home string, queued int, idle time.Duration, connected bool) string {
-	text := formatStatus(language, s.statusState, workspace, sessionID, home, queued)
+	var text strings.Builder
+	line := func(label i18n.Message, values ...any) {
+		if text.Len() != 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(i18n.Text(language, label, values...))
+	}
+	line(i18n.Msg.DetailedStatus, clipUTF16(statusWorkspace(workspace, home), 1024), s.sessionText(language, sessionID), s.modelText(language))
 	if s.ModelPresets.active != "" {
-		text += "\n" + i18n.Text(language, i18n.Msg.StatusModelPreset, s.ModelPresets.active)
+		line(i18n.Msg.StatusModelPreset, s.ModelPresets.active)
+	}
+	var fast string
+	if s.FastModeSupported.Value != nil && !*s.FastModeSupported.Value {
+		fast = i18n.Text(language, i18n.Msg.StatusFastUnsupported)
+	} else {
+		fast = s.fastText(language)
+	}
+	line(i18n.Msg.StatusModelSettings, s.thinkingText(language), fast)
+	line(i18n.Msg.StatusContext, s.contextText(language))
+	if s.ExtendedContextEnabled.Value != nil && *s.ExtendedContextEnabled.Value {
+		line(i18n.Msg.StatusExtendedContext)
 	}
 	bounds := s.CompactionBoundaries
 	if bounds.Threshold > 0 {
-		text += "\n" + i18n.Text(language, i18n.Msg.StatusAutoCompact, statusDecimal(bounds.Threshold))
+		line(i18n.Msg.StatusAutoCompact, statusDecimal(bounds.Threshold))
 		if bounds.Prepare != nil {
-			text += i18n.Text(language, i18n.Msg.StatusPrepareCompact, statusDecimal(*bounds.Prepare))
+			text.WriteString(i18n.Text(language, i18n.Msg.StatusPrepareCompact, statusDecimal(*bounds.Prepare)))
 		}
 	}
-	addFlag := func(label i18n.Message, flag omp.OptionalBool, yes, no i18n.Message) {
-		if flag.Value != nil {
-			text += "\n" + i18n.Text(language, label, statusBoolText(language, flag.Value, yes, no))
+	if s.Advisors.count > 0 || s.AdvisorEnabled.Value != nil && *s.AdvisorEnabled.Value {
+		line(i18n.Msg.StatusAdvisor, statusBoolText(language, s.AdvisorEnabled.Value, i18n.Msg.On, i18n.Msg.Off))
+		if s.Advisors.known {
+			text.WriteString(i18n.Text(language, i18n.Msg.StatusAdvisorCount, s.Advisors.count))
 		}
-	}
-	addFlag(i18n.Msg.StatusPlanMode, s.PlanModeEnabled, i18n.Msg.On, i18n.Msg.Off)
-	addFlag(i18n.Msg.StatusFastSupported, s.FastModeSupported, i18n.Msg.Yes, i18n.Msg.No)
-	addFlag(i18n.Msg.StatusExtendedContext, s.ExtendedContextEnabled, i18n.Msg.On, i18n.Msg.Off)
-	addFlag(i18n.Msg.StatusAdvisor, s.AdvisorEnabled, i18n.Msg.On, i18n.Msg.Off)
-	if s.Advisors.known {
-		text += "\n" + i18n.Text(language, i18n.Msg.StatusAdvisorCount, s.Advisors.count)
-	}
-	if s.Advisors.known || s.AdvisorEnabled.Value != nil && *s.AdvisorEnabled.Value {
 		reviewing := i18n.Text(language, i18n.Msg.Unavailable)
 		if s.Advisors.reviewingKnown {
 			reviewing = strconv.Itoa(s.Advisors.reviewing)
 		}
-		text += "\n" + i18n.Text(language, i18n.Advisor.Status, reviewing)
+		text.WriteString(i18n.Text(language, i18n.Advisor.Status, reviewing))
 	}
-	addFlag(i18n.Msg.StatusComputerActive, s.ComputerActive, i18n.Msg.Yes, i18n.Msg.No)
-	if todo := s.TodoPhases; todo.phases > 0 {
-		text += "\n" + i18n.Text(language, i18n.Msg.StatusTodoCounts, todo.phases, todo.closed, todo.total)
+	if s.ComputerActive.Value != nil && *s.ComputerActive.Value {
+		line(i18n.Msg.StatusComputerActive)
 	}
+
+	text.WriteByte('\n')
+	todo := s.TodoPhases
+	var counts string
+	switch {
+	case !todo.known:
+		counts = i18n.Text(language, i18n.Msg.Unavailable)
+	case todo.total == 0:
+		counts = "0"
+	default:
+		counts = strconv.Itoa(todo.closed) + "/" + strconv.Itoa(todo.total)
+	}
+	plan := statusBoolText(language, s.PlanModeEnabled.Value, i18n.Msg.On, i18n.Msg.Off)
+	line(i18n.Msg.StatusTodoPlan, counts, plan)
+	goal := i18n.Text(language, i18n.Msg.Unavailable)
+	if s.SessionID != "" && s.SessionID == sessionID && s.Goal.label != nil {
+		goal = i18n.Text(language, *s.Goal.label)
+		if s.Goal.usage != "" {
+			goal += " (" + s.Goal.usage + ")"
+		}
+	}
+	line(i18n.Msg.StatusGoal, goal)
+	if s.research != "" {
+		text.WriteString(s.research)
+	} else {
+		line(i18n.Msg.StatusResearchUnknown)
+	}
+	if s.Loop != nil {
+		line(i18n.Msg.LoopStatus, menuText(s.Loop.State, 32))
+		limit := s.Loop.Limit
+		if limit != nil && limit.Kind == "iterations" {
+			text.WriteString(" - " + i18n.Text(language, i18n.Msg.LoopRemaining, limit.Remaining))
+		}
+	}
+
+	text.WriteByte('\n')
 	runtime := i18n.Msg.RuntimeReleased
 	if connected {
 		runtime = i18n.Msg.RuntimeConnected
 	}
-	return text + i18n.Text(language, i18n.Msg.RuntimeStatus, i18n.Text(language, runtime), statusIdle(language, idle))
+	line(i18n.Msg.RuntimeStatus, i18n.Text(language, runtime), s.activityText(language, idle))
+	line(i18n.Msg.StatusActivity, queued, s.speedText(language))
+	return text.String()
 }
 
 func (w *worker) releaseStatusRuntime(result operationResult, valid bool) {

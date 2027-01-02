@@ -492,7 +492,7 @@ Stop callback 确认和键盘清理在 actor 外的有界 UI 通道执行, 受 w
 
 详细 `/status` 从同一次 `get_state` 读取 `modelPresets.active` 和 `compactionBoundaries`. 空值或异常元数据不影响其他状态字段. 模型预设独立于 Bridge 的启动参数预设. 两个命令都不增加周期采样.
 
-[`status.go`](../internal/bridge/status.go) 只解码可安全展示字段, 不解码原始模型配置. 详细 `/status` 显示 workspace, session/name, provider/model, configured thinking, fast 设置/实际活动, 原生 context usage, streaming/compaction, 桥接队列长度, 原生速度, runtime 连接状态和空闲时长. 缺失/非法数据为 `n/a`, 不估算. `Running` 是原生 streaming, 不是桥接 active-root 判定. 检查已释放的 running binding 可临时恢复再释放已持久且空闲的 runtime; 新输入, pending work/UI 或缓冲输出会阻止过早释放.
+[`status.go`](../internal/bridge/status.go) 只解码可安全展示字段, 不解码原始模型配置. `/status` 分组显示模型设置, 上下文, 模式和运行状态. `Running` 是原生 streaming, 不是桥接 active-root 判定. 已确认的进程暂停优先显示. 压缩进行中时即使正在流式输出也会显示压缩状态, 不显示为空闲. 未知的运行状态或模式显示为不可用, 不估算. 仅当前会话明确返回 `goal: null` 时显示目标关闭. 检查已释放的 running binding 可临时恢复再释放已持久且空闲的 runtime; 新输入, pending work/UI 或缓冲输出会阻止过早释放.
 
 [`progress_status.go`](../internal/bridge/progress_status.go) 独立于变更通道采样已连接的运行 root: 初始 progress 延迟后至多每五秒一次 `get_state`, 仅一条在途, 三秒 deadline. 仅当已启用的 Progress 状态栏或中间状态栏选择了依赖原生数据的字段时运行. 它不启动进程, 不改变 idle-watchdog 证据. 结果须匹配 request/client/generation/root/turn/catalog epoch 和绑定/原生 session. 当前 scope 的读取完成后立即触发 preview 刷新, 仍受投递屏障限制. 同 session 的标题/metadata 更新保留在途及已完成样本; 真正的 scope 变化使其失效. 读取失败清除陈旧展示值, 不显示占位, 不结算或重放任务. 采样不受等待中的正式投递影响.
 
@@ -745,7 +745,7 @@ Clear 要求实例空闲, 队列为空, 没有未解决引导, 并取得绑定�
 1. 预留运行时名额, 替换已有连接时可复用名额; `/new` 还要准备目录.
 2. `PrepareStart` 将目标, 类型和下一代际写入 `startup_intents`. 事务核对预期旧绑定或确实未绑定的目标, 并使旧运行中绑定不再可惰性恢复. 只有准备成功后才拆除被替换的旧运行时.
 3. 使用冻结的 argv 快照启动 OMP. 在提交用户任务前通过 `get_state` 身份和本地 `/session info` 获取元数据. 核对原生 ID, 绝对会话文件路径和可用 CWD; `CWD:` 必须紧跟 `Session:` 和可选的 `Title:` 行. 忽略之后附加的状态行. 显式恢复核对请求 ID 前缀; 惰性恢复核对原文件身份与完整 ID; 指定了预期工作目录时必须规范化匹配. 如果 OMP 打开续接会话, 只跟随明确的 `continuationOf` 链, 不接受普通 fork. 惰性恢复时保存的文件和完整 ID 必须匹配同一个祖先.
-4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools. 无法解析的 Thinking 或 Plan 设置不影响会话身份校验. 无法解析的 Plan 标志不代表已关闭: `/status` 省略该项, 已有保护仍生效, 自动空闲释放仍须确认 `false`.
+4. 认领验证后的原生会话, 查询可选的 configured thinking, 并注册必需的 Telegram host tools. 无法解析的 Thinking 或 Plan 设置不影响会话身份校验. 无法解析的 Plan 标志不代表已关闭: `/status` 显示为不可用, 已有保护仍生效, 自动空闲释放仍须确认 `false`.
 5. `CommitStart` 发布 `running=true` 的已验证绑定并删除意图. 至此新逻辑会话才就绪. 惰性恢复保留原代际. 若验证为续接会话, 同时认领新旧身份, 直到新绑定提交后才释放旧认领并清除自动命名资格. 参数预设切换失败时保留原认领, 不占用未提交的续接会话.
 
 `/autoresearch off` 冷启动时, 对运行中绑定应用相同的续接校验. 已关闭绑定的临时控制进程仍须匹配原身份, 不得重新开启绑定.

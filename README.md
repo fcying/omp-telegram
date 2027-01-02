@@ -319,7 +319,11 @@ In a group topic, all allowed users share that topic's OMP session and workspace
 
 With `modelRoleStorage: session` in OMP settings, OMP saves role edits and preset switches in the current session. Resuming restores them. New sessions start from the launch settings. This is separate from selecting a model with `/model`.
 
-`/status` includes Plan, Fast support, extended context, advisors and review activity, computer use availability, and TODO counts when OMP reports them. It never includes TODO text.
+`/status` shows closed/total tasks next to Plan, for example `Todo: 3/5 | Plan: off`. `Todo: 0` means the list is empty. `Todo: n/a` means the count is unavailable. Task text is never shown.
+
+Goal has its own line, with token usage and budget when available, for example `Goal: Active (32k / 100k)`. `Goal: off` means there is no goal. `Goal: n/a` means the state is unavailable. Use `/goal status` to see the objective.
+
+`Fast: unsupported` distinguishes an unsupported model from Fast being off. Extended context, computer use and compaction appear only when active. Advisor counts appear when enabled or configured. `Next args` is the preset for the next process start.
 
 ### Pause and background tasks
 

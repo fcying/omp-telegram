@@ -664,7 +664,13 @@ func TestAskLifecycleRetiresButtonsAndText(t *testing.T) {
 			case "root":
 				nativeRPC(t, w, "fixture_finish_root", nil)
 				nativeUntil(t, w, func() bool { return !w.taskActive() })
+				// The old Ask cancellation can still block dispatch while the RPC
+				// lane is idle. Wait for the replacement prompt's ACK and start.
+				before := w.rpcLastAgentStart
 				nativeInput(t, w, 201, "wait", false)
+				nativeUntil(t, w, func() bool {
+					return w.active == 201 && w.pendingSubmission == nil && w.rpcLastAgentStart > before
+				})
 				researchBarrier(t, w)
 			case "session", "runtime":
 				if boundary == "runtime" {

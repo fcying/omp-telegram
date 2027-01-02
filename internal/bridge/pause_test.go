@@ -24,7 +24,7 @@ func TestPauseIdlePinsProcessUntilContinue(t *testing.T) {
 	nativeInput(t, w, 11, "work after pause", false)
 	nativeInput(t, w, 12, "/status", false)
 	nativeUntil(t, w, func() bool { return !w.controlInProgress() })
-	if !strings.Contains(nativeOutputs(t, w), "Agents paused for") || queueState(t, w, 11) != "pending" || researchTraceCount(trace, "prompt", "work after pause") != 0 {
+	if !strings.Contains(nativeOutputs(t, w), "OMP: connected | Paused:") || queueState(t, w, 11) != "pending" || researchTraceCount(trace, "prompt", "work after pause") != 0 {
 		t.Fatal("status lost the pause or released waiting work")
 	}
 	nativeInput(t, w, 13, "/pause off", false)

@@ -224,13 +224,18 @@ var Msg = struct {
 	StatusModelPreset                                                         Message
 	StatusAutoCompact                                                         Message
 	StatusPrepareCompact                                                      Message
-	StatusPlanMode                                                            Message
-	StatusFastSupported                                                       Message
+	StatusTodoPlan                                                            Message
+	StatusGoal                                                                Message
+	StatusGoalActive                                                          Message
+	StatusGoalLimited                                                         Message
+	StatusGoalComplete                                                        Message
+	StatusGoalDropped                                                         Message
+	StatusFastUnsupported                                                     Message
+	StatusResearchUnknown                                                     Message
 	StatusExtendedContext                                                     Message
 	StatusAdvisor                                                             Message
 	StatusAdvisorCount                                                        Message
 	StatusComputerActive                                                      Message
-	StatusTodoCounts                                                          Message
 	GuidedGoalCommand                                                         Message
 	LoopCommand                                                               Message
 	HelpLoop                                                                  Message
@@ -586,6 +591,13 @@ var Msg = struct {
 	Workspace                                                                 Message
 	WorkspacePathsCannotContainControlCharacters                              Message
 	DetailedStatus                                                            Message
+	StatusModelSettings                                                       Message
+	StatusContext                                                             Message
+	StatusActivity                                                            Message
+	StatusRunning                                                             Message
+	StatusCompacting                                                          Message
+	StatusIdle                                                                Message
+	StatusUnknownActivity                                                     Message
 	AlbumNoAttachments                                                        Message
 	UnsupportedAlbumMember                                                    Message
 	AttachmentTooLarge                                                        Message
@@ -724,16 +736,16 @@ var Msg = struct {
 	Output:        message("**Output:**\n", "**输出:**\n"),
 	ResultSummary: message("\nResult: %s", "\n结果: %s"),
 	Applying:      message("\nApplying...", "\n正在应用..."),
-	AutoresearchActiveResearchRootManagedUntilOffStopRound: message("\nAutoresearch: active research root (managed until off or Stop; a round ending is not research completion).", "\n自动研究: 研究主任务正在运行 (由桥接器管理, 直到 off 或停止; 一轮结束不代表研究完成)."),
+	AutoresearchActiveResearchRootManagedUntilOffStopRound: message("\nAutoresearch: active (until off or Stop)", "\n自动研究: 运行中 (直到关闭或停止)"),
 	AutoresearchDisableNotConfirmedQueuedWorkPaused:        message("\nAutoresearch: disable not confirmed; queued work paused.", "\n自动研究: 尚未确认已禁用; 排队任务已暂停."),
-	AutoresearchModeDisabled:                               message("\nAutoresearch: mode disabled.", "\n自动研究: 模式已禁用."),
-	AutoresearchModeEnabledNoActiveResearchRoot:            message("\nAutoresearch: mode enabled; no active research root.", "\n自动研究: 模式已启用; 没有正在运行的研究主任务."),
+	AutoresearchModeDisabled:                               message("\nAutoresearch: off", "\n自动研究: 关闭"),
+	AutoresearchModeEnabledNoActiveResearchRoot:            message("\nAutoresearch: on (idle)", "\n自动研究: 开启 (空闲)"),
 	CandidateSession: message("\nCandidate session: %s", "\n候选会话: %s"),
 	AppendFormat:     message("\nFormat: %s", "\n格式: %s"),
 	ID:               message("\nID: %s\n", "\nID: %s\n"),
 	NormalInputLockedUseMigrateRecoverOldRestoreSource: message("\nNormal input is locked. Use /migrate recover old to restore the source session, or /migrate recover <session-id or absolute file path> to verify a candidate. No session will be recreated automatically.", "\n普通输入已锁定. 使用 /migrate recover old 恢复源会话, 或 /migrate recover <session-id 或绝对文件路径> 核验候选. 不会自动重新创建会话."),
-	RuntimeStatus:    message("\nOMP: %s\nIdle: %s", "\nOMP: %s\n空闲: %s"),
-	StatusArgsPreset: message("\nArgs preset for next start: %s", "\n下次启动的参数预设: %s"),
+	RuntimeStatus:    message("OMP: %s | %s", "OMP: %s | %s"),
+	StatusArgsPreset: message("\nNext args: %s", "\n下次启动参数: %s"),
 	Page:             message("\nPage %d/%d", "\n第 %d/%d 页"),
 	Role:             message("\nRole: %s", "\n角色: %s"),
 	AppendStatus:     message("\nStatus: %s", "\n状态: %s"),
@@ -1229,14 +1241,19 @@ var Msg = struct {
 	},
 	StatusModelPreset:                        message("Model preset: %s", "模型预设: %s"),
 	StatusAutoCompact:                        message("Auto compact: %s%%", "自动压缩: %s%%"),
-	StatusPrepareCompact:                     message(" (prepare at %s%%)", " (在 %s%% 时开始准备)"),
-	StatusPlanMode:                           message("Plan mode: %s", "计划模式: %s"),
-	StatusFastSupported:                      message("Fast supported: %s", "支持快速模式: %s"),
-	StatusExtendedContext:                    message("Extended context: %s", "扩展上下文: %s"),
+	StatusPrepareCompact:                     message(" (prepare: %s%%)", " (准备: %s%%)"),
+	StatusTodoPlan:                           message("Todo: %s | Plan: %s", "待办: %s | 计划: %s"),
+	StatusGoal:                               message("Goal: %s", "目标: %s"),
+	StatusGoalActive:                         message("Active", "进行中"),
+	StatusGoalLimited:                        message("Budget limited", "预算受限"),
+	StatusGoalComplete:                       message("Complete", "已完成"),
+	StatusGoalDropped:                        message("Dropped", "已移除"),
+	StatusFastUnsupported:                    message("unsupported", "不支持"),
+	StatusResearchUnknown:                    message("Autoresearch: n/a", "自动研究: 不可用"),
+	StatusExtendedContext:                    message("Extended context: on", "扩展上下文: 开启"),
 	StatusAdvisor:                            message("Advisor: %s", "顾问: %s"),
-	StatusAdvisorCount:                       message("Configured advisors: %d", "已配置顾问: %d"),
-	StatusComputerActive:                     message("Computer use loaded: %s", "已加载电脑操作功能: %s"),
-	StatusTodoCounts:                         message("Todo: %d phases, %d/%d closed", "待办: %d 个阶段, 已结束 %d/%d"),
+	StatusAdvisorCount:                       message(" | %d configured", " | 已配置 %d"),
+	StatusComputerActive:                     message("Computer use: loaded", "电脑操作: 已加载"),
 	GuidedGoalCommand:                        message("Start a guided goal interview", "引导创建目标"),
 	LoopCommand:                              message("Run a bounded OMP loop", "运行有上限的 OMP 循环"),
 	HelpLoop:                                 message("`/loop 3 check the build` or `/loop 10m check the build` - Repeat a plain prompt while idle. Use `/loop off` to end repetition after this turn. Shell conditions and waiting for a later prompt are not supported.", "`/loop 3 检查构建` 或 `/loop 10m 检查构建` - 空闲时循环执行普通提示. `/loop off` 在当前轮结束后停止循环. 不支持 Shell 条件或等待下一条消息作为提示."),
@@ -1270,7 +1287,14 @@ var Msg = struct {
 	WaitCurrentTaskFinishBeforeChangingModelSettings:      message("Wait for the current task to finish before changing model settings.", "请等待当前任务完成后再修改模型设置."),
 	Workspace: message("Workspace", "工作区"),
 	WorkspacePathsCannotContainControlCharacters: message("Workspace paths cannot contain control characters.", "工作区路径不能包含控制字符."),
-	DetailedStatus:         message("Workspace: %s\nSession: %s\nModel: %s\nThinking: %s\nFast: %s\nContext: %s\nRunning: %s\nCompacting: %s\nQueued: %d\nSpeed: %s", "工作区: %s\n会话: %s\n模型: %s\n思考: %s\n快速模式: %s\n上下文: %s\n运行中: %s\n压缩中: %s\n排队: %d\n速度: %s"),
+	DetailedStatus:         message("Workspace: %s\nSession: %s\n\nModel: %s", "工作区: %s\n会话: %s\n\n模型: %s"),
+	StatusModelSettings:    message("Thinking: %s | Fast: %s", "思考: %s | 快速模式: %s"),
+	StatusContext:          message("Context: %s", "上下文: %s"),
+	StatusActivity:         message("Queued: %d | Speed: %s", "排队: %d | 速度: %s"),
+	StatusRunning:          message("Running", "运行中"),
+	StatusCompacting:       message("Compacting", "压缩中"),
+	StatusIdle:             message("Idle: %s", "空闲: %s"),
+	StatusUnknownActivity:  message("Activity: n/a", "运行状态: 不可用"),
 	AlbumNoAttachments:     message("album has no attachments", "相册没有附件"),
 	UnsupportedAlbumMember: message("album member is not a photo, video or document", "相册项目不是照片, 视频或文档"),
 	AttachmentTooLarge:     message("File exceeds the 20 MB download limit. Please compress or split it and resend.", "文件超过 20 MB 下载限制. 请压缩或分割后重新发送."),
