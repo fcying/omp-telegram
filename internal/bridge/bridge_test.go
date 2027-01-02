@@ -682,7 +682,7 @@ func TestMain(m *testing.M) {
 		}
 		var autoresearchRootID string
 		autoresearchEntriesMode := ""
-		var heldResearchEntries map[string]any
+		var heldResearchEntries []map[string]any
 		var getStateUpdate map[string]any
 		getStateUpdateRemaining := 0
 		researchPending := false
@@ -892,7 +892,7 @@ func TestMain(m *testing.M) {
 					}, "leafId": "control"}
 				}
 				if autoresearchEntriesMode == "hold" {
-					heldResearchEntries = resp
+					heldResearchEntries = append(heldResearchEntries, resp)
 					recordFixtureRPCTrace("entries_waiting", "")
 					continue
 				}
@@ -979,10 +979,11 @@ func TestMain(m *testing.M) {
 				cmd["skipUpdate"] = false
 				getStateUpdate = cmd
 			case "fixture_autoresearch_release_entries":
-				if heldResearchEntries != nil {
-					emit(heldResearchEntries)
-					heldResearchEntries = nil
+				// Return even the expired request's response, in wire order.
+				for _, held := range heldResearchEntries {
+					emit(held)
 				}
+				heldResearchEntries = nil
 				autoresearchEntriesMode = ""
 			case "fixture_autoresearch_settled", "fixture_goal_settled":
 				emit(map[string]any{"type": "session_settled"})

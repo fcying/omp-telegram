@@ -356,6 +356,7 @@ OMP 重启后会重置计划模式, 包括重新打开同一会话, 跟随原生
 - `/autoresearch <goal>` 开启研究模式并启动原生目标.
 - `/autoresearch` 切换模式. 开启新实验时只确认模式已启用; 下一条普通消息提供目标.
 - `/autoresearch off` 关闭研究并中断活动研究任务; 等待中的 bridge 任务保留. 使用 `/stop` 清空队列.
+- 提交前的模式检查失败不代表自动研究已开启. 本条输入未发送. `/autoresearch off` 确认关闭后只需重发本条输入, 其余排队任务会自动恢复.
 - `/autoresearch clear [--keep-tree] [--reset-tree]` 要求实例空闲, 队列为空并经确认. OMP 会删除研究 artifacts, 还可能重置 tracked 文件或删除 untracked 文件. `--keep-tree` 跳过工作树 reset/clean, 但仍会删除研究产物; 它不是备份或无破坏模式. 只在可接受这些改动时使用.
 
 两步用法:

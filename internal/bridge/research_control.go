@@ -286,7 +286,7 @@ func (w *worker) researchControlFailed(c *researchControl) {
 		if w.research.root {
 			w.retireResearch(w.tr(i18n.Msg.AutoresearchModeCouldNotConfirmedOldTaskInterruptedWill))
 		}
-		w.researchModeFailure()
+		w.researchModeFailure(c.inbox, "route_unconfirmed")
 		return
 	}
 	if c.intent == "off" && c.text == "" {

@@ -205,6 +205,7 @@ type Client struct {
 	usedDefaultModelFallback  bool
 	protocolFailed            atomic.Bool
 	startupUI                 atomic.Pointer[startupUITracker]
+	researchMessages          researchMessageCache
 	events                    chan json.RawMessage
 	queuedEvents              chan json.RawMessage
 	queuedEventSequence       atomic.Uint64

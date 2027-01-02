@@ -130,15 +130,109 @@ func TestAutoresearchModeLargeSavedHistoryUsesCurrentRPCBranch(t *testing.T) {
 			t.Setenv("OMP_TEST_AUTORESEARCH_FILE", path)
 			t.Setenv("OMP_TEST_AUTORESEARCH_CURSOR", "other-off")
 			t.Setenv("OMP_TEST_AUTORESEARCH_ENTRIES", tc.payload)
-			client := fixtureClient(t)
+			binary, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger, logs := bufferedRPCLogger("text")
+			client, err := Start(t.Context(), Config{Binary: binary}, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				client.Close()
+				// Collect production stage timings only after the RPC reader exits.
+				for line := range strings.SplitSeq(logs.String(), "\n") {
+					if strings.Contains(line, "event=research_mode_") {
+						t.Log(line)
+					}
+				}
+			})
 			// Keep the >64 MiB behavior check independent of race instrumentation speed.
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			enabled, err := client.AutoresearchMode(ctx)
-			if err != nil || enabled != tc.enabled {
-				t.Fatalf("saved history mode=%t err=%v, want %t", enabled, err, tc.enabled)
+			lookup := func(pass string) time.Duration {
+				t.Helper()
+				started := time.Now()
+				enabled, err := client.AutoresearchMode(ctx)
+				elapsed := time.Since(started)
+				if err != nil || enabled != tc.enabled {
+					t.Fatalf("%s saved history mode=%t err=%v, want %t", pass, enabled, err, tc.enabled)
+				}
+				return elapsed
 			}
+			cold := lookup("cold")
+			warm := lookup("warm")
+			t.Logf("history_bytes=%d cold=%v warm=%v speedup=%.2fx", info.Size(), cold, warm, float64(cold)/float64(warm))
 		})
+	}
+}
+
+func TestAutoresearchModeRechecksWarmHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "native.jsonl")
+	t.Setenv("OMP_TEST_AUTORESEARCH_FILE", path)
+	t.Setenv("OMP_TEST_AUTORESEARCH_CURSOR", "last")
+	t.Setenv("OMP_TEST_AUTORESEARCH_ENTRIES", `{"entries":[],"leafId":"last"}`)
+	client := fixtureClient(t)
+	const prefix = `{"type":"session","version":3,"id":"native-id"}
+{"type":"custom","id":"aa","parentId":null,"customType":"autoresearch-control","data":{"mode":"on"}}
+{"type":"custom","id":"bb","parentId":null,"customType":"autoresearch-control","data":{"mode":"off"}}
+`
+	write := func(parent string) {
+		t.Helper()
+		message := fmt.Sprintf(`{"type":"message","id":"last","parentId":%q,"message":{"content":%q}}`, parent, strings.Repeat("x", 8192))
+		err := os.WriteFile(path, []byte(prefix+message+"\n"), 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		enabled, err := client.AutoresearchMode(t.Context())
+		if err != nil || enabled != want {
+			t.Fatalf("mode=%t err=%v, want %t", enabled, err, want)
+		}
+	}
+	write("bb")
+	check(false)
+	check(false)
+	// Same size, same entry IDs and same RPC leaf, but a different parent.
+	write("aa")
+	check(true)
+	check(true)
+	write("xx")
+	_, err := client.AutoresearchMode(t.Context())
+	if err == nil {
+		t.Fatal("cached mode bypassed a missing ancestor")
+	}
+}
+
+func TestAutoresearchModeLogsOnlyFailureMetadata(t *testing.T) {
+	t.Setenv("OMP_TEST_AUTORESEARCH_FILE", filepath.Join(t.TempDir(), "private-session.jsonl"))
+	t.Setenv("OMP_TEST_AUTORESEARCH_ENTRIES", `{"entries":[],"leafId":"PRIVATE_LEAF"}`)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, logs := bufferedRPCLogger("json")
+	client, err := Start(t.Context(), Config{Binary: binary}, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.AutoresearchMode(t.Context())
+	client.Close()
+	text := logs.String()
+	if err == nil || !strings.Contains(text, `"stage":"ancestry"`) || !strings.Contains(text, `"error_kind":"protocol"`) ||
+		strings.Contains(text, "PRIVATE_LEAF") || strings.Contains(text, "private-session.jsonl") {
+		t.Fatal("missing or unsafe mode failure diagnostics")
+	}
+	for _, field := range []string{"get_state_ms", "history_ms", "get_entries_ms", "decode_entries_ms", "recheck_state_ms", "ancestry_ms"} {
+		if !strings.Contains(text, `"`+field+`":`) {
+			t.Fatalf("missing %s in mode check diagnostics", field)
+		}
+	}
+	if strings.Contains(text, `"enabled":false`) {
+		t.Fatal("unknown mode logged as disabled")
 	}
 }
 
