@@ -164,7 +164,7 @@ Linux 上通过 [`startProcess`](../internal/omp/process_linux.go) 启动的原�
 | 延后 root | `/followup`, 附件, 桥接 `/review` 和已识别原生命令保留 FIFO 位置, 成为独立提交. 附件异步准备; 未准备好的队首不能被越过. |
 | Control | 桥接控制和回调不进入 prompt FIFO. 慢速变更/控制 RPC 通过单一异步 operation 通道执行, actor 仍单独处理事件. 启动及部分有超时限制的 Telegram/RPC 调用仍可能占用 actor. |
 
-`worker.queue_capacity` 限制排队 root 与未解决 steer 的总数. 队列检查读取当前 worker 的运行时 queue/active/busy 状态; 取消 pending 工作会结算选定 inbox 并释放已准备资源. 关闭会取消等待输入. 重启后不自动重放队列输入或 uncertain 提交.
+`worker.queue_capacity` 限制排队 root, 未解决 steer 和等待本地派发的 Tan 的总数. Tan 提交后即使还在等待 Agent ID, 也不再占用等待名额. 队列检查读取当前 worker 的运行时 queue/active/busy 状态; 取消 pending 工作会结算选定 inbox 并释放已准备资源. 关闭会取消等待输入. 重启后不自动重放队列输入或 uncertain 提交.
 
 [侧问](../internal/bridge/btw.go) 在当前 RPC client 上调用 `btw`, `btw_cancel` 和 `get_btw_history`. 同时只允许一个请求, 期间禁止自动空闲释放. RPC 调用超时为 30 秒, 5 分钟没有回答活动时按 ID 请求取消. `btw_delta` 只更新限长的临时预览, 只用匹配的 `btw_record` 及最新一轮追问结算. worker 将这些事件计入 RPC 前缀, 不交给主任务处理. 最多暂存一个先于受理结果到达的终态记录, 等待核对. 不重放结果不确定的请求.
 
@@ -301,7 +301,21 @@ Discovery waiter 超时/取消/拒绝不会推翻 reader 已发布的可用目�
 
 `/wt`, `/worktree` 和 `/session delete` 仍被拒绝, 因为 bridge 不管理这些原生生命周期操作. Session 拒绝只匹配不区分大小写且没有额外参数的 `delete`. `/session info` 和 `/session pin` 保持原生路由. 任意 extension 生命周期变更仍未接入协调. Snapshot 校验不是上游原子 check-and-execute, 对没有 session 标记的旧 session 主动 update 也无法可靠识别.
 
-明确原生 local acknowledgment `agentInvoked:false`, 或请求关联的 local `prompt_result(status:"completed", agentInvoked:false)`, 无需 assistant 文本即可完成提交. 这不证明后台 operation 已结束. Local `error` 为 uncertain, `aborted` 为 cancelled, 缺失/未知状态为 uncertain; 通用通知与状态一起提交, 不泄露原始 RPC 错误, 不退役健康 runtime, 不重放命令. 仅目录识别不能实现原生 `/plan` 或 `/plan-review` 的 RPC 支持.
+明确原生 local acknowledgment `agentInvoked:false`, 或请求关联的 local `prompt_result(status:"completed", agentInvoked:false)`, 无需 assistant 文本即可完成普通本地命令的提交. 这不证明后台 operation 已结束. Local `error` 为 uncertain, `aborted` 为 cancelled, 缺失/未知状态为 uncertain; 通用通知与状态一起提交, 不泄露原始 RPC 错误, 不退役健康 runtime, 不重放命令.
+
+原生 `/plan-review` 是例外. 本地确认不释放空闲时提交的审批任务. worker 在当前会话及写入事件边界内跟踪对话框, 复用已有计划校验和审批. 批准后的第一个 `agent_start` 可能属于其他任务. 在收到来源为 Agent 且匹配已批准路径和文件摘要的执行指令前, 其他回合独立处理, 不能结算审批任务. 要求修改或取消不等待 Agent 轮次.
+
+摘要校验用于判断执行归属, 不能保证原子审批. OMP 在 Bridge 最后一次校验后重新读取文件, 不接受摘要前置条件. 摘要不匹配能阻止 Bridge 认领回合, 不能阻止 OMP 按修改后的计划开始调用模型或工具.
+
+排队的执行指令和外部回答共享一次运行时, 先独立投递已完成的外部回答, 再接管执行, 终态快照跳过该前缀. 等待弹窗或批准后等待执行满 10 秒时, 通过带事件边界的 `get_state` 限时 5 秒查询状态. 等待用户选择, 暂停和其他回合运行期间不计时. 空闲快照不能排除 OMP 仍在恢复工具. 查询空闲, 失败, 数据异常或会话不匹配时, 每个等待阶段只提示一次, 不结算任务. 保留已提交的审批任务和排队消息, 直到原生操作结束, 取消或进程退役. 若确认已批准的计划启动失败, 则取消排队提示, 避免它们意外携带计划.
+
+`set_paused` 不经过串行操作队列, 避免被暂停的操作阻塞继续命令. 写入结果不确定时只限时查询一次 `get_state.paused`, 不重复写入. 获取 writer 后由 guard 确立事件边界, 序号可以为 0. 获取前超时则没有边界, 不能用旧状态确认操作成功. 更新的 `paused_changed` 优先. 暂停请求进行中, 状态不明或已暂停时阻止派发队列, 空闲释放和 watchdog 恢复, 不阻止进程退出检测, Stop 或侧问. 状态只属于当前进程. 顾问活动在进度中使用 `advisor_reviewing_changed`, 在状态中使用已有 `get_state` 名单, 不额外轮询.
+
+原生 builtin `/tan` 在提交前订阅子代理进度. 拒绝通知没有请求 ID, 所有用户合计只能有一个已提交但未绑定的任务. 绑定 Agent ID 或明确拒绝后才提交下一个, 本地 ACK 或超时不能放行. 绑定前拒绝重复描述, 绑定后并行运行并用 Agent ID 区分结果. 可展示的 `tan-result` 提供报告, 生命周期事件区分取消. 每个任务独立使用 inbox, 进度和限长 outbox 回复. 活动后台任务阻止空闲回收. Tan 的停止按钮校验用户并仅通过 `cancel_subagent` 停止对应 Agent, `/stop` 同时撤回等待派发的任务. 结果不确定时不重放.
+
+可信派发或进度事件可在 prompt ACK 前授权取消. 取消回执与提交回执分别处理. 即使 ACK 丢失, 匹配的报告仍结算原 inbox. 空闲且未暂停时等待 ID 超过一分钟, 撤回其他等待派发的 Tan, 保留已提交任务和停止意图, 直到绑定, 明确拒绝或进程退役. 主回合空闲不能证明后台任务已结束.
+
+主任务进度回执记录发送键盘时的暂停版本. 仅当正文和版本都与上次成功投递一致时才跳过刷新.
 
 RPC client 消费私有元数据及 `/usage` 查询回复后, 已连接 runtime 的 `command_output.text` 通过 outbox 作为独立对话通知交付, 不关联 inbox. 该事件没有 request ID: 不改变任务预览或完成状态, 迟到输出也不会成为下一个根任务的最终回复. 忽略空白输出; 每个事件复用最终回复的字节, 消息数和 UTF-16 展示预算并在超限时截断. 只展示文字, 不展示 RPC frame, 不记录 payload 日志.
 

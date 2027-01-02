@@ -1083,7 +1083,7 @@ func TestGoalPreflightPreservesNativeConfirmation(t *testing.T) {
 
 func TestRealOMPGoalCompatibility(t *testing.T) {
 	binary := realOMPBinary(t)
-	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "commands", "stop-resume", "extension-wake", "disabled", "no-tools", "loop", "loop-off", "guided"} {
+	for _, scenario := range []string{"continuation", "completed", "dropped", "no-continuation", "commands", "stop-resume", "process-pause", "extension-wake", "disabled", "no-tools", "loop", "loop-off", "guided"} {
 		t.Run(scenario, func(t *testing.T) {
 			root, err := filepath.Abs(t.TempDir())
 			requireStoreOK(t, err)
@@ -1264,6 +1264,60 @@ func TestRealOMPGoalCompatibility(t *testing.T) {
 			}
 			input(100, "/goal inspect the sample output")
 			switch scenario {
+			case "process-pause":
+				until(func() bool { return harness.count() == 1 && w.pendingSubmission == nil })
+				client := w.client
+				input(101, "/pause on")
+				until(func() bool { return done(101) })
+				input(102, "/followup independent message")
+				close(secondRound)
+				// Observe the model's tool request over the real reader before checking
+				// that the in-flight call finished but the write is still parked.
+				for {
+					select {
+					case event, open := <-client.Events():
+						if !open {
+							t.Fatal("paused OMP disconnected")
+						}
+						w.ingestEvent(event)
+						var frame rpcEvent
+						requireStoreOK(t, json.Unmarshal(event, &frame))
+						if frame.Type != "message_end" || !strings.Contains(string(frame.Message), "pause-output.txt") {
+							continue
+						}
+					case <-ctx.Done():
+						t.Fatal("paused goal did not finish its in-flight model call")
+					}
+					break
+				}
+				w.b.cfg.IdleTimeout = time.Minute
+				later := time.Now().Add(12 * time.Hour)
+				w.probeStuckTask(later)
+				w.releaseIdleRuntime(later)
+				data, err := client.Call(ctx, "get_state", nil)
+				requireStoreOK(t, err)
+				var state struct{ Paused, IsStreaming bool }
+				requireStoreOK(t, json.Unmarshal(data, &state))
+				output := filepath.Join(workspace, "pause-output.txt")
+				_, err = os.Stat(output)
+				if !os.IsNotExist(err) || !state.Paused || !state.IsStreaming || !w.pause.active() || w.client != client || w.active != 100 || w.idleProbe.cancel != nil || harness.count() != 1 || queueState(t, w, 102) != "pending" {
+					t.Fatal("pause lost goal ownership, ran a tool, dispatched queued work or started idle recovery")
+				}
+				input(103, "/pause off")
+				until(func() bool { return done(103) && done(100) && done(102) })
+				body, err := os.ReadFile(output)
+				requireStoreOK(t, err)
+				if w.client != client || w.pause.active() || strings.TrimSpace(string(body)) != "continued" || harness.count() != 4 || researchBody(t, w, 100) != "goal finished" || researchBody(t, w, 102) != "independent reply" {
+					t.Fatal("continue did not finish the same goal before its queued follow-up")
+				}
+				// A completed goal removes itself; there is no remaining goal to drop.
+				data, err = client.Call(ctx, "get_state", nil)
+				requireStoreOK(t, err)
+				_, remaining, supported := readGoalState(data)
+				if !supported || remaining != nil {
+					t.Fatal("continuing the process did not complete the original native goal")
+				}
+				return
 			case "disabled", "no-tools":
 				client := w.client
 				until(func() bool { return !w.controlInProgress() && !w.taskActive() })
@@ -1470,6 +1524,21 @@ func serveGoalSmoke(w http.ResponseWriter, r *http.Request, h *realOMPProvider, 
 		emitTool("goal", `{"op":"complete"}`)
 	case scenario == "extension-wake" && stage == 4:
 		text = "extension goal answer"
+	case scenario == "process-pause" && stage == 1:
+		select {
+		case <-secondRound:
+		case <-r.Context().Done():
+			return
+		case <-ctx.Done():
+			return
+		}
+		emitTool("write", `{"path":"pause-output.txt","content":"continued"}`)
+	case scenario == "process-pause" && stage == 2:
+		emitTool("goal", `{"op":"complete"}`)
+	case scenario == "process-pause" && stage == 3:
+		text = "goal finished"
+	case scenario == "process-pause" && stage == 4 && len(req.Messages) != 0 && strings.Contains(realOMPContentText(req.Messages[len(req.Messages)-1].Content), "independent message"):
+		text = "independent reply"
 	case scenario == "stop-resume" && stage == 1:
 		select {
 		case <-r.Context().Done():

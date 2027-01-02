@@ -543,6 +543,10 @@ func realOMPUntil(t *testing.T, w *worker, provider *realOMPProvider, ready func
 			events = w.client.Events()
 		}
 		select {
+		case result := <-w.pause.results:
+			w.pauseFinished(result)
+		case result := <-w.tan.results:
+			w.tanFinished(result)
 		case reason := <-provider.errors:
 			t.Fatal(reason)
 		case <-provider.changed:
@@ -554,8 +558,9 @@ func realOMPUntil(t *testing.T, w *worker, provider *realOMPProvider, ready func
 			w.preparedSend(result)
 		case result := <-w.steerFence.probeResults:
 			w.steeredQuiescenceFinished(result)
-		case <-tick.C:
-			w.steeredTick(time.Now())
+		case now := <-tick.C:
+			w.steeredTick(now)
+			w.planReviewTick(now)
 		case event, ok := <-events:
 			if !ok {
 				t.Fatal("native RPC stream closed before contract completion")

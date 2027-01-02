@@ -19,7 +19,7 @@ Each ordinary private chat or topic has its own OMP session. Different conversat
 
 - Linux on amd64 or arm64.
 - The latest stable OMP release, plus its runtime, such as Bun. Only the latest stable release is a compatibility target; RPC protocol v2 support alone does not establish compatibility. Configure models and authentication for the same user that will run this service.
-  - Last tested OMP version: [v19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0).
+  - Last tested OMP version: [v19.9.2](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.2).
 - Git is needed only for OMP's native autoresearch workflows.
 - Network access to Telegram and your model provider.
 - A Telegram bot. Ordinary private chats, private-chat topics, and group topics are supported; groups without a topic are not.
@@ -131,7 +131,7 @@ Both `telegram.allowed_users` and `telegram.allowed_chats` are required. An upda
 | `storage.workspace_root` | Base directory for `/new <name>`. Defaults to optional `OMP_TELEGRAM_WORKSPACE_ROOT`, then `workspace/` beside the executable. |
 | `storage.database_retention_days` | Retention period for terminal bridge messages and eligible attachment caches. Default: `90` days; `0` disables automatic retention cleanup. Workspaces, OMP session data, and saved conversation bindings are not removed. See [Data and Retention](#data-and-retention). |
 | `worker.max_workers` | Maximum number of connected OMP processes. Default: `8`; maximum: `64`. |
-| `worker.queue_capacity` | Shared per-conversation limit for waiting tasks and unresolved steers. A task retrying after a busy rejection keeps its own slot and remains cancellable in `/queue`. Default: `16`; maximum: `1024`. |
+| `worker.queue_capacity` | Shared per-conversation limit for waiting tasks, including unsent tans, and unresolved steers. A task retrying after a busy rejection keeps its own slot and remains cancellable in `/queue`. Default: `16`; maximum: `1024`. |
 | `worker.idle_timeout` | Time before releasing an otherwise idle OMP process while keeping its session available. Default: `30m`; `0` or `disabled` turns this off. |
 | `logging.level` | Global log level: `debug`, `info`, `warn`, or `error`. Default: `info`. |
 | `logging.format` | Log format: `text` or `json`. Default: `text`. |
@@ -219,7 +219,9 @@ A named workspace is created when it does not exist. Existing files are not copi
 | `/new <name or path>` | Start a fresh session in the selected directory. Replacing a running session requires confirmation. |
 | `/new` | Start a fresh session in the previous directory, or `storage.workspace_root` if none was selected. |
 | `/move <absolute path>` | Move the current OMP session to an existing directory and update this topic's workspace. Keeps the same session ID/history; does not move project files. Requires idle tasks/session controls and an empty queue; refuses sessions bound to another topic. `/stop` cancels catalog lookup before submission; after submission it cannot safely cancel the move, so wait for confirmation. If the result is uncertain, the runtime is retired and the move is not retried automatically. If the runtime was released after the old path disappeared, re-root with OMP CLI first, then use `/resume <session ID>`. |
-| `/stop` | Stop the current task and clear queued tasks while keeping the session available. |
+| `/stop` | Stop the current task and background tans, and clear queued tasks while keeping the session available. |
+| `/pause [on|off]` | Toggle or explicitly set the pause for all agents in the connected OMP process, including a running Goal. |
+| `/tan <work>` | Start a separate background agent in the same working tree, even while the main task runs. |
 | `/queue` | View running and queued work. Cancel buttons remove individual bridge-pending tasks, not the active task or native queued prompts. |
 | `/followup <message>` | Queue a separate prompt instead of steering the active task. |
 | `/btw [question|cancel]` | Ask a side question without interrupting the main task, browse native history, or cancel your side question. |
@@ -287,7 +289,7 @@ The exact native `/autoresearch` extension has dedicated support. The following 
 | --- | --- |
 | `/wt`, `/worktree` | Rejected: native worktree creation/switching is not managed by the bridge. Prepare the worktree in OMP or a terminal, then select it with `/new` or `/resume`. |
 | `/session delete` | Rejected: use **Delete** in `/resume`, with its confirmation and in-use checks. |
-| `/plan`, `/plan-review` | Depend on upstream OMP RPC support. The bridge does not implement their planning workflow; use interactive OMP when RPC support is unavailable. |
+| `/plan`, `/plan_review` | Use native Plan mode. In an idle session, `/plan_review` (or `/plan-review`) reopens the latest plan for review. Only explicit approval starts execution. |
 | Other extensions and extension aliases | Rejected, including aliases of autoresearch: generic extension session-lifecycle changes are not integrated. Use OMP directly. |
 | Advertised commands with unidentified sources | Rejected rather than guessing whether they are safe or forwarding them as ordinary model text. |
 
@@ -317,15 +319,25 @@ In a group topic, all allowed users share that topic's OMP session and workspace
 
 With `modelRoleStorage: session` in OMP settings, OMP saves role edits and preset switches in the current session. Resuming restores them. New sessions start from the launch settings. This is separate from selecting a model with `/model`.
 
-`/status` includes Plan, Fast support, extended context, advisor settings, whether computer use is loaded, and TODO counts when OMP reports them. It never includes TODO text.
+`/status` includes Plan, Fast support, extended context, advisors and review activity, computer use availability, and TODO counts when OMP reports them. It never includes TODO text.
+
+### Pause and background tasks
+
+OMP 19.9.2+ supports `/pause`, `/tan` and `/plan_review`. Pause and Continue on the main progress message control the whole process for this topic. Calls already running can finish; new model and tool calls wait. Ordinary messages stay queued. `/btw` remains available. A paused process keeps its worker slot even past the idle timeout. `/status` shows the pause duration. If the pause state cannot be confirmed, queued work stays on hold. Use `/pause on` or `/pause off` explicitly. A restart ends the pause; use `/goal resume` for a saved paused goal.
+
+`/tan` has its own progress, Stop button and final report. Tans start one at a time, then run in parallel. Wait for a tan to start before submitting identical work. `/status` shows the background count. Reports may arrive at the next main turn boundary. A tan can outlive the main task, but not a process restart. Stopping the main task can also end tans if OMP has to be closed. **Tans share files with the main task and run without interactive approval prompts.** Native tool policies still apply. Avoid overlapping writes. Plan mode does not allow tans.
+
+If OMP is slow to assign an agent ID, Stop takes effect only after the ID arrives. A timeout does not prove the agent stopped. The bridge keeps tracking it without resubmitting the work. While the assignment remains unconfirmed after timeout, other waiting tans are withdrawn and new tans are refused.
 
 ### Plan mode
+
+If `/plan_review` is still unconfirmed, queued messages wait because OMP may still start the approved plan. The bridge does not retry the review. If no result arrives, use `/stop` to cancel the review, background tasks and queued messages.
 
 When available, `/plan on` keeps the session in planning mode, `/plan <task>` starts planning and `/plan off` exits. Later tasks wait for OMP to confirm an explicit mode change. If the switch cannot be submitted or confirmed, those queued tasks are canceled, not replayed. An idle timeout does not release an active Plan session. Do not combine planning with Goal, Loop or autoresearch.
 
 Restarting OMP resets Plan mode, including when reopening the same session, following a native continuation or recovering the original session after a migration. Send `/plan on` to keep planning or `/plan off` to allow normal execution, then resend your task. Send this choice directly, not via a shortcut or follow-up. `/help` and `/status` remain available.
 
-Only the task owner can request the full plan. **Everyone in the conversation can see it.** Review each page before approving or requesting changes. Only UTF-8 plans up to 256 KiB in the current session's `local` directory inside the workspace can be reviewed. Plans outside the workspace, unreadable or changed plans are not approved. The bridge does not relocate OMP storage or enable automatic approval.
+Only the task owner can request the full plan. **Everyone in the conversation can see it.** Review each page before approving or requesting changes. Only UTF-8 plans up to 256 KiB in the current session's `local` directory inside the workspace can be reviewed. The bridge rejects unreadable plans and changes detected before approval. OMP reads the file again after approval and may execute intervening edits. Avoid concurrent changes. The bridge does not relocate OMP storage or enable automatic approval.
 
 If OMP stores sessions outside the workspace, Telegram cannot approve the plan. For a new session, add e.g. `--session-dir /path/to/project/.omp-sessions` to the `omp.args` preset for that workspace, restart the bridge and select the preset before `/new`. Use a private directory inside the project, exclude it from version control and do not share it across projects. Existing sessions stay in their original location.
 

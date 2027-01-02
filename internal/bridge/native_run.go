@@ -43,7 +43,7 @@ func nativeRunAllowed(raw json.RawMessage, op string) (allowed, planning bool) {
 func managedCommand(text, bot string) bool {
 	command, _, _ := parseSlashInvocation(strings.TrimLeftFunc(text, slashCommandWhitespace), bot)
 	switch strings.ToLower(command) {
-	case "/goal", "/guided-goal", "/guided_goal", "/loop":
+	case "/goal", "/guided-goal", "/guided_goal", "/loop", "/tan", "/pause":
 		return true
 	}
 	return false

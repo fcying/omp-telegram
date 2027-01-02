@@ -47,6 +47,11 @@ func (w *worker) rejectForeignPlan(e rpcEvent) bool {
 	if e.Type != "extension_ui_request" || !isPlanApproval(e) {
 		return false
 	}
+	w.cancelForeignUI(e)
+	return true
+}
+
+func (w *worker) cancelForeignUI(e rpcEvent) {
 	if client, connected := w.runtimeClient(); connected {
 		catalog := client.CommandCatalog()
 		if w.registerUI(e.ID, catalog.SessionID) {
@@ -55,7 +60,6 @@ func (w *worker) rejectForeignPlan(e rpcEvent) bool {
 			w.sendAskResponse(a, map[string]any{"cancelled": true})
 		}
 	}
-	return true
 }
 
 func planOptions(e rpcEvent) bool {
@@ -68,6 +72,26 @@ type planApproval struct {
 	digest                       [sha256.Size]byte
 	previewID                    int64
 	controls                     <-chan int64
+}
+
+// OMP's plan-mode-approved template embeds the local URL and the complete
+// approved file. Match the reviewed bytes without retaining a second copy.
+func (p *planApproval) matchesExecution(text string) bool {
+	if !strings.HasPrefix(text, "Plan approved.\n") {
+		return false
+	}
+	_, rest, found := strings.Cut(text, "\n<plan path=\"local://"+p.leaf+"\">\n")
+	if !found {
+		return false
+	}
+	end := strings.LastIndex(rest, "\n</plan>\n")
+	if end <= 0 {
+		return false
+	}
+	// The renderer can reuse the file's final newline as the separator.
+	// Check both exact byte ranges, never trim the reviewed content.
+	body := []byte(rest[:end+1])
+	return sha256.Sum256(body) == p.digest || sha256.Sum256(body[:end]) == p.digest
 }
 
 func (w *worker) planScope(a *askRequest) bool {

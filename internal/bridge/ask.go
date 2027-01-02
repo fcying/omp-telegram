@@ -252,6 +252,13 @@ func (w *worker) prepareAskFormField(a *askRequest) {
 
 // Local consumption precedes the only send attempt. No business ACK exists.
 func (w *worker) sendAskResponse(a *askRequest, fields map[string]any) {
+	if r := w.planReview; r != nil && r.dialog == a.id && w.askScope(a) {
+		r.decision, _ = fields["value"].(string)
+		if r.decision == planApprove {
+			r.approvedPlan = a.plan
+			r.approvedAfter = a.client.QueuedEventSequence()
+		}
+	}
 	fields["type"], fields["id"] = "extension_ui_response", a.id
 	w.askSending++
 	w.background.Add(1)
@@ -585,6 +592,10 @@ func (w *worker) askOperationFinished(result operationResult) bool {
 		if result.err != nil && w.askRuntimeScope(a) {
 			w.retireTaskRuntime(w.tr(i18n.Msg.AskUnconfirmed))
 			return true
+		}
+		if r := w.planReview; r != nil && r.dialog == a.id && w.askScope(a) && r.decision != planApprove {
+			r.closed = true
+			w.settlePlanReview()
 		}
 		pending := w.ask
 		if w.askSending == 0 && pending != nil && pending.deferredUI != nil {
@@ -921,7 +932,7 @@ func (w *worker) routeAskInput(in *incoming) bool {
 			researchOff = research && args == "off"
 		}
 		// Commands retain normal routing even when the Ask prompt is stale or still sending.
-		if foreign || knownBridgeCommand(command) || researchOff {
+		if foreign || knownBridgeCommand(command) || researchOff || planReviewInvocation(command, w.b.bot.Username) {
 			stripFollowupQuote(in)
 			return false
 		}

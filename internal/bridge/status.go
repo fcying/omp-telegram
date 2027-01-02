@@ -87,22 +87,31 @@ func (c *statusCompaction) UnmarshalJSON(raw []byte) error {
 }
 
 type statusAdvisorCount struct {
-	count int
-	known bool
+	count, reviewing      int
+	known, reviewingKnown bool
 }
 
 func (c *statusAdvisorCount) UnmarshalJSON(raw []byte) error {
 	*c = statusAdvisorCount{}
-	var roster []*struct{}
+	var roster []*struct {
+		Reviewing omp.OptionalBool `json:"reviewing"`
+	}
 	if json.Unmarshal(raw, &roster) != nil || roster == nil {
 		return nil
 	}
+	next := statusAdvisorCount{count: len(roster), known: true, reviewingKnown: true}
 	for _, advisor := range roster {
 		if advisor == nil {
 			return nil
 		}
+		// A running advisor can be idle. Only explicit flags establish the total.
+		if reviewing := advisor.Reviewing.Value; reviewing == nil {
+			next.reviewingKnown = false
+		} else if *reviewing {
+			next.reviewing++
+		}
 	}
-	*c = statusAdvisorCount{count: len(roster), known: true}
+	*c = next
 	return nil
 }
 
@@ -244,6 +253,13 @@ func formatRuntimeStatus(language i18n.Language, s detailedStatusState, workspac
 	addFlag(i18n.Msg.StatusAdvisor, s.AdvisorEnabled, i18n.Msg.On, i18n.Msg.Off)
 	if s.Advisors.known {
 		text += "\n" + i18n.Text(language, i18n.Msg.StatusAdvisorCount, s.Advisors.count)
+	}
+	if s.Advisors.known || s.AdvisorEnabled.Value != nil && *s.AdvisorEnabled.Value {
+		reviewing := i18n.Text(language, i18n.Msg.Unavailable)
+		if s.Advisors.reviewingKnown {
+			reviewing = strconv.Itoa(s.Advisors.reviewing)
+		}
+		text += "\n" + i18n.Text(language, i18n.Advisor.Status, reviewing)
 	}
 	addFlag(i18n.Msg.StatusComputerActive, s.ComputerActive, i18n.Msg.Yes, i18n.Msg.No)
 	if todo := s.TodoPhases; todo.phases > 0 {

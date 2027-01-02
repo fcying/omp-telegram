@@ -3,8 +3,11 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"hash/maphash"
+	"strings"
 	"time"
 
+	"omp-telegram/internal/i18n"
 	"omp-telegram/internal/omp"
 )
 
@@ -18,6 +21,7 @@ type progressNativeState struct {
 	pending   *progressNativeRequest
 	completed *progressNativeRequest
 	next      time.Time
+	reviewing map[uint64]struct{}
 }
 
 type progressNativeRequest struct {
@@ -44,6 +48,7 @@ func (w *worker) cancelProgressNative() {
 	}
 	w.progressNative.next = time.Time{}
 	w.progressNative.completed = nil
+	w.progressNative.reviewing = nil
 	w.progress.NativeStatus = ""
 	w.replyStatus.liveState = statusState{}
 	w.replyStatus.liveScope = nil
@@ -57,12 +62,49 @@ func (w *worker) progressNativeSessionChanged() {
 		w.cancelProgressNative()
 		return
 	}
+	// Event-only progress can have no sampled request to fence an epoch change.
+	if len(w.progressNative.reviewing) > 0 && client.CommandCatalog().Epoch != w.rootEpoch {
+		w.progressNative.reviewing = nil
+	}
 	for _, request := range []*progressNativeRequest{w.progressNative.pending, w.progressNative.completed, w.replyStatus.liveScope} {
 		if request != nil && !w.progressNativeMatches(request) {
 			w.cancelProgressNative()
 			return
 		}
 	}
+}
+
+var advisorSeed = maphash.MakeSeed()
+
+// Reviewing changes are per advisor, not per turn. Keep only opaque identities
+// for active reviews; native names never become Telegram labels or log fields.
+func (w *worker) updateAdvisorProgress(raw []byte) {
+	if !w.taskRunning() || w.finishing || w.b.cfg.ProgressMessagesDisabled() || w.research.root && !w.research.roundOpen {
+		return
+	}
+	var event struct {
+		Name      string `json:"name"`
+		Reviewing *bool  `json:"reviewing"`
+	}
+	if json.Unmarshal(raw, &event) != nil || event.Reviewing == nil || strings.TrimSpace(event.Name) == "" {
+		return
+	}
+	key := maphash.String(advisorSeed, event.Name)
+	if !*event.Reviewing {
+		delete(w.progressNative.reviewing, key)
+		return
+	}
+	if w.progressNative.reviewing == nil {
+		w.progressNative.reviewing = make(map[uint64]struct{})
+	}
+	w.progressNative.reviewing[key] = struct{}{}
+}
+
+func (w *worker) renderAdvisorProgress() string {
+	if count := len(w.progressNative.reviewing); count > 0 {
+		return w.tr(i18n.Advisor.Progress, count)
+	}
+	return ""
 }
 
 func (w *worker) progressNativeMatches(request *progressNativeRequest) bool {

@@ -261,6 +261,7 @@ type taskState struct {
 	reviewCancelled       bool
 	uiStopped             bool
 	activeInputKind       queuedInputKind
+	planReview            *planReview
 }
 
 type controlOperation uint8
@@ -293,6 +294,7 @@ type progressTransport struct {
 	previewStopToken   string
 	progressSuppressed bool
 	lastPreview        string
+	lastPauseRevision  uint32
 	previewRetirement  *previewRetirement
 }
 
@@ -432,6 +434,8 @@ type worker struct {
 	bindingNameRequest  uint64
 	updateResult        <-chan string
 	btw                 btwState
+	pause               pauseState
+	tan                 tanState
 	doctorResults       chan doctorResult
 	doctorCancel        context.CancelFunc
 	doctorRequest       uint64
@@ -463,16 +467,17 @@ type previewRetirement struct {
 }
 
 type previewResult struct {
-	id         int64
-	taskID     int64
-	created    bool
-	text       string
-	stopToken  string
-	generation int64
-	turn       uint64
-	epoch      uint64
-	err        error
-	retirement *previewRetirement
+	id            int64
+	taskID        int64
+	created       bool
+	text          string
+	stopToken     string
+	pauseRevision uint32
+	generation    int64
+	turn          uint64
+	epoch         uint64
+	err           error
+	retirement    *previewRetirement
 }
 
 const (
@@ -653,6 +658,8 @@ type bridgeCommand struct {
 var botCommands = []bridgeCommand{
 	{Command: "new", Usage: "[name|path]", Description: i18n.Msg.NewSessionNewNameProjectPath, Detail: i18n.Msg.HelpNew},
 	{Command: "stop", Description: i18n.Msg.StopTaskClearQueue, Detail: i18n.Msg.HelpStop},
+	{Command: "pause", Usage: "[on|off]", Description: i18n.Pause.Command, Detail: i18n.Pause.Help},
+	{Command: "tan", Usage: "<work>", Description: i18n.Tan.Command, Detail: i18n.Tan.Help},
 	{Command: "followup", Usage: "<message>", Description: i18n.Msg.QueuePromptAfterCurrentTask, Detail: i18n.Msg.HelpFollowup},
 	{Command: "btw", Usage: "[question|cancel]", Description: i18n.Msg.BtwCommand, Detail: i18n.Msg.HelpBtw},
 	{Command: "queue", Description: i18n.Msg.ShowCancelPendingBridgeTasks, Detail: i18n.Msg.HelpQueue},
@@ -1501,6 +1508,7 @@ func (w *worker) clearTask() {
 	w.resetReplyStatus()
 	w.uiSelection = nativeSelectionReceipt{}
 	w.finishActiveIncoming()
+	w.planReview = nil
 	w.active = 0
 	w.activeReplyTo = 0
 	w.awaitingContinuation = false
@@ -1553,12 +1561,12 @@ func (w *worker) sessionControlBusy() bool {
 }
 
 func (w *worker) canDispatch() bool {
-	return !w.resumeFailed && !w.steerFence.active &&
+	return !w.pause.blocked() && !w.resumeFailed && !w.steerFence.active &&
 		!w.sessionControlBusy() && w.ask == nil && w.askSending == 0 && len(w.queue) != 0
 }
 
 func (w *worker) canReleaseRuntime() bool {
-	return w.btw.active == nil && !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
+	return !w.pause.blocked() && w.tanCount() == 0 && w.btw.active == nil && !w.migrationLocked() && w.runtime == runtimeConnected && w.client != nil &&
 		!w.taskActive() && !w.taskOrSessionBusy() && w.busyRetryID == 0 && !w.controlInProgress() &&
 		!w.compacting && !w.finishing && !w.previewBusy && w.autoSessionName == nil &&
 		len(w.queue) == 0 && len(w.hostRequests) == 0 && w.providerUsage.pending == nil &&
@@ -1670,6 +1678,8 @@ func (w *worker) runtimeStarted(client *omp.Client, args []string) {
 }
 
 func (w *worker) runtimeStopped() {
+	w.resetPause()
+	w.resetTan()
 	w.resetBtw()
 	w.plan = planGuard{}
 	w.rpcEventsConsumed = 0
@@ -1917,6 +1927,8 @@ func (w *worker) run() {
 		w.goalStopTimedOut(now)
 		w.nameStopTimedOut(now)
 		w.btwTick(now)
+		w.tanTick(now)
+		w.planReviewTick(now)
 		w.expireStartIntent(now)
 		w.typing()
 		w.flushPreview()
@@ -2018,6 +2030,14 @@ func (w *worker) run() {
 			w.bindingNamesLoaded(result)
 			w.dispatch()
 			continue
+		case result := <-w.pause.results:
+			w.pauseFinished(result)
+			w.dispatch()
+			continue
+		case result := <-w.tan.results:
+			w.tanFinished(result)
+			w.dispatch()
+			continue
 		case result := <-w.btw.result:
 			w.btwFinished(result)
 			continue
@@ -2099,6 +2119,10 @@ func (w *worker) run() {
 			w.migrationFinished(result)
 		case result := <-w.bindingNameResults:
 			w.bindingNamesLoaded(result)
+		case result := <-w.pause.results:
+			w.pauseFinished(result)
+		case result := <-w.tan.results:
+			w.tanFinished(result)
 		case result := <-w.btw.result:
 			w.btwFinished(result)
 		case result := <-w.btw.preview:
@@ -2212,6 +2236,8 @@ func (w *worker) operationFinished(result operationResult) {
 	switch result.kind {
 	case "idle_plan":
 		w.idlePlanFinished(result)
+	case "plan_review_state":
+		w.planReviewStateFinished(result)
 	case "goal_start":
 		w.goalStarted(result)
 	case "goal_pause":
@@ -2376,7 +2402,17 @@ func (w *worker) operationFinished(result operationResult) {
 		research := w.researchStatus()
 		w.releaseStatusRuntime(result, true)
 		home, _ := os.UserHomeDir()
-		w.say(formatRuntimeStatus(w.b.language(), state, w.binding.Workspace, w.sessionID, home, len(w.queue), time.Since(w.lastActivity), w.runtime == runtimeConnected) + w.statusArgsPreset() + research)
+		text := formatRuntimeStatus(w.b.language(), state, w.binding.Workspace, w.sessionID, home, len(w.queue), time.Since(w.lastActivity), w.runtime == runtimeConnected)
+		if w.pause.unknown {
+			text += "\n" + w.tr(i18n.Pause.Unconfirmed)
+		} else if w.pause.active() {
+			text += "\n" + w.tr(i18n.Pause.Duration, time.Since(w.pause.since).Truncate(time.Second).String())
+		}
+		count := w.tanCount()
+		if count != 0 {
+			text += "\n" + w.tr(i18n.Msg.BackgroundTans, count)
+		}
+		w.say(text + w.statusArgsPreset() + research)
 	case "name":
 		w.nameStopDeadline = time.Time{}
 		if w.controlOp == controlName {
@@ -2636,6 +2672,13 @@ func (w *worker) stop() {
 		return
 	}
 	w.prepareStop()
+	if w.tanCount() > 0 {
+		w.stopTans()
+		if !w.taskOrSessionBusy() && w.research.control == nil && w.research.admission == nil && w.nativeControl == nil && w.workspaceMove == nil && !w.migrationLocked() {
+			w.clearQueue()
+			return
+		}
+	}
 	if w.migrationLocked() {
 		w.cancelMigration("cancelled", true)
 		return
@@ -2809,7 +2852,7 @@ func (w *worker) startOrderedOperation(kind string, client *omp.Client, call fun
 }
 
 func (w *worker) enqueueRPCOperation(kind string, client *omp.Client, request rpcOperation, active int64, message string, metadata ...any) {
-	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state" || kind == "busy_state" || kind == "idle_plan"
+	readOnly := kind == "model_state" || kind == "model_roles" || kind == "args_state" || kind == "goal_state" || kind == "busy_state" || kind == "idle_plan" || kind == "plan_review_state"
 	var operationMeta any
 	if len(metadata) != 0 {
 		operationMeta = metadata[0]
@@ -3699,6 +3742,14 @@ func (w *worker) handleSlash(in incoming, text string) {
 		return
 	}
 	arg := slashCommandArguments(tail)
+	if cmd == "/pause" {
+		w.handlePause(in, arg)
+		return
+	}
+	if cmd == "/tan" {
+		w.handleTan(in, arg)
+		return
+	}
 	if cmd == "/btw" {
 		w.handleBtw(in, arg)
 		return
@@ -4150,6 +4201,7 @@ func (w *worker) sendRootPrompt(client *omp.Client, q queued, admission *goalCom
 		kind = "native_prompt"
 	}
 	p := w.pendingSubmission
+	review := w.beginPlanReviewRoot(p)
 	w.startOrderedOperation(kind, client, func(ctx context.Context) (json.RawMessage, uint64, error) {
 		return client.CallGuardedWithEventCutoff(ctx, requestID, "prompt", fields, &p.cutoff, func() error {
 			if admission != nil {
@@ -4157,6 +4209,9 @@ func (w *worker) sendRootPrompt(client *omp.Client, q queued, admission *goalCom
 				if err != nil {
 					return err
 				}
+			}
+			if review != nil && !review.available(client) {
+				return errPlanReviewUnavailable
 			}
 			p.firstEvent.Store(client.QueuedEventSequence() + 1)
 			return nil
@@ -4174,6 +4229,12 @@ func (w *worker) finishPromptSubmission(result operationResult) {
 		prefixReady := w.holdPendingPrefix(p, result.events)
 		if !prefixReady {
 			w.failPendingSubmission()
+			return
+		}
+	}
+	if w.planReview != nil {
+		handled := w.planReviewSubmitted(p, result)
+		if handled {
 			return
 		}
 	}
@@ -5170,6 +5231,18 @@ func (w *worker) event(raw []byte) {
 	w.processEvent(raw, false)
 }
 
+func (w *worker) beginOwnedAgentTurn() {
+	w.askCancelReceipt = false
+	w.reviewCancelled = false
+	w.uiSelection = nativeSelectionReceipt{}
+	w.activeInputKind = queuedPrompt
+	w.clearAwaitingContinuation()
+	w.busy = true
+	w.progress.ActiveTools = make(map[string]progressTool)
+	w.lastAssistant = nil
+	w.assistantDelivery.messages = 0
+}
+
 func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	w.rpcEventsConsumed++
 	defer w.beginConsumerPhase("rpc_event", "event").end()
@@ -5178,6 +5251,14 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	// Only positively identified side frames can bypass main-task activity.
 	// A failed decode can still populate Type and must invalidate idle evidence.
 	if decodeErr == nil {
+		if e.Type == "paused_changed" {
+			w.pauseEvent(raw)
+			return
+		}
+		tanFrame := w.tanEvent(e, raw)
+		if tanFrame {
+			return
+		}
 		switch e.Type {
 		case "btw_delta", "btw_record":
 			w.btwEvent(raw)
@@ -5217,6 +5298,13 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			w.cancelMigration("unexpected_activity", true)
 		}
 		return
+	}
+	if w.planReview != nil {
+		var handled bool
+		beforeAck, handled = w.planReviewEvent(e, raw, beforeAck)
+		if handled {
+			return
+		}
 	}
 	// Only uncorrelated turn events use the wire boundary. Native command
 	// output and request-correlated prompt_result can precede the ACK.
@@ -5269,6 +5357,10 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 		w.updateThinkingPreview(e)
 	}
 	switch e.Type {
+	case "advisor_reviewing_changed":
+		if !beforeAck && !w.externalTurn {
+			w.updateAdvisorProgress(raw)
+		}
 	case "command_output":
 		w.nativeCommandOutput(e.Text)
 	case "thinking_level_changed":
@@ -5345,12 +5437,9 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 	case "auto_retry_end":
 		w.progress.Retrying = false
 	case "agent_start":
-		w.askCancelReceipt = false
-		w.reviewCancelled = false
 		if w.research.root || !w.taskActive() {
 			w.resetSub2apiUsage()
 		}
-		w.uiSelection = nativeSelectionReceipt{}
 		if w.research.root {
 			w.invalidateResearchSettlement()
 			w.research.roundOpen = true
@@ -5364,18 +5453,16 @@ func (w *worker) processEvent(raw []byte, beforeAck bool) {
 			goal.started = true
 		}
 		if !w.taskActive() {
+			w.askCancelReceipt = false
+			w.reviewCancelled = false
+			w.uiSelection = nativeSelectionReceipt{}
 			if !w.research.root {
 				w.beginExternalTurn()
 				w.resetAssistantResult()
 			}
 			return
 		}
-		w.activeInputKind = queuedPrompt
-		w.clearAwaitingContinuation()
-		w.busy = true
-		w.progress.ActiveTools = make(map[string]progressTool)
-		w.lastAssistant = nil
-		w.assistantDelivery.messages = 0
+		w.beginOwnedAgentTurn()
 		if w.research.root {
 			w.assistantDelivery = assistantDelivery{}
 		}
@@ -5524,7 +5611,7 @@ func (w *worker) typing() {
 	// Only "off" suppresses typing actions; "typing-only" keeps them while
 	// hiding progress messages, so this gate intentionally does not use
 	// ProgressMessagesDisabled().
-	if w.b.cfg.ProgressMode == "off" || w.replyStatus.pending != nil {
+	if w.pause.active() || w.b.cfg.ProgressMode == "off" || w.replyStatus.pending != nil {
 		return
 	}
 	preparing := len(w.queue) > 0 && w.queue[0].preparing
@@ -5787,6 +5874,10 @@ func visibleThinkingSummary(raw json.RawMessage, index *int, limit int) string {
 
 func (w *worker) progressStatus() string {
 	switch {
+	case w.pause.unknown:
+		return w.tr(i18n.Pause.Unconfirmed)
+	case w.pause.active():
+		return w.tr(i18n.Pause.Paused)
 	case w.progress.Retrying:
 		return w.tr(i18n.Msg.RetryingAutomatically)
 	case w.compacting:
@@ -5857,6 +5948,7 @@ func (w *worker) renderProgress() string {
 	if status != "" {
 		appendSection(w.tr(i18n.Msg.StatusValue, status))
 	}
+	appendSection(w.renderAdvisorProgress())
 	// Budget thinking and running tools first, but display TODO above both.
 	detailBudget := max(0, maxToolDetailsUnits-utf16Length(nativeStatus))
 	var thinking, tools string
@@ -5963,17 +6055,18 @@ func (w *worker) newProgressStopToken() string {
 }
 
 func (w *worker) progressKeyboard(token string) *telegram.Keyboard {
-	if token != "" && token != w.previewStopToken {
-		return &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{{{Text: w.tr(i18n.Msg.Stop), CallbackData: token + ":0"}, {Text: w.tr(i18n.Msg.FollowupButton), CallbackData: token + ":followup"}}}}
-	}
-	if token == "" {
+	if token == "" || token == w.previewStopToken {
 		token = w.previewStopToken
+		c, ok := w.confirms[token]
+		if !ok || c.action != "stop" || c.generation != w.binding.Generation || c.turn != w.turn || c.active != w.active {
+			return nil
+		}
 	}
-	c, ok := w.confirms[token]
-	if !ok || c.action != "stop" || c.generation != w.binding.Generation || c.turn != w.turn || c.active != w.active {
-		return nil
-	}
-	return &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{{{Text: w.tr(i18n.Msg.Stop), CallbackData: token + ":0"}, {Text: w.tr(i18n.Msg.FollowupButton), CallbackData: token + ":followup"}}}}
+	return &telegram.Keyboard{InlineKeyboard: [][]telegram.Button{{
+		{Text: w.tr(i18n.Msg.Stop), CallbackData: token + ":0"},
+		{Text: w.tr(i18n.Msg.FollowupButton), CallbackData: token + ":followup"},
+		w.pauseButton(token),
+	}}}
 }
 
 func progressStopTokenOwner(token string) (int64, bool) {
@@ -6066,6 +6159,7 @@ func (w *worker) previewFinished(result previewResult) {
 	if result.err == nil {
 		w.previewID = result.id
 		w.lastPreview = result.text
+		w.lastPauseRevision = result.pauseRevision
 	}
 	if result.stopToken != "" {
 		c, registered := w.confirms[result.stopToken]
@@ -6106,7 +6200,8 @@ func (w *worker) flushPreview() {
 		return
 	}
 	snapshot := w.renderProgress()
-	if w.finishing || snapshot == "" || w.previewBusy || snapshot == w.lastPreview {
+	unchanged := snapshot == w.lastPreview && w.lastPauseRevision == w.pause.revision
+	if w.finishing || snapshot == "" || w.previewBusy || unchanged {
 		return
 	}
 	if w.previewID == 0 {
@@ -6147,6 +6242,7 @@ func (w *worker) flushPreview() {
 		}
 	}
 	keyboard := w.progressKeyboard(stopToken)
+	pauseRevision := w.pause.revision
 	w.previewBusy = true
 	ctx, cancel := context.WithTimeout(w.ctx, 10*time.Second)
 	w.previewCancel = cancel
@@ -6166,7 +6262,7 @@ func (w *worker) flushPreview() {
 			err = w.b.tg.Edit(ctx, w.key.chat, id, text, keyboard)
 		}
 		select {
-		case w.previewResult <- previewResult{id: id, taskID: taskID, created: creating, text: snapshot, stopToken: stopToken, generation: gen, turn: turn, epoch: epoch, err: err, retirement: retirement}:
+		case w.previewResult <- previewResult{id: id, taskID: taskID, created: creating, text: snapshot, stopToken: stopToken, pauseRevision: pauseRevision, generation: gen, turn: turn, epoch: epoch, err: err, retirement: retirement}:
 		case <-w.ctx.Done():
 			result := previewResult{id: id, taskID: taskID, created: creating, err: err, retirement: retirement}
 			w.recordProgressMessage(result)
@@ -6314,6 +6410,10 @@ func (w *worker) callback(q *telegram.CallbackQuery) callbackResult {
 	defer w.beginConsumerPhase("callback", "callback").end()
 	ctx, cancel := context.WithTimeout(w.ctx, 5*time.Second)
 	defer cancel()
+	tanHandled := w.tanCallback(ctx, q)
+	if tanHandled {
+		return callbackDone
+	}
 	if w.handleFollowupCancel(ctx, q) {
 		return callbackDone
 	}
@@ -6420,6 +6520,10 @@ func (w *worker) callback(q *telegram.CallbackQuery) callbackResult {
 			delete(w.confirms, token)
 			w.clearKeyboard(c.messageID)
 		}
+		return callbackDone
+	}
+	if c.action == "stop" && strings.HasPrefix(index, "p") {
+		w.pauseCallback(q, token, index, c)
 		return callbackDone
 	}
 	if w.handleProgressFollowup(ctx, q, token, index, c) {

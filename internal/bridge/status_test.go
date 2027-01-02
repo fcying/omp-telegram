@@ -129,6 +129,30 @@ func TestDetailedStatusShowsOnlyKnownFlagsAndCounts(t *testing.T) {
 	}
 }
 
+func TestStatusAdvisorReviewingCounts(t *testing.T) {
+	for _, tc := range []struct {
+		roster, configured, en, zh string
+	}{
+		{`[]`, "0", "0", "0"},
+		{`[{"status":"running","reviewing":false}]`, "1", "0", "0"},
+		{`[{"name":"PRIVATE","reviewing":true},{"model":{"id":"PRIVATE"},"reviewing":false},{"reviewing":true}]`, "3", "2", "2"},
+		{`[{"status":"running"}]`, "1", "n/a", "不可用"},
+		{`[{"reviewing":true},{"reviewing":null}]`, "2", "n/a", "不可用"},
+		{`[{"reviewing":"true"}]`, "1", "n/a", "不可用"},
+		{`[null]`, "", "n/a", "不可用"},
+	} {
+		var state detailedStatusState
+		requireStoreOK(t, json.Unmarshal([]byte(`{"advisorEnabled":true,"advisors":`+tc.roster+`}`), &state))
+		en := formatRuntimeStatus(i18n.English, state, "/work", "id", "", 0, 0, true)
+		zh := formatRuntimeStatus(i18n.Chinese, state, "/work", "id", "", 0, 0, true)
+		fields := statusFields(en)
+		if fields["Configured advisors"] != tc.configured || fields["Advisors reviewing"] != tc.en ||
+			statusFields(zh)["审查中的顾问"] != tc.zh || strings.Contains(en+zh, "PRIVATE") {
+			t.Errorf("unexpected advisor projection for %s: %q / %q", tc.roster, en, zh)
+		}
+	}
+}
+
 func TestDetailedStatusOmitsUnknownOrPartialCounts(t *testing.T) {
 	baseline := formatRuntimeStatus("en", detailedStatusState{}, "/work", "id", "", 0, 0, true)
 	for _, raw := range []string{

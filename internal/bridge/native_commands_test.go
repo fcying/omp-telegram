@@ -47,6 +47,10 @@ func nativeUntil(t *testing.T, w *worker, ready func() bool) {
 			events = w.client.Events()
 		}
 		select {
+		case result := <-w.pause.results:
+			w.pauseFinished(result)
+		case result := <-w.tan.results:
+			w.tanFinished(result)
 		case result := <-w.btw.result:
 			w.btwFinished(result)
 		case result := <-w.btw.preview:
@@ -59,8 +63,9 @@ func nativeUntil(t *testing.T, w *worker, ready func() bool) {
 			w.operationReturned(result)
 		case result := <-w.steerFence.probeResults:
 			w.steeredQuiescenceFinished(result)
-		case <-tick.C:
-			w.steeredTick(time.Now())
+		case now := <-tick.C:
+			w.steeredTick(now)
+			w.planReviewTick(now)
 		case raw, ok := <-events:
 			if !ok {
 				w.failed()
