@@ -382,16 +382,21 @@ func (w *worker) externalTurnEvent(e rpcEvent, beforeAck bool) bool {
 		if ok {
 			text = completedExternalText(m)
 		}
-		if strings.TrimSpace(text) != "" {
-			parts, _ := w.boundedAssistantReplies(text)
-			for _, part := range parts {
-				w.say(part)
-			}
-		}
+		w.deliverExternalAnswer(text)
 	default:
 		return false
 	}
 	return true
+}
+
+func (w *worker) deliverExternalAnswer(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	parts, _ := w.boundedAssistantReplies(text)
+	for _, part := range parts {
+		w.say(part)
+	}
 }
 
 func completedExternalText(m message) string {

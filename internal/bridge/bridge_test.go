@@ -583,6 +583,9 @@ func TestMain(m *testing.M) {
 		var nativeCommands []map[string]any
 		var heldNativeDiscovery map[string]any
 		var heldNativeLocalID string
+		var planFixture planReviewFixture
+		var paused bool
+		var pauseCheck string
 		var reviewAck map[string]any
 		var reviewDialogID string
 		const reviewChoice = "Review uncommitted changes"
@@ -786,6 +789,14 @@ func TestMain(m *testing.M) {
 			if migrationFixture != nil && migrationFixture.command(cmd, resp, emit, &session, &sessionID, &modelID) {
 				continue
 			}
+			handled := planFixture.handle(cmd, resp, emit, session, goalRound)
+			if handled {
+				continue
+			}
+			handled = fixtureTan(cmd, resp, emit)
+			if handled {
+				continue
+			}
 			switch typ {
 			case "negotiate_protocol":
 				if startupUI == "" {
@@ -811,6 +822,25 @@ func TestMain(m *testing.M) {
 					os.Exit(2)
 				}
 				continue
+			case "set_paused":
+				recordFixtureRPCTrace(typ, fmt.Sprint(cmd["paused"]))
+				if fixtureRejectsRPC(typ) {
+					resp["success"], resp["error"] = false, "PRIVATE_PAUSE_DIAGNOSTIC"
+					break
+				}
+				paused, _ = cmd["paused"].(bool)
+				if paused {
+					pauseCheck = os.Getenv("OMP_TELEGRAM_FIXTURE_PAUSE_CHECK")
+					if fixtureHoldsRPC(typ) {
+						continue
+					}
+					if pauseCheck != "" {
+						resp["data"] = map[string]any{"paused": "malformed"}
+						break
+					}
+				}
+				emit(map[string]any{"type": "paused_changed", "paused": paused})
+				resp["data"] = map[string]any{"paused": paused}
 			case "fixture_consumer_overflow":
 				for range 256 {
 					emit(map[string]any{"type": "message_update", "text": "PRIVATE_CONSUMER_RPC_PAYLOAD"})
@@ -1215,6 +1245,25 @@ func TestMain(m *testing.M) {
 				emit(resp)
 				continue
 			case "get_state":
+				if pauseCheck != "" {
+					recordFixtureRPCTrace("pause_check", pauseCheck)
+					switch pauseCheck {
+					case "missing":
+						resp["data"] = map[string]any{}
+					case "rejected":
+						resp["success"], resp["error"] = false, "PRIVATE_STATE_REJECTION"
+					case "event":
+						emit(map[string]any{"type": "paused_changed", "paused": true})
+						resp["data"] = map[string]any{"paused": "invalid"}
+					case "off":
+						paused = false
+						resp["data"] = map[string]any{"paused": paused}
+					default:
+						resp["data"] = map[string]any{"paused": paused}
+					}
+					pauseCheck = ""
+					break
+				}
 				if floodStartedPath != "" {
 					recordFixtureRPCOrder(typ)
 				}

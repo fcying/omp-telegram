@@ -413,7 +413,7 @@ func TestLoopRejectsCaptureAndShellConditions(t *testing.T) {
 func TestManagedCommandsRejectFollowupBypass(t *testing.T) {
 	w, _, trace := nativeWorker(t, "hyphens")
 	nativeCatalogReady(t, w)
-	for i, text := range []string{"/goal show", "/goal:pause", "/guided-goal test", "/guided_goal test", "/loop 1 run", "/loop --while cmd"} {
+	for i, text := range []string{"/goal show", "/goal:pause", "/guided-goal test", "/guided_goal test", "/loop 1 run", "/loop --while cmd", "/tan inspect", "/pause on"} {
 		id := int64(100 + i)
 		nativeInput(t, w, id, "/followup "+text, false)
 		w.dispatch()

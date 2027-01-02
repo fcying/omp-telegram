@@ -78,7 +78,11 @@ func (w *worker) resetIdleProbeReason(reason string) {
 	}
 }
 func (w *worker) stuckTaskEligible() bool {
-	if w.research.root || w.ask != nil {
+	// The local review has no agent terminal until its directive is observed.
+	if w.planReview != nil && !w.planReview.started {
+		return false
+	}
+	if w.pause.blocked() || w.research.root || w.ask != nil {
 		return false
 	}
 	// Only the ordered loop probe checks both settlement and loop:null.

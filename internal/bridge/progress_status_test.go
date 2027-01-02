@@ -24,6 +24,78 @@ func receiveProgressNative(t *testing.T, w *worker) progressNativeResult {
 	}
 }
 
+func TestAdvisorProgressLiveEditsWithoutSampling(t *testing.T) {
+	w, _ := realtimePreviewWorker(t)
+	w.b.cfg.StatusBar.Progress = [][]string{{"status"}}
+	w.b.cfg.StatusBar.Intermediate = [][]string{}
+	change := func(name string, reviewing bool) {
+		t.Helper()
+		nativeRPC(t, w, "fixture_research_control_event", map[string]any{"event": map[string]any{
+			"type": "advisor_reviewing_changed", "name": name, "reviewing": reviewing,
+		}})
+		researchEventBarrier(t, w)
+	}
+	first := sendRealtimePreview(t, w)
+	checkEdit := func(want string) {
+		t.Helper()
+		result := sendRealtimePreview(t, w)
+		if result.created || result.id != first.id || result.text != want || w.progressNative.pending != nil {
+			t.Fatalf("unexpected live edit: %q, want %q on the original message without a native read", result.text, want)
+		}
+	}
+	change("**PRIVATE**", true)
+	change("**PRIVATE**", true)
+	checkEdit(first.text + "\n**Advisors reviewing:** 1")
+	change("<PRIVATE>", true)
+	checkEdit(first.text + "\n**Advisors reviewing:** 2")
+	change("**PRIVATE**", false)
+	checkEdit(first.text + "\n**Advisors reviewing:** 1")
+	change("<PRIVATE>", false)
+	checkEdit(first.text)
+}
+
+func TestAdvisorProgressRejectsForeignChangesAndResets(t *testing.T) {
+	w := testWorker(t, &worker{taskState: taskState{active: 10, busy: true}})
+	w.b.cfg.ProgressMode = "verbose"
+	w.b.setLanguage(i18n.Chinese)
+	w.event([]byte(`{"type":"tool_execution_start","toolCallId":"a","toolName":"read"}`))
+	base := w.renderProgress()
+	start := []byte(`{"type":"advisor_reviewing_changed","name":"PRIVATE","reviewing":true}`)
+	stop := []byte(`{"type":"advisor_reviewing_changed","name":"PRIVATE","reviewing":false}`)
+	w.event(start)
+	want := w.renderProgress()
+	if !strings.Contains(want, "**审查中的顾问:** 1") || !strings.Contains(want, "read") || strings.Contains(want, "PRIVATE") {
+		t.Fatalf("review count leaked names or displaced active tools: %q", want)
+	}
+	w.processEvent(stop, true)
+	w.externalTurn = true
+	w.event(stop)
+	w.externalTurn = false
+	for _, raw := range []string{
+		`{"type":"advisor_reviewing_changed","name":"PRIVATE"}`,
+		`{"type":"advisor_reviewing_changed","name":"PRIVATE","reviewing":null}`,
+		`{"type":"advisor_reviewing_changed","name":"PRIVATE","reviewing":"false"}`,
+		`{"type":"advisor_reviewing_changed","name":"  ","reviewing":true}`,
+		`{"type":"advisor_reviewing_changed","name":"other","reviewing":false}`,
+	} {
+		w.event([]byte(raw))
+		if got := w.renderProgress(); got != want {
+			t.Fatalf("unowned or invalid event changed active reviews: %q", got)
+		}
+	}
+	w.event(stop)
+	if got := w.renderProgress(); got != base {
+		t.Fatalf("review end left a stale count or suggested completion: %q", got)
+	}
+	w.event(start)
+	w.clearTask()
+	w.event(start)
+	w.beginTask(queued{id: 11})
+	if got := w.renderProgress(); strings.Contains(got, "顾问") {
+		t.Fatalf("next task inherited a review: %q", got)
+	}
+}
+
 func TestCompactFieldsKeepsLiveAndReplyMetricSources(t *testing.T) {
 	state := replyMetricsState(t, `{"model":{"id":"answer-model","provider":"private-provider"},"fastModeActive":true,"fastModeEnabled":true,"isStreaming":false,"isCompacting":false,"contextUsage":{"tokens":175000,"contextWindow":500000,"percent":35},"tokensPerSecond":25.8}`)
 	state.ConfiguredThinking = "auto"

@@ -122,7 +122,7 @@ func (w *worker) commandCatalogFinished(result commandCatalogResult) {
 		w.nativeCatalog.pausedEpoch = catalog.Epoch
 		for i := 0; i < len(w.queue); {
 			q := w.queue[i]
-			if q.kind == queuedSlashPending && q.finalAction != nil {
+			if q.kind == queuedSlashPending && (q.finalAction != nil || planReviewInvocation(q.text, w.b.bot.Username)) {
 				w.rejectQueuedCommand(q.id)
 				continue
 			}
@@ -190,6 +190,9 @@ func telegramCommandAliases(catalog omp.CommandCatalog) map[string]string {
 			continue
 		}
 		alias = strings.ReplaceAll(alias, "-", "_")
+		if alias == "plan_review" && !catalog.HasBuiltinCommand("plan-review") {
+			continue
+		}
 		if !telegramNativeCommandName(alias) || catalog.HasCommand(alias) {
 			continue
 		}
@@ -239,6 +242,9 @@ func (w *worker) nativeCommandHelp(name string) nativeHelpReply {
 		target = w.commandAliases(client, catalog)[name]
 	}
 	if !catalog.HasExecutableCommand(target) || unsupportedNativeCommand("/"+target, w.b.bot.Username) != "" {
+		return nativeHelpReply{}
+	}
+	if target == "plan_review" || target == "plan-review" && !catalog.HasBuiltinCommand(target) {
 		return nativeHelpReply{}
 	}
 	if target == "autoresearch" && !catalogSupportsResearch(catalog) {
@@ -420,6 +426,29 @@ func (w *worker) rejectUnsupportedSlash(catalog omp.CommandCatalog, text string,
 }
 
 func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
+	if target, addressed := strings.CutPrefix(text, "/plan-review@"); addressed {
+		// A hyphenated name is not a Telegram identifier. Validate the
+		// address on its Telegram spelling rather than sending raw text.
+		command, tail, foreign := parseSlashInvocation("/plan_review@"+target, w.b.bot.Username)
+		if foreign || command != "/plan_review" {
+			w.mark(in.id, store.InboxCancelled)
+			return
+		}
+		text = "/plan-review" + tail
+	}
+	if planReviewInvocation(text, w.b.bot.Username) {
+		_, tail, _ := parseSlashInvocation(text, w.b.bot.Username)
+		if tail != "" {
+			w.mark(in.id, store.InboxCancelled)
+			w.say(w.tr(i18n.Msg.CommandUsage, "/plan_review"))
+			return
+		}
+		if w.sessionControlBusy() || w.pendingNativeUI() || w.taskActive() || len(w.queue) != 0 {
+			w.mark(in.id, store.InboxCancelled)
+			w.say(w.tr(i18n.PlanReview.Busy))
+			return
+		}
+	}
 	if command := unsupportedNativeCommand(text, w.b.bot.Username); command != "" {
 		if w.mark(in.id, store.InboxCancelled) {
 			w.unsupportedNativeCommandNotice(command)
@@ -451,6 +480,9 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 		return
 	}
 	if catalog.State != omp.CatalogUnknown {
+		if w.rejectUnavailableReview(catalog, text, in.id) {
+			return
+		}
 		if _, research := autoresearchArguments(text, w.b.bot.Username); research {
 			if !w.researchAvailable(client) {
 				w.mark(in.id, store.InboxCancelled)
@@ -490,6 +522,10 @@ func (w *worker) routeSlashInput(in incoming, text string, strict bool) {
 		} else {
 			w.routePrompt(in, text)
 		}
+		return
+	}
+	if planReviewInvocation(text, w.b.bot.Username) && w.nativeCatalog.pausedClientID == client.ID() && w.nativeCatalog.pausedEpoch == catalog.Epoch {
+		w.rejectUnavailableReview(catalog, text, in.id)
 		return
 	}
 	w.enqueueSlashInput(in, text, client, strict)
@@ -543,7 +579,7 @@ func (w *worker) resolveSlashInputs() {
 		if catalog.State == omp.CatalogUnknown {
 			return
 		}
-		if w.rejectUnsupportedSlash(catalog, q.text, q.id) {
+		if w.rejectUnsupportedSlash(catalog, q.text, q.id) || w.rejectUnavailableReview(catalog, q.text, q.id) {
 			continue
 		}
 		if _, research := autoresearchArguments(q.text, w.b.bot.Username); research {
@@ -636,6 +672,21 @@ func (w *worker) queuedCommandDispatchReady(client *omp.Client) bool {
 		return false
 	}
 	q := w.queue[0]
+	if planReviewInvocation(q.text, w.b.bot.Username) || q.kind == queuedPrompt && planReviewInvocation(q.displayText, w.b.bot.Username) {
+		// Never let a followup or attachment bypass direct idle admission.
+		if q.kind == queuedPrompt || w.research.enabled {
+			w.rejectQueuedCommand(q.id)
+			if w.research.enabled {
+				w.say(w.tr(i18n.Msg.PlanConflict))
+			} else {
+				w.say(w.tr(i18n.Msg.CommandUsage, "/plan_review"))
+			}
+			return false
+		}
+		if q.kind == queuedNativeCommand && w.rejectUnavailableReview(client.CommandCatalog(), q.text, q.id) {
+			return false
+		}
+	}
 	if managedCommand(q.text, w.b.bot.Username) {
 		w.rejectQueuedCommand(q.id)
 		w.say(w.tr(i18n.Msg.ManagedDirect))

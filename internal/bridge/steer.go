@@ -62,6 +62,13 @@ func (w *worker) pendingInputFull() bool {
 		// /queue can still cancel it, even after the idle probe succeeds.
 		waiting--
 	}
+	// Count only local Tan reservations. Submitted jobs have their own
+	// native concurrency limit and must not consume waiting capacity.
+	for _, r := range w.tan.jobs {
+		if r.cancel == nil {
+			waiting++
+		}
+	}
 	return waiting+len(w.steers)+len(w.deferredSteers) >= w.b.cfg.QueueCapacity
 }
 
@@ -84,7 +91,9 @@ func (f *steerFence) goalSteeringClosed() bool {
 
 func (w *worker) routePrompt(in incoming, text string) {
 	w.requeueClosedGoalSteers()
-	if w.canSteer() {
+	// A call already in flight may finish the root during a pause. Keep new
+	// messages in the ordinary queue rather than tying them to that root.
+	if !w.pause.blocked() && w.canSteer() {
 		w.steer(in, text)
 		return
 	}
@@ -153,7 +162,7 @@ func (w *worker) submitSteer(in incoming, prompt string) {
 func (w *worker) steeringBlocked() bool {
 	// Reader-ahead events must reach the worker before guidance can cross the
 	// native Ask or terminal boundary, even when input is handled first.
-	return w.askBlocksSteering() || w.rpcOperationActive || len(w.rpcOperations) != 0 || w.controlOp == controlAbort || w.client.BufferedOutput()
+	return w.pause.blocked() || w.askBlocksSteering() || w.rpcOperationActive || len(w.rpcOperations) != 0 || w.controlOp == controlAbort || w.client.BufferedOutput()
 }
 
 func (w *worker) askBlocksSteering() bool {

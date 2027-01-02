@@ -482,7 +482,7 @@ func TestAttachmentQueueRetainsOriginReplyTarget(t *testing.T) {
 	}
 }
 
-func activeProgressStop(t *testing.T) (*worker, *fakeHTTP, string, int) {
+func progressStopWorker(t *testing.T) (*worker, *fakeHTTP) {
 	t.Helper()
 	w, f, command := setupWorkspaceWorker(t)
 	w.b.cfg.ProgressMode = "summary"
@@ -502,6 +502,12 @@ func activeProgressStop(t *testing.T) (*worker, *fakeHTTP, string, int) {
 	command("wait")
 	w.dispatch()
 	allowInitialProgress(w)
+	return w, f
+}
+
+func activeProgressStop(t *testing.T) (*worker, *fakeHTTP, string, int) {
+	t.Helper()
+	w, f := progressStopWorker(t)
 	w.flushPreview()
 	result := <-w.previewResult
 	if result.err != nil || result.id == 0 {
@@ -761,24 +767,7 @@ func TestProgressAndFinalReplyShareRootOrigin(t *testing.T) {
 }
 
 func TestProgressStopAcceptsCallbackBeforeInitialResult(t *testing.T) {
-	w, f, command := setupWorkspaceWorker(t)
-	w.b.cfg.ProgressMode = "summary"
-	w.b.cfg.QueueCapacity = 4
-	w.previewResult = make(chan previewResult, 1)
-	command("/new " + t.TempDir())
-	ready, err := w.b.db.NextOutput()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = w.b.db.MarkOutput(ready.ID, "sending"); err != nil {
-		t.Fatal(err)
-	}
-	if err = w.b.db.MarkOutput(ready.ID, "done"); err != nil {
-		t.Fatal(err)
-	}
-	command("wait")
-	w.dispatch()
-	allowInitialProgress(w)
+	w, f := progressStopWorker(t)
 	w.flushPreview()
 	result := <-w.previewResult
 	if result.err != nil || result.id == 0 {

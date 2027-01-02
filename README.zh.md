@@ -19,7 +19,7 @@
 
 - Linux, amd64 或 arm64.
 - 最新稳定版 OMP 及其运行时, 例如 Bun. 兼容目标仅为最新稳定版; 不能仅凭支持 RPC protocol v2 就推定兼容. 使用运行服务的同一用户配置模型和认证.
-  - 最近适配的 OMP 版本: [v19.9.0](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.0).
+  - 最近适配的 OMP 版本: [v19.9.2](https://github.com/can1357/oh-my-pi/releases/tag/v19.9.2).
 - Git 仅在使用 OMP 原生 autoresearch 工作流时需要.
 - 能访问 Telegram 和模型服务.
 - 一个 Telegram bot. 支持普通私聊, 私聊 topic 和群组 topic; 不支持没有 topic 的群组消息.
@@ -131,7 +131,7 @@ deny = ["OMP_TELEGRAM_BOT_TOKEN"]
 | `storage.workspace_root` | `/new <名称>` 使用的根目录. 默认读取可选的 `OMP_TELEGRAM_WORKSPACE_ROOT`, 再回退到二进制旁的 `workspace/`. |
 | `storage.database_retention_days` | Bridge 终态消息和符合清理条件的附件缓存的保留期. 默认 `90` 天; `0` 关闭按保留期执行的自动清理. 不删除 workspace, OMP session 数据或已保存的对话 binding. 见[数据与保留](#数据与保留). |
 | `worker.max_workers` | 同时连接的 OMP 进程上限. 默认 `8`; 配置最大值 `64`. |
-| `worker.queue_capacity` | 每个对话中等待任务与未解决 steer 的共享上限. 因 busy 拒绝而重试的任务保留自己的位置, 仍可在 `/queue` 取消. 默认 `16`; 配置最大值 `1024`. |
+| `worker.queue_capacity` | 每个对话中等待任务 (包括尚未派发的 Tan) 与未解决 steer 的共享上限. 因 busy 拒绝而重试的任务保留自己的位置, 仍可在 `/queue` 取消. 默认 `16`; 配置最大值 `1024`. |
 | `worker.idle_timeout` | 保留 session 的同时释放持续空闲 OMP 进程前的时长. 默认 `30m`; `0` 或 `disabled` 关闭. |
 | `logging.level` | 全局日志级别: `debug`, `info`, `warn` 或 `error`. 默认 `info`. |
 | `logging.format` | 日志格式: `text` 或 `json`. 默认 `text`. |
@@ -219,7 +219,9 @@ export OMP_TELEGRAM_PROGRESS_MODE=summary
 | `/new <名称或路径>` | 在指定目录开启新 session. 替换正在运行的 session 前需要确认. |
 | `/new` | 在上次目录开启新 session; 没有历史目录时使用 `storage.workspace_root`. |
 | `/move <绝对路径>` | 将当前 OMP session 迁移到现有目录, 并更新此 topic 的工作目录. 保留同一 session ID 和历史; 不移动项目文件. 要求任务/会话控制空闲且队列为空; 若其他 topic 也绑定此 session, 则拒绝迁移. `/stop` 可在提交前取消目录查询; 提交后无法安全中止迁移, 请等待结果确认. 结果不确定时会退役 runtime 并保留旧 binding, 不会自动重试. 如果旧路径消失后 runtime 已释放, 请先用 OMP CLI 重新根定, 再执行 `/resume <session ID>`. |
-| `/stop` | 中止当前任务并清空排队任务, 保留 session 供后续使用. |
+| `/stop` | 中止当前任务和后台 Tan, 清空排队任务, 保留 session 供后续使用. |
+| `/pause [on|off]` | 切换或明确设置当前 OMP 进程中所有 Agent 的暂停状态, 包括正在运行的 Goal. |
+| `/tan <work>` | 在同一工作树中启动独立的后台 Agent, 主任务运行时也可使用. |
 | `/queue` | 查看运行及排队任务. Cancel 按钮只删除 bridge 中选中的等待任务, 不中止当前任务或取消原生队列中的 prompt. |
 | `/followup <message>` | 明确排队一个独立任务, 不会作为 steer 发送给当前任务. |
 | `/btw [question|cancel]` | 独立提问, 查看原生侧问历史, 或取消自己的侧问, 不打断主任务. |
@@ -287,7 +289,7 @@ Bridge 命令优先于 OMP 命令; 发给其他 bot 的命令会被忽略. Bridg
 | --- | --- |
 | `/wt`, `/worktree` | 拒绝执行: bridge 不管理原生 worktree 创建和切换. 先在 OMP 或终端准备 worktree, 再用 `/new` 或 `/resume` 选择. |
 | `/session delete` | 拒绝执行: 请用 `/resume` 的 **Delete**, 保留确认和 in-use 检查. |
-| `/plan`, `/plan-review` | 依赖上游 OMP RPC 支持. Bridge 不实现其 planning workflow; RPC 不支持时请使用交互式 OMP. |
+| `/plan`, `/plan_review` | 使用原生计划模式. 会话空闲时用 `/plan_review` (或 `/plan-review`) 重新审批最近的计划, 只有明确批准后才开始执行. |
 | 其他 extension 及 extension alias | 拒绝执行, 包括 autoresearch 的 alias: 未接入通用 extension session 生命周期变化. 请直接在 OMP 中使用. |
 | 已公布但无法识别来源的命令 | 拒绝执行, 不猜测安全性, 也不当作普通模型文字转发. |
 
@@ -316,15 +318,25 @@ Workspace 专属命令在 session 连接后显示, 名称和简介由 OMP 提供
 
 在 OMP 设置中使用 `modelRoleStorage: session` 时, OMP 将角色编辑和预设切换保存到当前会话. 恢复会话时还原, 新会话从启动设置开始. 这与使用 `/model` 选择模型是不同的操作.
 
-`/status` 按 OMP 提供的信息显示计划模式, 快速模式支持情况, 扩展上下文, 顾问配置, 是否已加载电脑操作功能和 TODO 数量, 不显示 TODO 正文.
+`/status` 按 OMP 提供的信息显示计划模式, 快速模式支持情况, 扩展上下文, 顾问配置和审查状态, 是否已加载电脑操作功能和 TODO 数量, 不显示 TODO 正文.
+
+### 暂停和后台任务
+
+OMP 19.9.2 起支持 `/pause`, `/tan` 和 `/plan_review`. 主任务进度消息的暂停和继续按钮控制当前话题的整个进程. 已开始的调用仍可完成, 后续模型调用和工具执行等待继续. 普通消息保留在队列中, `/btw` 仍可使用. 即使超过空闲超时, 暂停的进程仍会占用一个运行名额. `/status` 可查看暂停时长. 如果无法确认暂停状态, 队列仍会等待, 请明确使用 `/pause on` 或 `/pause off`. 暂停不是存档, 重启后不能原地继续. 已保存的暂停目标可用 `/goal resume` 恢复.
+
+`/tan` 有独立进度, 停止按钮和最终报告. 多个 Tan 依次启动, 启动后并行执行. 请等前一个 Tan 启动后再提交相同的任务描述. `/status` 可查看后台任务数. 报告可能要等主任务到达下一轮边界才显示. 主任务正常结束后 Tan 仍可继续, 但不会跨进程恢复. 停止主任务时如果必须关闭 OMP, Tan 也会中断. **Tan 与主任务共享文件, 不弹出交互式工具审批.** 原生工具策略仍生效. 避免同时写同一文件. 计划模式下不能使用 Tan.
+
+如果 OMP 尚未返回 Agent ID, Bridge 会记住停止请求, 拿到 ID 后再发送取消命令. 等待超时不代表任务已停止, Bridge 会继续跟踪原任务, 不会重新提交. 超时后若仍未确认分配结果, 其他等待派发的 Tan 会被撤回, 新的 Tan 请求会被拒绝.
 
 ### 计划模式
+
+如果 `/plan_review` 提示状态仍未确认, OMP 可能稍后才启动已批准的计划. 排队消息会继续等待, Bridge 不会重试审批. 如果一直没有结果, 可用 `/stop` 取消审批, 后台任务和排队消息.
 
 原生支持时, `/plan on` 开启计划模式, `/plan <任务>` 开始制定计划, `/plan off` 退出. 显式切换模式时, 后续任务等待 OMP 确认. 切换无法提交或确认失败时取消这些排队任务, 不自动重放. 计划模式下空闲超时不会释放会话. 不要同时运行目标, 循环或自动研究.
 
 OMP 重启后会重置计划模式, 包括重新打开同一会话, 跟随原生续接会话或在迁移后恢复原会话. 请直接发送 `/plan on` 继续制定计划, 或发送 `/plan off` 确认普通执行, 然后重新发送任务. 快捷按钮和 Follow-up 不能代替这次选择. `/help` 和 `/status` 仍可使用.
 
-只有任务发起人可以请求展示完整计划. **当前对话内所有人都能看到正文.** 逐页查看后才能批准或要求修改. 仅支持工作区内当前会话的 `local` 目录中不超过 256 KiB 的 UTF-8 计划. 工作区外, 无法安全读取或已变更的计划不会获批. Bridge 不迁移 OMP 存储, 不开启自动审批.
+只有任务发起人可以请求展示完整计划. **当前对话内所有人都能看到正文.** 逐页查看后才能批准或要求修改. 仅支持工作区内当前会话的 `local` 目录中不超过 256 KiB 的 UTF-8 计划. Bridge 会拒绝无法安全读取或在批准前检测到变更的计划. OMP 收到批准后会重新读取文件, 可能执行两次读取之间的修改. 请避免并发编辑. Bridge 不迁移 OMP 存储, 不开启自动审批.
 
 如果 OMP 将会话存储在工作区外, Telegram 无法批准计划. 新会话可在该工作区的 `omp.args` 预设中加入 `--session-dir /path/to/project/.omp-sessions`, 重启 Bridge 并在 `/new` 前选择该预设. 请使用项目内的私有目录, 排除版本控制, 不要跨项目共用. 已有会话仍留在原位置.
 

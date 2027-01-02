@@ -239,6 +239,7 @@ var Msg = struct {
 	LoopOff                                                                   Message
 	LoopUnavailable                                                           Message
 	ManagedDirect                                                             Message
+	BackgroundTans                                                            Message
 	NativeRunFailed                                                           Message
 	GoalIdleRequired                                                          Message
 	GoalUnavailable                                                           Message
@@ -1174,7 +1175,7 @@ var Msg = struct {
 	HelpPending:                 message("Native command help is still being sent. Try again shortly.", "上一条原生命令帮助仍在发送, 请稍后重试."),
 	HelpHelp:                    message("`/help` lists Bridge commands. Use `/help goal` or `/help /goal` for details. Native commands and aliases are looked up in the active session only.", "`/help` 列出 Bridge 命令. 用 `/help goal` 或 `/help /goal` 查看详情. 原生命令和别名只查当前运行的会话."),
 	HelpNew:                     message("Without arguments, reuse the last directory or the workspace root. Otherwise specify a workspace name, absolute path or `~/path`.", "不带参数时使用上次的目录或工作区根目录. 也可指定工作区名称, 绝对路径或 `~/path`."),
-	HelpStop:                    message("Stops the current task and clears queued tasks. A paused goal is retained. Use `/goal resume` to continue it.", "中断当前任务并清空排队任务. 已暂停的目标会保留, 可用 `/goal resume` 继续."),
+	HelpStop:                    message("Stops the current task and background tans and clears queued tasks. A paused goal is retained. Use `/goal resume` to continue it.", "中断当前任务和后台 Tan, 并清空排队任务. 已暂停的目标会保留, 可用 `/goal resume` 继续."),
 	HelpFollowup:                message("During a task, plain text may steer the current run. Use `/followup <message>` to queue a separate task instead.", "任务运行期间, 普通消息可能会引导当前任务. 用 `/followup <message>` 将消息作为独立任务排队."),
 	HelpQueue:                   message("Cancel removes only the selected waiting task. `/stop` interrupts the current task and clears the queue.", "取消按钮只移除选中的等待任务. `/stop` 会中断当前任务并清空队列."),
 	HelpReview:                  message("Queues a separate review task. Arguments are passed to OMP's `/review` command.", "审查作为独立任务排队. 参数转交给 OMP 原生 `/review` 命令."),
@@ -1243,7 +1244,8 @@ var Msg = struct {
 	LoopRemaining:                            message("%d remaining", "剩余 %d 次"),
 	LoopOff:                                  message("Loop mode is off.", "循环已关闭."),
 	LoopUnavailable:                          message("Use an idle session with no active goal or autoresearch and a supported OMP command.", "请使用支持此命令的空闲 OMP 会话, 且没有活动目标或自动研究."),
-	ManagedDirect:                            message("Send goal and loop commands directly, not as a follow-up or attachment.", "请直接发送目标或循环命令, 不要通过排队追加或附件提交."),
+	ManagedDirect:                            message("Send this command directly, not as a follow-up or attachment.", "请直接发送此命令, 不要通过排队追加或附件提交."),
+	BackgroundTans:                           message("Background tasks: %d", "后台任务: %d"),
 	NativeRunFailed:                          message("OMP did not confirm a safe end to this run. The runtime was retired without replay.", "OMP 未确认任务已安全结束. 已释放运行时, 不会自动重放."),
 	HelpResume:                               message("Use `/resume` to browse sessions or provide the OMP session ID directly.", "使用 `/resume` 浏览会话, 或直接指定 OMP 会话 ID."),
 	HelpArgs:                                 message("Use `/args` to list presets or `/args 1` to select the first preset while idle.", "使用 `/args` 查看预设, 或在空闲时用 `/args 1` 选择第一个预设."),

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -497,6 +498,74 @@ func favoriteCommandFixture(t *testing.T, invocation string) (*worker, int64, st
 	return w, messageID, actions[0].Token
 }
 
+func TestFinalActionTanWithdrawal(t *testing.T) {
+	for _, mode := range []string{"stop", "catalog", "subscription", "retire"} {
+		t.Run(mode, func(t *testing.T) {
+			catalog := "tan"
+			if mode == "catalog" {
+				catalog = "hold"
+			}
+			t.Setenv("OMP_TELEGRAM_FIXTURE_NATIVE_COMMANDS", catalog)
+			if mode == "subscription" {
+				t.Setenv("OMP_TELEGRAM_FIXTURE_REJECT_RPC", "set_subagent_subscription")
+			}
+			w, messageID, token := favoriteCommandFixture(t, "/tan fast")
+			trace := os.Getenv("OMP_TELEGRAM_FIXTURE_RPC_TRACE")
+			if mode == "stop" || mode == "retire" {
+				nativeInput(t, w, 39, "/tan naming", false)
+				nativeUntil(t, w, func() bool { return w.tan.jobs[39] != nil && w.tan.jobs[39].accepted })
+			}
+			w.handle(finalActionIncoming(t, w, 40, messageID, token))
+			if w.tan.jobs[40] == nil || queueState(t, w, 40) != "pending" {
+				t.Fatal("Tan button did not wait for dispatch")
+			}
+			switch mode {
+			case "stop":
+				nativeInput(t, w, 41, "/stop", false)
+				w.event(tanTestRow("background-tan-dispatch", "Late", "naming", "", false))
+			case "retire":
+				w.releaseRuntime(true)
+			case "catalog":
+				nativeRPC(t, w, "fixture_catalog_update", nil)
+			}
+			nativeUntil(t, w, func() bool { return w.tanCount() == 0 })
+			var available bool
+			requireStoreOK(t, w.b.db.DB.QueryRow("SELECT consumed=0 AND consumed_by=0 FROM final_actions WHERE token=?", token).Scan(&available))
+			if !available || queueState(t, w, 40) != "cancelled" || w.ctx.Err() != nil || researchTraceCount(trace, "prompt", "/tan fast") != 0 {
+				t.Fatal("withdrawal settled twice, sent unaccepted work or lost the button")
+			}
+			if mode == "stop" {
+				w.handle(finalActionIncoming(t, w, 42, messageID, token))
+				nativeUntil(t, w, func() bool { return queueState(t, w, 42) == "done" })
+				if !strings.Contains(researchBody(t, w, 42), "quick report") || researchTraceCount(trace, "prompt", "/tan fast") != 1 || queueState(t, w, 40) != "cancelled" {
+					t.Fatal("a new click did not run exactly one independent Tan")
+				}
+			}
+		})
+	}
+}
+
+func TestFinalActionPauseConsumesBeforeAsyncResult(t *testing.T) {
+	w, messageID, token := favoriteCommandFixture(t, "/pause")
+	w.handle(finalActionIncoming(t, w, 40, messageID, token))
+	if queueState(t, w, 40) != "submitted" || w.pause.inbox != 40 {
+		t.Fatal("pause callback was released before the RPC settled")
+	}
+	nativeUntil(t, w, func() bool { return w.pause.cancel == nil })
+	if queueState(t, w, 40) != "done" || !w.pause.active() || w.ctx.Err() != nil {
+		t.Fatal("pause did not settle on the original callback inbox")
+	}
+	w.handle(finalActionIncoming(t, w, 41, messageID, token))
+	if w.pause.cancel != nil || !w.pause.active() || queueState(t, w, 41) != "done" {
+		t.Fatal("replaying the consumed button toggled the pause")
+	}
+	nativeInput(t, w, 42, "/pause off", false)
+	nativeUntil(t, w, func() bool { return !w.pause.blocked() })
+	if queueState(t, w, 42) != "done" {
+		t.Fatal("worker did not accept subsequent controls")
+	}
+}
+
 func TestFinalActionBusyCompactCanRetryButAcceptedCompactCannot(t *testing.T) {
 	w, messageID, token := favoriteCommandFixture(t, "/compact")
 	w.busy = true
@@ -521,7 +590,7 @@ func TestFinalActionBusyCompactCanRetryButAcceptedCompactCannot(t *testing.T) {
 }
 
 func TestFinalActionRejectedArgumentsAndConfigurationRemainRetryable(t *testing.T) {
-	for _, command := range []string{"/compact unexpected", "/model invalid", "/followup", "/export html first second"} {
+	for _, command := range []string{"/pause unexpected", "/compact unexpected", "/model invalid", "/followup", "/export html first second"} {
 		t.Run(command, func(t *testing.T) {
 			w, messageID, token := favoriteCommandFixture(t, command)
 			w.handleFinalAction(finalActionIncoming(t, w, 40, messageID, token))
